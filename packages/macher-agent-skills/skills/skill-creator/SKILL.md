@@ -17,7 +17,8 @@ allowed-tools:
   - write_buffer_in_workspace
   - spawn_subagent
   - delegate_tasks_to_subagents
-  - execute_subagents
+  - list_available_tool
+  - read_tool_schema
 ---
 # Skill Creator
 
@@ -128,7 +129,7 @@ Draft the markdown body.
 Unlike standard Claude skills, macher-agent runs natively in Emacs. 
 To evaluate a skill:
 1. Setup a test directory or file in the workspace.
-2. Use your orchestration tools (e.g., `spawn_subagent`, `execute_subagents`) to launch an agent using the newly created skill name. Give it a specific prompt.
+2. Use your orchestration tools (e.g., `spawn_subagent`, `delegate_tasks_to_subagents`) to launch an agent using the newly created skill name. Give it a specific prompt.
 3. Observe the output buffer or the file changes produced by the sub-agent.
 4. Analyse whether the agent got confused by its tools, failed to invoke them, or provided an incorrect result.
 5. Edit the `SKILL.md` to refine the instructions or fix bugs in the ELisp tool. Try to explain *why* something is important to the model rather than relying on heavy-handed "MUST ALWAYS" commands. Keep the system prompt lean.
