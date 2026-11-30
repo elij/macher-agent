@@ -25,6 +25,7 @@
 (declare-function gptel--request-data "gptel-request" (backend prompts))
 (declare-function gptel--inject-prompt "gptel-request" (backend data new-prompt &optional position))
 (declare-function gptel-prompt-prefix-string "gptel" ())
+(declare-function gptel--restore-props "gptel" (bounds-alist))
 
 (defvar gptel-system-prompt)
 (defvar gptel-directives)
@@ -516,6 +517,76 @@ and related variables are already bound locally when mode switches run."
                  (push (cons var val) file-local-variables-alist)))
              recovered)))))))
 
+(defun macher-agent--sanitize-bounds (bounds)
+  "Return a copy of BOUNDS keeping only valid in-range entries."
+  (when (and (listp bounds) (consp bounds))
+    (let ((pmin (point-min))
+          (pmax (point-max)))
+      (if (symbolp (caar bounds))
+          (cl-loop for group in bounds
+                   for prop = (car group)
+                   for valid = (cl-loop for entry in (cdr group)
+                                        when (and (consp entry)
+                                                  (integerp (car entry))
+                                                  (integerp (cadr entry))
+                                                  (>= (car entry) pmin)
+                                                  (< (car entry) (cadr entry))
+                                                  (<= (cadr entry) pmax))
+                                        collect entry)
+                   when valid collect (cons prop valid))
+        (cl-loop for entry in bounds
+                 when (and (consp entry)
+                           (integerp (car entry))
+                           (integerp (cdr entry))
+                           (>= (car entry) pmin)
+                           (< (car entry) (cdr entry))
+                           (<= (cdr entry) pmax))
+                 collect entry)))))
+
+(defun macher-agent--bounds-need-restore-p ()
+  "Return non-nil when `gptel--bounds' has unapplied text properties."
+  (when-let* ((bounds (bound-and-true-p gptel--bounds))
+              (safe-bounds (macher-agent--sanitize-bounds bounds)))
+    (let ((missing nil))
+      (if (symbolp (caar safe-bounds))
+          (dolist (group safe-bounds)
+            (let ((prop (car group)))
+              (dolist (entry (cdr group))
+                (when (and (not missing)
+                           (not (if (eq prop 'response)
+                                    (eq (get-text-property (car entry) 'gptel) 'response)
+                                  (get-text-property (car entry) 'gptel))))
+                  (setq missing t)))))
+        (dolist (entry safe-bounds)
+          (when (and (not missing)
+                     (not (get-text-property (car entry) 'gptel)))
+            (setq missing t))))
+      missing)))
+
+(defun macher-agent--restore-bounds-props ()
+  "Apply `gptel' text properties from `gptel--bounds' for in-range entries."
+  (when-let* ((bounds (bound-and-true-p gptel--bounds))
+              (safe-bounds (macher-agent--sanitize-bounds bounds)))
+    (if (fboundp 'gptel--restore-props)
+        (gptel--restore-props safe-bounds)
+      (with-silent-modifications
+        (if (symbolp (caar safe-bounds))
+            (dolist (group safe-bounds)
+              (let ((prop (car group)))
+                (dolist (entry (cdr group))
+                  (add-text-properties
+                   (car entry) (cadr entry)
+                   (if (eq prop 'response)
+                       '(gptel response front-sticky (gptel))
+                     (list 'gptel (if (> (length entry) 2)
+                                      (cons prop (nth 2 entry))
+                                    prop)))))))
+          (dolist (entry safe-bounds)
+            (add-text-properties
+             (car entry) (cdr entry)
+             '(gptel response front-sticky (gptel)))))))
+    (macher-agent--clear-local-variables-gptel-props)))
+
 (defun macher-agent--restore-saved-gptel-state ()
   "Restore saved gptel preset, tools, and bounds.
 Preserves any file-local variable overrides."
@@ -527,6 +598,8 @@ Preserves any file-local variable overrides."
       (when (and preset-spec (plist-get preset-spec :is-command))
         (setq-local gptel--preset nil))
       (ignore-errors (gptel--restore-state))
+      (when (macher-agent--bounds-need-restore-p)
+        (macher-agent--restore-bounds-props))
       (macher-agent--clear-local-variables-gptel-props)
       (dolist (cell saved-overrides)
         (set (make-local-variable (car cell)) (cdr cell))))))
@@ -536,15 +609,20 @@ Preserves any file-local variable overrides."
 When FORCE-RESTORE is non-nil, run `macher-agent--restore-saved-gptel-state'
 unconditionally; otherwise run it only when buffer state diverges."
   (when (buffer-file-name)
+    (macher-agent--recover-trailing-gptel-state)
     (macher-agent--clear-local-variables-gptel-props))
-  (let ((was-restored (bound-and-true-p macher-agent--is-restored-session))
-        (needs-reconcile (or force-restore
-                             (macher-agent--needs-preset-reconcile-p))))
+  (let* ((was-restored (bound-and-true-p macher-agent--is-restored-session))
+         (preset-diverged (macher-agent--needs-preset-reconcile-p))
+         (bounds-missing (macher-agent--bounds-need-restore-p))
+         (needs-reconcile (or force-restore preset-diverged bounds-missing)))
     (when (or was-restored needs-reconcile)
       (setq-local macher-agent-presets nil)
       (setq-local macher-agent--is-restored-session nil)
-      (when needs-reconcile
+      (cond
+       ((or force-restore preset-diverged)
         (macher-agent--restore-saved-gptel-state))
+       (bounds-missing
+        (macher-agent--restore-bounds-props)))
       (macher-agent--clear-local-variables-gptel-props)
       (macher-agent-sync-preset-before-save)
       (when (fboundp 'gptel--update-header-line)
@@ -578,8 +656,73 @@ unconditionally; otherwise run it only when buffer state diverges."
 
 ;;; Prompt Transformation and Inline Skill Extraction
 
-(defun macher-agent-prompt-start-pos (&optional end-pos)
-  "Return start position of the trailing user prompt before END-POS."
+(defun macher-agent--last-prompt-prefix-pos (limit &optional orig-buf)
+  "Return trailing prompt-heading position before LIMIT for unpropertied chats.
+Matches lines beginning with `gptel-prompt-prefix-string' (outside fenced code
+blocks) only when preceded by a reasoning/tool fence or starting with a
+registered `:is-command' tag in ORIG-BUF."
+  (save-excursion
+    (let* ((raw-pfx (when (fboundp 'gptel-prompt-prefix-string)
+                      (ignore-errors (gptel-prompt-prefix-string))))
+           (pfx (and (stringp raw-pfx)
+                     (replace-regexp-in-string "\\`[ \t\r\n]+" "" raw-pfx)))
+           (heading-re (if (and pfx (not (string-empty-p pfx)))
+                           (concat "^" (regexp-quote pfx))
+                         "^\\(?:###\\|\\*\\*\\*\\)[ \t]+"))
+           (lookup-buf (if (and orig-buf (buffer-live-p orig-buf))
+                           orig-buf
+                         (current-buffer)))
+           (seen-prior-block nil)
+           (last-pos nil)
+           (last-had-block nil)
+           (last-is-cmd nil))
+      (goto-char (point-min))
+      (while (< (point) limit)
+        (cond
+         ((looking-at "^[ \t]*```[ \t]*\\(reasoning\\|tool\\)\\b")
+          (setq seen-prior-block t)
+          (forward-line 1)
+          (unless (re-search-forward "^[ \t]*```[ \t]*$" limit 'move)
+            (goto-char limit)))
+         ((looking-at "^[ \t]*```")
+          (forward-line 1)
+          (unless (re-search-forward "^[ \t]*```[ \t]*$" limit 'move)
+            (goto-char limit)))
+         ((let ((case-fold-search t))
+            (looking-at "^[ \t]*#\\+begin_\\(src\\|example\\|tool\\)\\b"))
+          (let ((end-re (format "^[ \t]*#\\+end_%s\\b" (match-string 1)))
+                (case-fold-search t))
+            (when (string-equal (downcase (match-string 1)) "tool")
+              (setq seen-prior-block t))
+            (forward-line 1)
+            (unless (re-search-forward end-re limit 'move)
+              (goto-char limit))))
+         ((looking-at heading-re)
+          (let* ((hpos (point))
+                 (after-pfx (match-end 0))
+                 (cmd-p
+                  (save-excursion
+                    (goto-char after-pfx)
+                    (skip-chars-forward " \t")
+                    (when (looking-at "@\\([[:alnum:]_-]+\\)")
+                      (let ((sym (intern (match-string-no-properties 1))))
+                        (with-current-buffer lookup-buf
+                          (let ((spec (macher-agent-lookup-skill-spec sym nil lookup-buf)))
+                            (and spec (plist-get spec :is-command)))))))))
+            (setq last-pos hpos
+                  last-had-block seen-prior-block
+                  last-is-cmd cmd-p))
+          (forward-line 1))
+         (t
+          (forward-line 1))))
+      (when (and last-pos
+                 (> last-pos (point-min))
+                 (or last-had-block last-is-cmd))
+        last-pos))))
+
+(defun macher-agent-prompt-start-pos (&optional end-pos orig-buf)
+  "Return start position of the trailing user prompt before END-POS.
+ORIG-BUF is optionally used when resolving command prefixes in fallback mode."
   (save-excursion
     (let ((limit (or end-pos (point-max))))
       (goto-char limit)
@@ -589,18 +732,22 @@ unconditionally; otherwise run it only when buffer state diverges."
         (goto-char (or (previous-single-property-change (point) 'gptel)
                        (point-min)))
         (skip-chars-backward " \t\r\n"))
-      (let ((prop-start
-             (if (and (> (point) (point-min))
-                      (get-text-property (1- (point)) 'gptel))
-                 (point)
-               (or (previous-single-property-change (point) 'gptel)
-                   (point-min))))
-            (wire-end (when (functionp macher-agent-last-committed-pos-function)
-                        (funcall macher-agent-last-committed-pos-function
-                                 (current-buffer) limit))))
-        (if (and wire-end (> wire-end prop-start))
-            wire-end
-          prop-start)))))
+      (let* ((prop-start
+              (if (and (> (point) (point-min))
+                       (get-text-property (1- (point)) 'gptel))
+                  (point)
+                (or (previous-single-property-change (point) 'gptel)
+                    (point-min))))
+             (wire-end (when (functionp macher-agent-last-committed-pos-function)
+                         (funcall macher-agent-last-committed-pos-function
+                                  (current-buffer) limit)))
+             (best (if (and wire-end (> wire-end prop-start))
+                       wire-end
+                     prop-start)))
+        (if (and (= best (point-min)) (null wire-end))
+            (or (macher-agent--last-prompt-prefix-pos limit orig-buf)
+                best)
+          best)))))
 
 (defun macher-agent--skip-prompt-prefix (pos)
   "Advance from POS past whitespace and prompt prefix (`### ', `*** ')."
@@ -648,25 +795,26 @@ unconditionally; otherwise run it only when buffer state diverges."
             (let* ((match-start (match-beginning 0))
                    (sym-name (match-string-no-properties 1))
                    (sym (intern sym-name))
-                   (is-cmd (when (= match-start first-non-ws)
-                             (with-current-buffer orig-buf
-                               (let ((spec (macher-agent-lookup-skill-spec sym nil orig-buf)))
-                                 (and spec (plist-get spec :is-command))))))
+                   (skill-spec (with-current-buffer orig-buf
+                                 (macher-agent-lookup-skill-spec sym nil orig-buf)))
+                   (sym-is-cmd (and skill-spec (plist-get skill-spec :is-command)))
+                   (is-cmd (and sym-is-cmd (= match-start first-non-ws)))
                    (is-valid
-                    (or is-cmd
-                        (with-current-buffer orig-buf
-                          (or (assoc sym known)
-                              (and (fboundp 'gptel-get-preset)
-                                   (ignore-errors (gptel-get-preset sym)))
-                              (when (bound-and-true-p macher-agent-global-skills-alist)
-                                (assoc sym macher-agent-global-skills-alist))
-                              (when-let* ((ctx (macher-agent-resolve-context orig-buf)))
-                                (when (fboundp 'macher-agent-workspace-skills-alist)
-                                  (ignore-errors (assoc sym (macher-agent-workspace-skills-alist ctx)))))
-                              (when (fboundp 'gptel-get-tool)
-                                (or (ignore-errors (gptel-get-tool sym-name))
-                                    (ignore-errors (gptel-get-tool (replace-regexp-in-string "-" "_" sym-name)))
-                                    (ignore-errors (gptel-get-tool (replace-regexp-in-string "_" "-" sym-name))))))))))
+                    (if sym-is-cmd
+                        is-cmd
+                      (with-current-buffer orig-buf
+                        (or (assoc sym known)
+                            (and (fboundp 'gptel-get-preset)
+                                 (ignore-errors (gptel-get-preset sym)))
+                            (when (bound-and-true-p macher-agent-global-skills-alist)
+                              (assoc sym macher-agent-global-skills-alist))
+                            (when-let* ((ctx (macher-agent-resolve-context orig-buf)))
+                              (when (fboundp 'macher-agent-workspace-skills-alist)
+                                (ignore-errors (assoc sym (macher-agent-workspace-skills-alist ctx)))))
+                            (when (fboundp 'gptel-get-tool)
+                              (or (ignore-errors (gptel-get-tool sym-name))
+                                  (ignore-errors (gptel-get-tool (replace-regexp-in-string "-" "_" sym-name)))
+                                  (ignore-errors (gptel-get-tool (replace-regexp-in-string "_" "-" sym-name))))))))))
               (when is-valid
                 (setq inline-preset-used t)
                 (push sym matched-skills)
@@ -1942,7 +2090,7 @@ Invokes ASYNC-FN when transformation finishes."
               (when (functionp macher-agent-strip-wire-vars-function)
                 (funcall macher-agent-strip-wire-vars-function))))
          (prompt-start
-          (let ((base-ps (macher-agent-prompt-start-pos)))
+          (let ((base-ps (macher-agent-prompt-start-pos nil orig-buf)))
             (if (and (not (eq temp-buf orig-buf))
                      (buffer-live-p orig-buf)
                      (functionp macher-agent-last-committed-pos-function))
@@ -1995,7 +2143,7 @@ Invokes ASYNC-FN when transformation finishes."
           (let ((raw-prompt (with-current-buffer temp-buf
                               (string-trim
                                (buffer-substring-no-properties
-                                (macher-agent--skip-prompt-prefix prompt-start)
+                                (macher-agent--skip-prompt-prefix (marker-position prompt-start-marker))
                                 (point-max))))))
             (unless (string-empty-p raw-prompt)
               (setf (macher-agent-context-prompt context) raw-prompt)))
@@ -2020,7 +2168,7 @@ Invokes ASYNC-FN when transformation finishes."
            (buffer-presets (macher-agent--reconcile-diverged-presets orig-buf context))
            (known (when (buffer-live-p orig-buf)
                     (buffer-local-value 'gptel--known-presets orig-buf)))
-           (extraction (macher-agent-extract-inline-skills prompt-start orig-buf))
+           (extraction (macher-agent-extract-inline-skills (marker-position prompt-start-marker) orig-buf))
            (inline-skills (car extraction))
            (inline-preset-used (cdr extraction))
            (transmission-skills (macher-agent--transformer-resolve-skills

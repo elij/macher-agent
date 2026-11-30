@@ -1390,8 +1390,14 @@ Also registers resolved tools in `gptel--known-tools'."
       (when (and bundled (file-directory-p bundled))
         (macher-agent-api-register-skills-in-directory bundled context))
       (dolist (pdir (bound-and-true-p macher-agent-plugin-skill-directories))
-        (when (and (stringp pdir) (file-directory-p pdir))
-          (macher-agent-api-register-skills-in-directory pdir context)))
+        (cond
+         ((and (stringp pdir) (file-directory-p pdir))
+          (macher-agent-api-register-skills-in-directory pdir context))
+         ((stringp pdir)
+          (display-warning
+           'macher-agent
+           (format "Registered plugin skill directory does not exist on disk: %s" pdir)
+           :warning))))
       (when ws-root
         (let* ((tracked (macher-agent--get-tracked-workspace-files context))
                (skills-dir (file-name-as-directory (expand-file-name "skills" ws-root)))

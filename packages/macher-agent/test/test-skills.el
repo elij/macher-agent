@@ -3726,6 +3726,128 @@ When ONLY-STAGED is non-nil, only return staged entries."
                       (expect (buffer-string) :to-match "gptel--bounds: ((response (1 5)))"))
                   (when (buffer-live-p buf4) (kill-buffer buf4)))))
           (setq hack-local-variables-hook saved-hack-hook)))))
+
+  ;; SKL-50: prompt-start-marker survives temp-buf edits & missing plugin dir warns
+  (it "SKL-50: extracts @command after temp-buf bounds deletion and warns on missing plugin skill dir"
+    (let* ((tmp-dir (make-temp-file "macher-skl50-" t))
+           (cmds-dir (expand-file-name "commands" tmp-dir))
+           (missing-dir (expand-file-name "nonexistent-plugin-skills" tmp-dir))
+           (orig-plugin-dirs macher-agent-plugin-skill-directories)
+           (warnings nil))
+      (unwind-protect
+          (progn
+            (make-directory cmds-dir t)
+            (with-temp-file (expand-file-name "compact.md" cmds-dir)
+              (insert "---\nname: \"compact\"\n---\nCompact now.\n"))
+            ;; 1. Missing plugin dir emits a warning instead of failing silently
+            (setq macher-agent-plugin-skill-directories (list missing-dir tmp-dir))
+            (cl-letf (((symbol-function 'display-warning)
+                       (lambda (type msg &rest _)
+                         (push (cons type msg) warnings))))
+              (let ((ctx (macher-agent-make-context :tools macher-agent-tools-registry)))
+                (macher-agent-initialize-skills ctx)
+                (expect (cl-some (lambda (w)
+                                   (and (eq (car w) 'macher-agent)
+                                        (string-match-p "does not exist on disk" (cdr w))))
+                                 warnings)
+                        :to-be-truthy)
+                (expect (assq 'compact (macher-agent-context-skills ctx)) :to-be-truthy)
+                ;; 2. Deleting a bounds comment before prompt-start in temp-buf must not shift @compact
+                (let ((orig-buf (generate-new-buffer "*skl50-orig*"))
+                      (temp-buf (generate-new-buffer "*skl50-temp*")))
+                  (unwind-protect
+                      (progn
+                        (with-current-buffer orig-buf
+                          (setq-local macher-agent-persistent-context ctx)
+                          (setf (macher-agent-context-owner-buffer ctx) orig-buf)
+                          (macher-agent--sync-gptel-known-presets (macher-agent-context-skills ctx))
+                          (insert "prior response"))
+                        (with-current-buffer temp-buf
+                          (insert (propertize "prior response\n" 'gptel 'response))
+                          (insert (propertize "<!-- macher-agent-gptel-bounds: ((response (1 5))) -->\n" 'gptel 'response))
+                          (insert "\n### @compact keep focus")
+                          (let ((fsm (gptel-make-fsm :info (list :buffer orig-buf :position (with-current-buffer orig-buf (point-max))))))
+                            (macher-agent-sync-prompt-transformer nil fsm)
+                            (expect (plist-get (gptel-fsm-info fsm) :inline-skills) :to-equal '(compact))
+                            (expect (buffer-substring-no-properties (point-min) (point-max))
+                                    :not :to-match "@compact"))))
+                    (when (buffer-live-p orig-buf) (kill-buffer orig-buf))
+                    (when (buffer-live-p temp-buf) (kill-buffer temp-buf)))))))
+        (setq macher-agent-plugin-skill-directories orig-plugin-dirs)
+        (when (file-directory-p tmp-dir)
+          (delete-directory tmp-dir t)))))
+
+  ;; SKL-51: externalised bounds restore on reconcile, unpropertied fallback, and non-leading @command preservation
+  (it "SKL-51: restores externalised gptel--bounds props on reconcile, finds trailing @command, and ignores mid-prose @command"
+    (let* ((tmp-dir (make-temp-file "macher-skl51-" t))
+           (cmds-dir (expand-file-name "commands" tmp-dir))
+           (chat-file (expand-file-name "chat.md" tmp-dir))
+           (orig-plugin-dirs macher-agent-plugin-skill-directories))
+      (unwind-protect
+          (progn
+            (make-directory cmds-dir t)
+            (with-temp-file (expand-file-name "compact.md" cmds-dir)
+              (insert "---\nname: \"compact\"\nexclusive: true\n---\nCompact now.\n"))
+            (setq macher-agent-plugin-skill-directories (list tmp-dir))
+            (let ((ctx (macher-agent-make-context :tools macher-agent-tools-registry)))
+              (macher-agent-initialize-skills ctx)
+              ;; 1. Reconcile restores externalised gptel--bounds text properties even when
+              ;;    hack-local-variables-hook ran before macher-agent was loaded
+              (let* ((body-prefix "### Hello\n\n")
+                     (resp-beg (1+ (length body-prefix)))
+                     (resp-text "Assistant reply mentioning @compact in prose.")
+                     (resp-end (+ resp-beg (length resp-text))))
+                (with-temp-file chat-file
+                  (insert body-prefix resp-text "\n\n### @compact\n\n")
+                  (insert (format "<!-- macher-agent-gptel-bounds: ((response (%d %d))) -->\n"
+                                  resp-beg resp-end))
+                  (insert "<!-- Local Variables: -->\n<!-- gptel--preset: default -->\n<!-- End: -->\n"))
+                (let ((buf (find-file-noselect chat-file)))
+                  (unwind-protect
+                      (with-current-buffer buf
+                        ;; Simulate cold startup where gptel--bounds was not loaded during hack-local-variables
+                        (kill-local-variable 'gptel--bounds)
+                        (with-silent-modifications
+                          (remove-text-properties (point-min) (point-max) '(gptel nil front-sticky nil)))
+                        (setq-local macher-agent--is-restored-session nil)
+                        (expect (get-text-property resp-beg 'gptel) :to-be nil)
+                        (macher-agent-reconcile-restored-buffer)
+                        (expect (bound-and-true-p gptel--bounds) :to-equal `((response (,resp-beg ,resp-end))))
+                        (expect (get-text-property resp-beg 'gptel) :to-be 'response)
+                        (expect (get-text-property (1- resp-end) 'gptel) :to-be 'response))
+                    (when (buffer-live-p buf) (kill-buffer buf)))))
+              ;; 2. Unpropertied multi-turn buffer fallback finds trailing ### @compact
+              ;;    and ignores @compact mentioned mid-prose
+              (let ((orig-buf (generate-new-buffer "*skl51-orig*"))
+                    (temp-buf (generate-new-buffer "*skl51-temp*")))
+                (unwind-protect
+                    (progn
+                      (with-current-buffer orig-buf
+                        (setq-local macher-agent-persistent-context ctx)
+                        (setf (macher-agent-context-owner-buffer ctx) orig-buf)
+                        (macher-agent--sync-gptel-known-presets (macher-agent-context-skills ctx)))
+                      ;; 2a. Mid-prose @compact in a user prompt must NOT be stripped or treated as inline skill
+                      (with-current-buffer temp-buf
+                        (erase-buffer)
+                        (insert "### why was @compact ignored earlier?")
+                        (let ((res (macher-agent-extract-inline-skills (point-min) orig-buf)))
+                          (expect (car res) :to-equal nil)
+                          (expect (cdr res) :to-be nil)
+                          (expect (buffer-string) :to-match "@compact")))
+                      ;; 2b. Unpropertied multi-turn chat ending with ### @compact locates trailing heading
+                      (with-current-buffer temp-buf
+                        (erase-buffer)
+                        (insert "### First prompt mentioning @compact\n\n``` reasoning\nthinking\n```\n\nReply.\n\n### @compact")
+                        (let* ((ps (macher-agent-prompt-start-pos (point-max) orig-buf))
+                               (res (macher-agent-extract-inline-skills ps orig-buf)))
+                          (expect ps :to-be-greater-than 1)
+                          (expect (car res) :to-equal '(compact))
+                          (expect (cdr res) :to-be-truthy))))
+                  (when (buffer-live-p orig-buf) (kill-buffer orig-buf))
+                  (when (buffer-live-p temp-buf) (kill-buffer temp-buf))))))
+        (setq macher-agent-plugin-skill-directories orig-plugin-dirs)
+        (when (file-directory-p tmp-dir)
+          (delete-directory tmp-dir t)))))
 )
 
 (provide 'test-skills)
