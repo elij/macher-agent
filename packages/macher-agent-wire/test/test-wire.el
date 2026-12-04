@@ -1773,7 +1773,204 @@ Returns a plist with `:step-snapshot', `:turn1-contents', and `:fsm'."
             (expect macher-agent-history-chars-function :to-be #'macher-agent-default-history-chars))
         (remove-hook 'macher-agent-fsm-hijack-hook custom-hijack)
         (remove-hook 'gptel-prompt-transform-functions custom-transform)
-        (macher-agent-wire-install)))))
+        (macher-agent-wire-install))))
+
+  ;; --------------------------------------------------------------------------
+  ;; WIR-10: Agent-driven inspect_context, drop_turns, drop_tool_steps, compact_turns
+  ;; --------------------------------------------------------------------------
+  (it "WIR-10: inspects, drops turns/tool-steps, compacts ranges, and enforces User->Assistant invariants"
+    (with-temp-buffer
+      (markdown-mode)
+      (let* ((orig-buf (current-buffer))
+             (backend (gptel-make-openai "WIR10-Mock" :stream nil :models '(mock-model)))
+             (btype (type-of backend))
+             (wbuf (macher-agent-wire-buffer-for orig-buf t))
+             (invalidations nil)
+             (inv-fn (lambda (_buf reason) (push reason invalidations))))
+        (setq-local gptel-backend backend)
+        (setq-local macher-agent-wire-backend backend)
+        (setq-local macher-agent-wire-turn-counter 4)
+        (cl-flet ((add-turn (tid u-txt tool-txt f-txt)
+                    (let (ub ue tb te fb fe)
+                      (with-current-buffer orig-buf
+                        (goto-char (point-max))
+                        (unless (= (point) (point-min)) (insert "\n\n"))
+                        (setq ub (set-marker (make-marker) (point) orig-buf))
+                        (insert "### " u-txt)
+                        (setq ue (set-marker (make-marker) (point) orig-buf))
+                        (insert "\n\n")
+                        (when tool-txt
+                          (setq tb (set-marker (make-marker) (point) orig-buf))
+                          (insert tool-txt)
+                          (setq te (set-marker (make-marker) (point) orig-buf))
+                          (insert "\n\n"))
+                        (when f-txt
+                          (setq fb (set-marker (make-marker) (point) orig-buf))
+                          (insert f-txt)
+                          (put-text-property (marker-position fb) (point) 'gptel 'response)
+                          (setq fe (set-marker (make-marker) (point) orig-buf))))
+                      (let ((pos (with-current-buffer wbuf (point-max))))
+                        (setq pos (macher-agent-wire--insert-synthetic-span
+                                   wbuf pos (concat "### " u-txt) 'user-prompt tid
+                                   (list (list :role "user" :content u-txt))
+                                   btype orig-buf ub ue))
+                        (when tool-txt
+                          (setq pos (macher-agent-wire--insert-synthetic-span
+                                     wbuf pos tool-txt 'tool-step tid
+                                     (list (list :role "assistant" :content nil
+                                                 :tool_calls [(:id "c1" :type "function" :function (:name "t" :arguments "{}"))])
+                                           (list :role "tool" :tool_call_id "c1" :content tool-txt))
+                                     btype orig-buf tb te)))
+                        (when f-txt
+                          (macher-agent-wire--insert-synthetic-span
+                           wbuf pos f-txt 'model-final tid
+                           (list (list :role "assistant" :content f-txt))
+                           btype orig-buf fb fe))))))
+          (unwind-protect
+              (progn
+                (add-hook 'macher-agent-wire-invalidated-hook inv-fn)
+                (add-turn 1 "Remember ALPHA-111" nil "Noted ALPHA-111.")
+                (add-turn 2 "Inspect files" "VERBOSE_TOOL_TRACE_PAYLOAD_XYZ" "Found 3 files.")
+                (add-turn 3 "Remember BRAVO-222" nil "Noted BRAVO-222.")
+                (add-turn 4 "Remember CHARLIE-333" nil "Noted CHARLIE-333.")
+
+                ;; 1. inspect-context reports all 4 turns accurately
+                (let ((report (macher-agent-wire-inspect-context orig-buf)))
+                  (expect report :to-match "4 completed turns")
+                  (expect report :to-match "Turn 1")
+                  (expect report :to-match "Turn 2")
+                  (expect report :to-match "ALPHA-111")
+                  (expect report :to-match "prunable"))
+
+                ;; 2. Guard rejects non-existent/active turn ID and tool-step drop on non-tool turn
+                (expect (macher-agent-wire-stage-context-edit orig-buf '(99)) :to-throw 'error)
+                (expect (macher-agent-wire-stage-context-edit orig-buf nil '(1)) :to-throw 'error)
+
+                ;; 3. Drop turn 1 and drop tool-step of turn 2
+                (let ((msg (macher-agent-wire-stage-context-edit orig-buf '(1) '(2))))
+                  (expect msg :to-match "SUCCESS: Scheduled context edit"))
+                (macher-agent-wire-apply-pending-context-edits orig-buf)
+
+                (let ((live-text (buffer-substring-no-properties (point-min) (point-max)))
+                      (wire-text (with-current-buffer wbuf (buffer-substring-no-properties (point-min) (point-max))))
+                      (bundles (macher-agent-wire-build-turn-bundles wbuf orig-buf (point-max) backend)))
+                  (expect live-text :not :to-match "ALPHA-111")
+                  (expect live-text :not :to-match "VERBOSE_TOOL_TRACE_PAYLOAD_XYZ")
+                  (expect live-text :to-match "Found 3 files")
+                  (expect live-text :to-match "BRAVO-222")
+                  (expect live-text :to-match "CHARLIE-333")
+                  (expect wire-text :not :to-match "ALPHA-111")
+                  (expect wire-text :not :to-match "VERBOSE_TOOL_TRACE_PAYLOAD_XYZ")
+                  (expect (mapcar (lambda (b) (plist-get b :turn-id)) bundles) :to-equal '(2 3 4))
+                  ;; Valid strict user -> assistant alternation across all surviving messages
+                  (let ((roles (cl-loop for b in bundles
+                                        append (mapcar (lambda (e) (plist-get e :role))
+                                                       (plist-get b :entries)))))
+                    (expect roles :to-equal '("user" "assistant" "user" "assistant" "user" "assistant")))
+                  ;; sync-spans produces zero spurious gap spans
+                  (macher-agent-wire-sync-spans orig-buf (point-max) backend)
+                  (expect (cl-remove-if-not (lambda (s) (eq (plist-get s :kind) 'gap))
+                                            (macher-agent-wire-collect-spans wbuf))
+                          :to-be nil)
+                  (expect (memq 'context-edited invalidations) :to-be-truthy))
+
+                ;; 4. Compact turns 2..3 into a single User -> Assistant summary pair
+                (macher-agent-wire-stage-context-edit
+                 orig-buf nil nil '(:from_turn 2 :to_turn 3 :summary "Distilled turns 2-3: 3 files and BRAVO-222."))
+                (macher-agent-wire-apply-pending-context-edits orig-buf)
+                (let* ((bundles (macher-agent-wire-build-turn-bundles wbuf orig-buf (point-max) backend))
+                       (roles (cl-loop for b in bundles
+                                       append (mapcar (lambda (e) (plist-get e :role))
+                                                      (plist-get b :entries)))))
+                  (expect (length bundles) :to-equal 2)
+                  (expect roles :to-equal '("user" "assistant" "user" "assistant"))
+                  (expect (buffer-substring-no-properties (point-min) (point-max))
+                          :to-match "Distilled turns 2-3")))
+            (remove-hook 'macher-agent-wire-invalidated-hook inv-fn)
+            (macher-agent-wire-clear-buffer orig-buf))))))
+
+  ;; --------------------------------------------------------------------------
+  ;; WIR-11: Full context replacement (replace_all) and gptel--bounds update
+  ;; --------------------------------------------------------------------------
+  (it "WIR-11: replaces all turns cleanly via replace_all and resets wire and live buffers to valid User->Assistant"
+    (with-temp-buffer
+      (markdown-mode)
+      (let* ((orig-buf (current-buffer))
+             (backend (gptel-make-openai "WIR11-Mock" :stream nil :models '(mock-model)))
+             (btype (type-of backend))
+             (wbuf (macher-agent-wire-buffer-for orig-buf t)))
+        (setq-local gptel-backend backend)
+        (setq-local macher-agent-wire-backend backend)
+        (setq-local macher-agent-wire-turn-counter 2)
+        (insert "### Old turn 1\n\nOld answer 1")
+        (let ((u-beg (set-marker (make-marker) 1 orig-buf))
+              (u-end (set-marker (make-marker) 15 orig-buf))
+              (f-beg (set-marker (make-marker) 17 orig-buf))
+              (f-end (set-marker (make-marker) 29 orig-buf)))
+          (put-text-property 17 29 'gptel 'response)
+          (let ((p (macher-agent-wire--insert-synthetic-span
+                    wbuf (point-min) "### Old turn 1" 'user-prompt 1
+                    '((:role "user" :content "Old turn 1")) btype orig-buf u-beg u-end)))
+            (macher-agent-wire--insert-synthetic-span
+             wbuf p "Old answer 1" 'model-final 1
+             '((:role "assistant" :content "Old answer 1")) btype orig-buf f-beg f-end)))
+        (unwind-protect
+            (progn
+              ;; Cannot combine replace_all with drop_turns
+              (expect (macher-agent-wire-stage-context-edit orig-buf '(1) nil nil "Fresh summary")
+                      :to-throw 'error)
+              (let ((msg (macher-agent-wire-stage-context-edit
+                          orig-buf nil nil nil "Clean working summary: DELTA-444.")))
+                (expect msg :to-match "SUCCESS: Scheduled full context replacement"))
+              (macher-agent-wire-apply-pending-context-edits orig-buf)
+              (let* ((new-wbuf (macher-agent-wire-buffer-for orig-buf nil))
+                     (live-text (buffer-substring-no-properties (point-min) (point-max)))
+                     (bundles (macher-agent-wire-build-turn-bundles new-wbuf orig-buf (point-max) backend))
+                     (roles (cl-loop for b in bundles
+                                     append (mapcar (lambda (e) (plist-get e :role))
+                                                    (plist-get b :entries)))))
+                (expect live-text :not :to-match "Old turn 1")
+                (expect live-text :to-match "Clean working summary: DELTA-444")
+                (expect (length bundles) :to-equal 1)
+                (expect roles :to-equal '("user" "assistant"))))
+          (macher-agent-wire-clear-buffer orig-buf)))))
+
+  ;; --------------------------------------------------------------------------
+  ;; WIR-12: Cache-friendly context usage signal suffix
+  ;; --------------------------------------------------------------------------
+  (it "WIR-12: formats ephemeral context usage signal honouring threshold without mutating orig-buf"
+    (with-temp-buffer
+      (markdown-mode)
+      (let* ((orig-buf (current-buffer))
+             (backend (gptel-make-openai "WIR12-Mock" :stream nil :models '(mock-model)))
+             (wbuf (macher-agent-wire-buffer-for orig-buf t))
+             (macher-agent-max-context-chars '((nil . 1000))))
+        (setq-local gptel-backend backend)
+        (insert "### Prompt\n\nAnswer")
+        (let ((ub (set-marker (make-marker) 1 orig-buf))
+              (ue (set-marker (make-marker) 11 orig-buf))
+              (fb (set-marker (make-marker) 13 orig-buf))
+              (fe (set-marker (make-marker) 19 orig-buf)))
+          (let ((p (macher-agent-wire--insert-synthetic-span
+                    wbuf (point-min) "### Prompt" 'user-prompt 1
+                    (list (list :role "user" :content (make-string 300 ?a)))
+                    (type-of backend) orig-buf ub ue)))
+            (macher-agent-wire--insert-synthetic-span
+             wbuf p "Answer" 'model-final 1
+             (list (list :role "assistant" :content (make-string 300 ?b)))
+             (type-of backend) orig-buf fb fe)))
+        (unwind-protect
+            (progn
+              (let ((macher-agent-wire-context-signal-threshold 0.5))
+                (let ((sig (macher-agent-wire--format-context-signal orig-buf)))
+                  (expect sig :to-match "\\[context: ")
+                  (expect sig :to-match "1 turn")))
+              (let ((macher-agent-wire-context-signal-threshold 0.9))
+                (expect (macher-agent-wire--format-context-signal orig-buf) :to-be nil))
+              ;; orig-buf untouched
+              (expect (buffer-substring-no-properties (point-min) (point-max))
+                      :to-equal "### Prompt\n\nAnswer"))
+          (macher-agent-wire-clear-buffer orig-buf))))))
 
 (provide 'test-wire)
 ;;; test-wire.el ends here

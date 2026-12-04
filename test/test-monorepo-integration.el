@@ -431,7 +431,75 @@
             (expect (memq #'macher-agent-sandbox--clone-context-step cc-steps) :to-be nil)
             (expect (memq #'macher-agent-vfs--clone-context-step cc-steps) :to-be nil)))
       ;; Restore clean installed state
-      (macher-agent-install))))
+      (macher-agent-install)))
+
+  (it "MONO-06: wire context pruning and replace_all immediately synchronise the Zero-Mem graph and live buffer"
+    (macher-agent-install)
+    (with-temp-buffer
+      (markdown-mode)
+      (let* ((orig-buf (current-buffer))
+             (backend (gptel-make-openai "MONO06-Mock" :stream nil :models '(mock-model)))
+             (btype (type-of backend))
+             (wbuf (macher-agent-wire-buffer-for orig-buf t))
+             (ctx (macher-agent-make-context :id "mono-06" :origin-buffer orig-buf)))
+        (setq-local macher-agent-persistent-context ctx)
+        (setq-local gptel-backend backend)
+        (setq-local macher-agent-wire-backend backend)
+        (setq-local macher-agent-wire-turn-counter 2)
+        (cl-flet ((add-turn (tid u-txt f-txt)
+                    (let (ub ue fb fe)
+                      (with-current-buffer orig-buf
+                        (goto-char (point-max))
+                        (unless (= (point) (point-min)) (insert "\n\n"))
+                        (setq ub (set-marker (make-marker) (point) orig-buf))
+                        (insert "### " u-txt)
+                        (setq ue (set-marker (make-marker) (point) orig-buf))
+                        (insert "\n\n")
+                        (setq fb (set-marker (make-marker) (point) orig-buf))
+                        (insert f-txt)
+                        (put-text-property (marker-position fb) (point) 'gptel 'response)
+                        (setq fe (set-marker (make-marker) (point) orig-buf)))
+                      (let ((p (macher-agent-wire--insert-synthetic-span
+                                wbuf (with-current-buffer wbuf (point-max))
+                                (concat "### " u-txt) 'user-prompt tid
+                                (list (list :role "user" :content u-txt))
+                                btype orig-buf ub ue)))
+                        (macher-agent-wire--insert-synthetic-span
+                         wbuf p f-txt 'model-final tid
+                         (list (list :role "assistant" :content f-txt))
+                         btype orig-buf fb fe)))))
+          (unwind-protect
+              (progn
+                (add-turn 1 "Secret project ZirconiumPhoenix" "Acknowledged ZirconiumPhoenix.")
+                (add-turn 2 "Keep project ObsidianFalcon" "Acknowledged ObsidianFalcon.")
+                (cl-flet ((graph-has-p (g needle)
+                            (let ((found nil))
+                              (maphash (lambda (_k tr)
+                                         (when (string-match-p needle (macher-agent-zero-mem-trace-text tr))
+                                           (setq found t)))
+                                       (macher-agent-zero-mem-graph-traces g))
+                              found)))
+                  ;; Index initial Zero-Mem graph: both entities present
+                  (let ((g1 (macher-agent-zero-mem--get-graph orig-buf ctx)))
+                    (expect (macher-agent-zero-mem-graph-p g1) :to-be t)
+                    (expect (graph-has-p g1 "ZirconiumPhoenix") :to-be t)
+                    (expect (graph-has-p g1 "ObsidianFalcon") :to-be t))
+                  ;; Prune turn 1 via edit_context -> Zero-Mem graph immediately drops ZirconiumPhoenix
+                  (macher-agent-wire-stage-context-edit orig-buf '(1))
+                  (macher-agent-wire-apply-pending-context-edits orig-buf)
+                  (let ((g2 (gethash (buffer-name orig-buf) macher-agent-zero-mem-vector-storage)))
+                    (expect (macher-agent-zero-mem-graph-p g2) :to-be t)
+                    (expect (graph-has-p g2 "ZirconiumPhoenix") :to-be nil)
+                    (expect (graph-has-p g2 "ObsidianFalcon") :to-be t))
+                  ;; Full replace_all -> Zero-Mem graph reflects only the distilled summary
+                  (macher-agent-wire-stage-context-edit orig-buf nil nil nil "Summary: EmeraldKestrel only.")
+                  (macher-agent-wire-apply-pending-context-edits orig-buf)
+                  (let ((g3 (gethash (buffer-name orig-buf) macher-agent-zero-mem-vector-storage)))
+                    (expect (macher-agent-zero-mem-graph-p g3) :to-be t)
+                    (expect (graph-has-p g3 "ObsidianFalcon") :to-be nil)
+                    (expect (graph-has-p g3 "EmeraldKestrel") :to-be t))))
+            (macher-agent-zero-mem-clear orig-buf t)
+            (macher-agent-wire-clear-buffer orig-buf)))))))
 
 (provide 'test-monorepo-integration)
 ;;; test-monorepo-integration.el ends here

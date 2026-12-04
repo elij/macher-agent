@@ -1463,10 +1463,14 @@ Return trimmed non-empty string or nil."
 
 ;;;; Plugin Lifecycle Management
 
-(defun macher-agent-zero-mem--on-wire-invalidated (orig-buf &optional _reason)
-  "Quietly clear Zero-Mem cache and horizon for ORIG-BUF on wire invalidation."
+(defun macher-agent-zero-mem--on-wire-invalidated (orig-buf &optional reason)
+  "Clear Zero-Mem cache and horizon for ORIG-BUF on wire invalidation.
+When REASON is `context-edited', rebuild the graph immediately from the
+updated wire buffer so pruned content disappears from the live index."
   (when (and (bufferp orig-buf) (buffer-live-p orig-buf))
-    (macher-agent-zero-mem-clear orig-buf t)))
+    (macher-agent-zero-mem-clear orig-buf t)
+    (when (eq reason 'context-edited)
+      (macher-agent-zero-mem--get-graph orig-buf))))
 
 ;;;###autoload
 (defun macher-agent-zero-mem-install ()

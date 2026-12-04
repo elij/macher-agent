@@ -30,8 +30,6 @@
 
 (defvar gptel-prompt-transform-functions)
 
-(declare-function macher-agent-sandbox-current-temp-buffer "macher-agent-sandbox" ())
-
 (funcall #'defvaralias 'macher-vfs-elisp-shims 'macher-agent-vfs-elisp-shims-mode
          "Global toggle replacing Macher file tools with VFS Elisp shims.")
 
