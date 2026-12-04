@@ -10,16 +10,16 @@
                       :type "array"
                       :optional t
                       :items (:type "integer")
-                      :description "Optional array of completed integer turn IDs to remove completely.")
+                      :description "Optional array of completed integer turn IDs to remove completely. Non-existent IDs are skipped when at least one valid edit applies; untouched standalone gap spans do not block partial edits.")
                (:name "drop_tool_steps"
                       :type "array"
                       :optional t
                       :items (:type "integer")
-                      :description "Optional array of completed integer turn IDs whose verbose tool-step trace should be removed while preserving user prompt and final assistant reply.")
+                      :description "Optional array of completed integer turn IDs whose verbose tool-step trace should be removed while preserving user prompt and final assistant reply (turns with tool steps but no final reply have their tool trace replaced with a compact placeholder). Turns without tool steps are skipped when at least one valid edit applies.")
                (:name "compact_turns"
                       :type "object"
                       :optional t
-                      :description "Optional object (:from_turn N :to_turn M :summary \"...\") replacing a contiguous range of completed turns with a single User/Assistant summary pair.")
+                      :description "Optional object (:from_turn N :to_turn M :summary \"...\") replacing a contiguous range of completed turns (including any interleaved gap spans) with a single User/Assistant summary pair.")
                (:name "replace_all"
                       :type "string"
                       :optional t
@@ -27,7 +27,7 @@
                (:name "drop_current_tool_steps"
                       :type "boolean"
                       :optional t
-                      :description "Optional boolean; when non-nil, also prune the current turn's tool-step trace upon turn completion while preserving its user prompt and final assistant reply. Cannot be combined with replace_all."))
+                      :description "Optional boolean; when non-nil, also prune the current turn's tool-step trace upon turn completion while preserving its user prompt and final assistant reply (or replacing with a compact placeholder if no final reply exists). Cannot be combined with replace_all."))
        :async t
        :function (macher-agent-with-presentation-context (&optional drop-turns drop-tool-steps compact-turns replace-all drop-current-tool-steps)
                    (unless (fboundp 'macher-agent-wire-stage-context-edit)
