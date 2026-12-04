@@ -349,17 +349,22 @@
                 (expect (macher-agent-tool-valid-p injected) :to-be-truthy)
                 (expect (gptel-tool-name injected) :to-equal "search_conversation_history"))
 
-              ;; Exercise search_parent_conversation_history :function (sync)
+              ;; Exercise search_parent_conversation_history :function (async)
+              (expect (gptel-tool-async parent-tool) :to-be t)
               (with-current-buffer child-buf
                 (macher-agent-push-routing "task-mem-06" (buffer-name orig-buf) t)
-                (let ((parent-res (funcall (gptel-tool-function parent-tool)
-                                           "telemetry beacon" 3)))
+                (let ((parent-res nil))
+                  (funcall (gptel-tool-function parent-tool)
+                           (lambda (r) (setq parent-res r))
+                           "telemetry beacon" 3)
                   (expect parent-res :to-match "Alpha telemetry beacon 9001")))
 
-              ;; Orphan buffer without parent returns error string
+              ;; Orphan buffer without parent returns error string via callback
               (with-current-buffer orphan-buf
-                (let ((err-res (funcall (gptel-tool-function parent-tool)
-                                        "telemetry beacon" 3)))
+                (let ((err-res nil))
+                  (funcall (gptel-tool-function parent-tool)
+                           (lambda (r) (setq err-res r))
+                           "telemetry beacon" 3)
                   (expect err-res :to-match "ERROR: Parent conversation buffer not available")))))
         (when (buffer-live-p orig-buf) (kill-buffer orig-buf))
         (when (buffer-live-p other-buf) (kill-buffer other-buf))

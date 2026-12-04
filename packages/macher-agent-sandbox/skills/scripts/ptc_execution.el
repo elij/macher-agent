@@ -25,12 +25,15 @@
                                             (let ((ob (macher-agent-context-owner-buffer ctx)))
                                               (when (and (bufferp ob) (buffer-live-p ob)) ob)))
                                           (current-buffer)))
+                          (delivered nil)
                           (deliver-to-gptel
                            (lambda (str-out)
-                             (if (buffer-live-p target-buf)
-                                 (with-current-buffer target-buf
-                                   (funcall callback str-out))
-                               (funcall callback str-out)))))
+                             (unless delivered
+                               (setq delivered t)
+                               (if (buffer-live-p target-buf)
+                                   (with-current-buffer target-buf
+                                     (funcall callback str-out))
+                                 (funcall callback str-out))))))
                      (funcall (symbol-function 'macher-agent-sandbox-execute-ptc-script)
                               script
                               ctx

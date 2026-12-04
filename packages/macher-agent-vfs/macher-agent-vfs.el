@@ -2671,15 +2671,23 @@ Returns string content, `:deleted' if tombstoned in VFS, or nil if absent."
         (when (file-regular-p abs-path)
           (macher-agent-vfs--read-canonical-content abs-path nil))))))
 
-(defun macher-agent-vfs--shim-live-file-table (ctx root canon-root)
+(defconst macher-agent-vfs--shim-ignored-dirs
+  '(".git" "node_modules")
+  "Directory basenames skipped during recursive VFS shim disk walks.")
+
+(defun macher-agent-vfs--shim-live-file-table (ctx root canon-root &optional start-abs start-rel)
   "Build a hash table of live workspace-relative file paths in CTX.
-Merges disk files under ROOT and CANON-ROOT with VFS overlays."
-  (let ((live (make-hash-table :test 'equal)))
-    (when (file-directory-p canon-root)
+Merges disk files under ROOT and CANON-ROOT (optionally scoped to
+START-ABS and START-REL) with VFS overlays."
+  (let* ((live (make-hash-table :test 'equal))
+         (walk-root (or start-abs canon-root))
+         (walk-rel (or start-rel ""))
+         (rel-prefix-guard (if (string-empty-p walk-rel) "" (concat walk-rel "/"))))
+    (when (file-directory-p walk-root)
       (cl-labels
           ((walk (dir rel-prefix)
              (dolist (name (directory-files dir nil "\\`[^.]\\|\\`\\.[^.]" t))
-               (unless (string= name ".git")
+               (unless (member name macher-agent-vfs--shim-ignored-dirs)
                  (let ((full (expand-file-name name dir))
                        (rel (if (string-empty-p rel-prefix)
                                 name
@@ -2690,7 +2698,7 @@ Merges disk files under ROOT and CANON-ROOT with VFS overlays."
                      (walk full rel))
                     ((file-regular-p full)
                      (puthash rel t live))))))))
-        (walk canon-root "")))
+        (walk walk-root walk-rel)))
     (dolist (pair (macher-agent-vfs--layer-all-pairs ctx))
       (let* ((entry (car pair))
              (raw-path (macher-agent-vfs-entry-path entry))
@@ -2699,7 +2707,10 @@ Merges disk files under ROOT and CANON-ROOT with VFS overlays."
                     (or (macher-agent-vfs--fast-rel-key raw-path root canon-root)
                         (ignore-errors
                           (macher-agent-vfs-normalize-path-key raw-path ctx canon-root))))))
-        (when (and (stringp rel) (not (string-empty-p rel)))
+        (when (and (stringp rel)
+                   (not (string-empty-p rel))
+                   (or (string-empty-p rel-prefix-guard)
+                       (string-prefix-p rel-prefix-guard rel)))
           (if (stringp curr)
               (puthash rel t live)
             (remhash rel live)))))
@@ -2710,15 +2721,25 @@ Merges disk files under ROOT and CANON-ROOT with VFS overlays."
   (cond
    ((string-empty-p rel) (and (file-directory-p canon-root) t))
    ((stringp (macher-agent-vfs--shim-read-text ctx root abs-path rel)) nil)
+   ((file-directory-p abs-path) t)
    (t
     (let ((prefix (concat rel "/"))
           (found nil))
-      (maphash (lambda (k _v)
-                 (when (and (not found) (string-prefix-p prefix k))
-                   (setq found t)))
-               (macher-agent-vfs--shim-live-file-table ctx root canon-root))
-      (or found
-          (and (file-directory-p abs-path) t))))))
+      (dolist (pair (macher-agent-vfs--layer-all-pairs ctx))
+        (unless found
+          (let* ((entry (car pair))
+                 (curr (macher-agent-vfs-entry-curr entry)))
+            (when (stringp curr)
+              (let* ((raw-path (macher-agent-vfs-entry-path entry))
+                     (entry-rel (when (stringp raw-path)
+                                  (or (macher-agent-vfs--fast-rel-key raw-path root canon-root)
+                                      (ignore-errors
+                                        (macher-agent-vfs-normalize-path-key
+                                         raw-path ctx canon-root))))))
+                (when (and (stringp entry-rel)
+                           (string-prefix-p prefix entry-rel))
+                  (setq found t)))))))
+      found))))
 
 (defun macher-agent-vfs--shim-insert-file-contents (filename &optional _visit beg end replace)
   "VFS shim for `insert-file-contents' reading FILENAME into PTC temp buffer.
@@ -2793,8 +2814,7 @@ Supports optional FULL, MATCH, NOSORT, and COUNT parameters."
          (rel (nth 4 resolved)))
     (unless (macher-agent-vfs--shim-directory-p ctx root canon-root abs-path rel)
       (error "Opening directory: No such directory in workspace VFS, %s" directory))
-    (let* ((live (macher-agent-vfs--shim-live-file-table ctx root canon-root))
-           (prefix (if (string-empty-p rel) "" (concat rel "/")))
+    (let* ((prefix (if (string-empty-p rel) "" (concat rel "/")))
            (entries (make-hash-table :test 'equal)))
       (puthash "." t entries)
       (puthash ".." t entries)
@@ -2807,15 +2827,24 @@ Supports optional FULL, MATCH, NOSORT, and COUNT parameters."
               (cond
                ((and pair (null (macher-agent-vfs-entry-curr (car pair)))) nil)
                (t (puthash name t entries)))))))
-      (maphash
-       (lambda (k _v)
-         (when (string-prefix-p prefix k)
-           (let* ((rest (substring k (length prefix)))
-                  (slash (string-search "/" rest))
-                  (child (if slash (substring rest 0 slash) rest)))
-             (unless (string-empty-p child)
-               (puthash child t entries)))))
-       live)
+      (dolist (pair (macher-agent-vfs--layer-all-pairs ctx))
+        (let* ((entry (car pair))
+               (curr (macher-agent-vfs-entry-curr entry)))
+          (when (stringp curr)
+            (let* ((raw-path (macher-agent-vfs-entry-path entry))
+                   (entry-rel (when (stringp raw-path)
+                                (or (macher-agent-vfs--fast-rel-key raw-path root canon-root)
+                                    (ignore-errors
+                                      (macher-agent-vfs-normalize-path-key
+                                       raw-path ctx canon-root))))))
+              (when (and (stringp entry-rel)
+                         (not (string-empty-p entry-rel))
+                         (string-prefix-p prefix entry-rel))
+                (let* ((rest (substring entry-rel (length prefix)))
+                       (slash (string-search "/" rest))
+                       (child (if slash (substring rest 0 slash) rest)))
+                  (unless (string-empty-p child)
+                    (puthash child t entries))))))))
       (let ((names nil))
         (maphash (lambda (nm _v)
                    (when (or (null match) (string-match-p match nm))
@@ -2841,7 +2870,7 @@ Optional INCLUDE-DIRECTORIES includes matching virtual and disk directories."
          (rel (nth 4 resolved)))
     (unless (macher-agent-vfs--shim-directory-p ctx root canon-root abs-path rel)
       (error "Opening directory: No such directory in workspace VFS, %s" dir))
-    (let* ((live (macher-agent-vfs--shim-live-file-table ctx root canon-root))
+    (let* ((live (macher-agent-vfs--shim-live-file-table ctx root canon-root abs-path rel))
            (prefix (if (string-empty-p rel) "" (concat rel "/")))
            (dir-prefix (if (or (string= dir ".") (string= dir "./") (string-empty-p dir))
                            ""
@@ -2956,6 +2985,22 @@ When OK-IF-ALREADY-EXISTS is non-nil, overwrite an existing destination."
   (macher-agent-vfs--shim-resolve-path dir)
   nil)
 
+(defun macher-agent-vfs--make-async-shim-fn (fn)
+  "Wrap VFS shim FN to conform to the `gptel-tool' `:async t' callback protocol."
+  (lambda (callback &rest args)
+    (condition-case err
+        (let ((res (apply fn args)))
+          (when (functionp callback)
+            (funcall callback res))
+          res)
+      (error
+       (if (bound-and-true-p macher-agent-sandbox-active-ptc-execution)
+           (signal (car err) (cdr err))
+         (let ((msg (format "ERROR: %s" (error-message-string err))))
+           (when (functionp callback)
+             (funcall callback msg))
+           msg))))))
+
 (defun macher-agent-vfs--ensure-elisp-shim-tools ()
   "Build and cache the VFS Elisp shim `gptel-tool' structs."
   (unless macher-agent-vfs--elisp-read-shim-tools
@@ -2965,50 +3010,56 @@ When OK-IF-ALREADY-EXISTS is non-nil, overwrite an existing destination."
             :name "insert-file-contents"
             :description "Insert contents of workspace VFS file FILENAME into the active temp buffer at point (call inside `with-temp-buffer'). Returns (FILENAME LENGTH)."
             :category "vfs-elisp"
+            :async t
             :args '((:name "filename" :type "string" :description "Workspace-relative or workspace-rooted file path.")
                     (:name "visit" :type "boolean" :optional t :description "Ignored in VFS.")
                     (:name "beg" :type "integer" :optional t :description "Optional start offset.")
                     (:name "end" :type "integer" :optional t :description "Optional end offset.")
                     (:name "replace" :type "boolean" :optional t :description "When non-nil, replace active temp buffer contents."))
-            :function #'macher-agent-vfs--shim-insert-file-contents)
+            :function (macher-agent-vfs--make-async-shim-fn #'macher-agent-vfs--shim-insert-file-contents))
            (gptel-make-tool
             :name "directory-files"
             :description "List entries in workspace VFS directory DIRECTORY (merges disk and VFS changes)."
             :category "vfs-elisp"
+            :async t
             :args '((:name "directory" :type "string" :description "Workspace-relative directory path (for example \".\").")
                     (:name "full" :type "boolean" :optional t :description "When non-nil, prefix entries with DIRECTORY.")
                     (:name "match" :type "string" :optional t :description "Optional regexp matching entry names.")
                     (:name "nosort" :type "boolean" :optional t :description "When non-nil, skip sorting.")
                     (:name "count" :type "integer" :optional t :description "Optional max entries to return."))
-            :function #'macher-agent-vfs--shim-directory-files)
+            :function (macher-agent-vfs--make-async-shim-fn #'macher-agent-vfs--shim-directory-files))
            (gptel-make-tool
             :name "directory-files-recursively"
             :description "Recursively list workspace VFS files under DIR matching REGEXP."
             :category "vfs-elisp"
+            :async t
             :args '((:name "dir" :type "string" :description "Workspace-relative starting directory (for example \".\").")
                     (:name "regexp" :type "string" :description "Regexp matching file basenames (for example \"\\\\.rs$\" or \".*\").")
                     (:name "include-directories" :type "boolean" :optional t :description "When non-nil, include matching directories.")
                     (:name "predicate" :type "boolean" :optional t :description "Ignored in VFS.")
                     (:name "follow-symlinks" :type "boolean" :optional t :description "Ignored in VFS."))
-            :function #'macher-agent-vfs--shim-directory-files-recursively)
+            :function (macher-agent-vfs--make-async-shim-fn #'macher-agent-vfs--shim-directory-files-recursively))
            (gptel-make-tool
             :name "file-exists-p"
             :description "Return t if FILENAME exists as a file or directory in the workspace VFS."
             :category "vfs-elisp"
+            :async t
             :args '((:name "filename" :type "string" :description "Workspace-relative file or directory path."))
-            :function #'macher-agent-vfs--shim-file-exists-p)
+            :function (macher-agent-vfs--make-async-shim-fn #'macher-agent-vfs--shim-file-exists-p))
            (gptel-make-tool
             :name "file-directory-p"
             :description "Return t if FILENAME is a directory in the workspace VFS."
             :category "vfs-elisp"
+            :async t
             :args '((:name "filename" :type "string" :description "Workspace-relative path."))
-            :function #'macher-agent-vfs--shim-file-directory-p)
+            :function (macher-agent-vfs--make-async-shim-fn #'macher-agent-vfs--shim-file-directory-p))
            (gptel-make-tool
             :name "file-regular-p"
             :description "Return t if FILENAME is a regular file in the workspace VFS."
             :category "vfs-elisp"
+            :async t
             :args '((:name "filename" :type "string" :description "Workspace-relative file path."))
-            :function #'macher-agent-vfs--shim-file-regular-p))))
+            :function (macher-agent-vfs--make-async-shim-fn #'macher-agent-vfs--shim-file-regular-p)))))
   (unless macher-agent-vfs--elisp-write-shim-tools
     (setq macher-agent-vfs--elisp-write-shim-tools
           (list
@@ -3016,6 +3067,7 @@ When OK-IF-ALREADY-EXISTS is non-nil, overwrite an existing destination."
             :name "write-region"
             :description "Write START..END of active temp buffer (or string START when START is a string, or whole buffer when START is nil) to workspace VFS file FILENAME."
             :category "vfs-elisp"
+            :async t
             :args '((:name "start" :type "string" :description "Buffer start integer, string to write directly, or nil for whole temp buffer.")
                     (:name "end" :type "integer" :description "Buffer end integer (pass nil when START is a string or nil).")
                     (:name "filename" :type "string" :description "Workspace-relative destination file path.")
@@ -3023,40 +3075,44 @@ When OK-IF-ALREADY-EXISTS is non-nil, overwrite an existing destination."
                     (:name "visit" :type "boolean" :optional t :description "Ignored in VFS.")
                     (:name "lockname" :type "string" :optional t :description "Ignored in VFS.")
                     (:name "mustbenew" :type "boolean" :optional t :description "When non-nil, error if file already exists."))
-            :function #'macher-agent-vfs--shim-write-region)
+            :function (macher-agent-vfs--make-async-shim-fn #'macher-agent-vfs--shim-write-region))
            (gptel-make-tool
             :name "delete-file"
             :description "Mark workspace VFS file FILENAME as deleted (in-memory VFS only)."
             :category "vfs-elisp"
+            :async t
             :args '((:name "filename" :type "string" :description "Workspace-relative file path to delete.")
                     (:name "trash" :type "boolean" :optional t :description "Ignored in VFS."))
-            :function #'macher-agent-vfs--shim-delete-file)
+            :function (macher-agent-vfs--make-async-shim-fn #'macher-agent-vfs--shim-delete-file))
            (gptel-make-tool
             :name "rename-file"
             :description "Rename/move FILE to NEWNAME in workspace VFS."
             :category "vfs-elisp"
+            :async t
             :args '((:name "file" :type "string" :description "Source workspace-relative file path.")
                     (:name "newname" :type "string" :description "Destination workspace-relative file path.")
                     (:name "ok-if-already-exists" :type "boolean" :optional t :description "When non-nil, overwrite existing destination."))
-            :function #'macher-agent-vfs--shim-rename-file)
+            :function (macher-agent-vfs--make-async-shim-fn #'macher-agent-vfs--shim-rename-file))
            (gptel-make-tool
             :name "copy-file"
             :description "Copy FILE to NEWNAME in workspace VFS."
             :category "vfs-elisp"
+            :async t
             :args '((:name "file" :type "string" :description "Source workspace-relative file path.")
                     (:name "newname" :type "string" :description "Destination workspace-relative file path.")
                     (:name "ok-if-already-exists" :type "boolean" :optional t :description "When non-nil, overwrite existing destination.")
                     (:name "keep-time" :type "boolean" :optional t :description "Ignored in VFS.")
                     (:name "preserve-uid-gid" :type "boolean" :optional t :description "Ignored in VFS.")
                     (:name "preserve-permissions" :type "boolean" :optional t :description "Ignored in VFS."))
-            :function #'macher-agent-vfs--shim-copy-file)
+            :function (macher-agent-vfs--make-async-shim-fn #'macher-agent-vfs--shim-copy-file))
            (gptel-make-tool
             :name "make-directory"
             :description "Validate virtual workspace directory DIR in workspace VFS."
             :category "vfs-elisp"
+            :async t
             :args '((:name "dir" :type "string" :description "Workspace-relative directory path.")
                     (:name "parents" :type "boolean" :optional t :description "Ignored in VFS."))
-            :function #'macher-agent-vfs--shim-make-directory)))))
+            :function (macher-agent-vfs--make-async-shim-fn #'macher-agent-vfs--shim-make-directory))))))
 
 (defun macher-agent-vfs-elisp-shim-tools (&optional mode)
   "Return VFS Elisp shim `gptel-tool' structs for MODE (`all', `read', `write')."

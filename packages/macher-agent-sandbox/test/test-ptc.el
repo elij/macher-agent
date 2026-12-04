@@ -465,6 +465,100 @@
             (expect ptc-err :to-be nil)
             (expect ptc-res :to-match "SUCCESS")
             (expect delivered :to-equal "subagent-done"))))))
+
+  ;; --------------------------------------------------------------------------
+  ;; PTC-12: Cooperative async yielding, CPU timeout, and once-only callbacks
+  ;; --------------------------------------------------------------------------
+  (it "PTC-12: yields cooperatively to Emacs timers, enforces CPU budget, and fires callbacks once"
+    (macher-agent-test-with-git-workspace (_root ctx owner-buf)
+      (with-current-buffer owner-buf
+        ;; 1. Deferred async execution yields to concurrent Emacs timers
+        (let ((macher-agent-sandbox--force-async-yield t)
+              (macher-agent-sandbox-time-slice-seconds 0.002)
+              (timer-ran nil)
+              (res nil)
+              (err nil))
+          (macher-agent-sandbox-execute-ptc-script
+           "(let ((i 0) (acc 0)) (while (< i 3000) (setq acc (+ acc i) i (1+ i))) acc)"
+           ctx owner-buf
+           (lambda (r) (setq res r))
+           (lambda (e) (setq err e)))
+          ;; Must NOT have completed synchronously before returning control
+          (expect res :to-be nil)
+          (run-at-time 0 nil (lambda () (setq timer-ran t)))
+          (macher-agent-test-wait-until (lambda () (or res err)) 5.0)
+          (expect err :to-be nil)
+          (expect res :to-equal 4498500)
+          (expect timer-ran :to-be t))
+
+        ;; 2. Infinite loop terminates cleanly on CPU budget with single error callback
+        (let ((macher-agent-sandbox--force-async-yield t)
+              (macher-agent-sandbox-time-slice-seconds 0.005)
+              (macher-agent-sandbox-max-cpu-seconds 0.05)
+              (err-count 0)
+              (last-err nil))
+          (macher-agent-sandbox-execute-ptc-script
+           "(while t nil)"
+           ctx owner-buf
+           #'ignore
+           (lambda (e) (setq err-count (1+ err-count) last-err e)))
+          (macher-agent-test-wait-until (lambda () (> err-count 0)) 5.0)
+          (sleep-for 0.03)
+          (expect err-count :to-equal 1)
+          (expect (plist-get last-err :error) :to-match "maximum CPU execution time"))
+
+        ;; 3. Missing tool fires on-error exactly once (no duplicate FSM callbacks)
+        (let ((err-count 0)
+              (last-err nil))
+          (macher-agent-sandbox-execute-ptc-script
+           "(ghost-missing-tool 123)"
+           ctx owner-buf
+           #'ignore
+           (lambda (e) (setq err-count (1+ err-count) last-err e))
+           '(ghost-missing-tool))
+          (expect err-count :to-equal 1)
+          (expect (plist-get last-err :error) :to-match "not accessible")))))
+
+  ;; --------------------------------------------------------------------------
+  ;; PTC-13: Callback-taking ptc-function tools dispatch via async gptel-tool-function
+  ;; --------------------------------------------------------------------------
+  (it "PTC-13: dispatches callback-taking ptc-function tools asynchronously with padded args"
+    (macher-agent-test-with-git-workspace (_root ctx owner-buf)
+      (let* ((seen-args nil)
+             (tool-sym 'macher-agent-ptc13-cb-tool)
+             (cb-tool (gptel-make-tool
+                       :name "ptc13_cb_tool"
+                       :description "Async tool whose ptc-function accepts callback"
+                       :category "execution"
+                       :async t
+                       :args '((:name "buf" :type "string")
+                               (:name "cmd" :type "string" :optional t)
+                               (:name "timeout" :type "number" :optional t))
+                       :function (lambda (callback buf cmd timeout)
+                                   (setq seen-args (list buf cmd timeout))
+                                   (run-at-time 0.01 nil
+                                                (lambda ()
+                                                  (funcall callback (format "ok:%s:%s:%s" buf cmd timeout))))))))
+        (put tool-sym 'ptc-function
+             (lambda (buf &optional cmd _context _root timeout callback)
+               (if (functionp callback)
+                   (funcall callback (format "direct:%s:%s:%s" buf cmd timeout))
+                 (error "Should not take blocking fallback without callback"))))
+        (unwind-protect
+            (with-current-buffer owner-buf
+              (let ((res nil)
+                    (err nil))
+                (macher-agent-sandbox-execute-ptc-script
+                 "(ptc13-cb-tool \"*eshell*\" \"ls\")"
+                 ctx owner-buf
+                 (lambda (r) (setq res r))
+                 (lambda (e) (setq err e))
+                 '("ptc13_cb_tool") (list cb-tool))
+                (macher-agent-test-wait-until (lambda () (or res err)) 5.0)
+                (expect err :to-be nil)
+                (expect seen-args :to-equal '("*eshell*" "ls" nil))
+                (expect res :to-equal "ok:*eshell*:ls:nil")))
+          (cl-remprop tool-sym 'ptc-function)))))
 )
 
 (provide 'test-ptc)

@@ -1667,6 +1667,7 @@
              (err nil)
              (escape-err nil)
              (buf-err nil))
+        (expect (cl-every #'gptel-tool-async shims) :to-be t)
         (with-current-buffer owner-buf
           (setq-local gptel-pre-tool-call-functions (list #'macher-agent-enforce-tool-scope))
           (macher-agent-sandbox-execute-ptc-script
