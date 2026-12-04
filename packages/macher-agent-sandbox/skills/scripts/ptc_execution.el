@@ -14,6 +14,7 @@
                    (let* ((fsm (macher-agent-get-active-fsm))
                           (info (when fsm (ignore-errors (gptel-fsm-info fsm))))
                           (primitives (when info (plist-get info :ptc-primitives)))
+                          (ptc-tools (when info (plist-get info :ptc-tools)))
                           (origin-buf (or (when info (plist-get info :buffer))
                                           (current-buffer)))
                           (ctx (or (macher-agent-resolve-context origin-buf)
@@ -51,4 +52,5 @@
                                           ((and (listp err) (plist-get err :error))
                                            (format "ERROR: %s" (plist-get err :error)))
                                           (t (format "ERROR: %S" err)))))
-                              primitives)))))
+                              primitives
+                              ptc-tools)))))

@@ -2154,7 +2154,7 @@ Invokes ASYNC-FN when transformation finishes."
 
     (when (and active-fsm context)
       (macher-agent-set-fsm-info active-fsm
-                                  (plist-put (gptel-fsm-info active-fsm) :macher-agent-context context)))
+                                 (plist-put (gptel-fsm-info active-fsm) :macher-agent-context context)))
 
     (run-hook-with-args 'macher-agent-pre-prompt-compile-hook
                         active-fsm temp-buf orig-buf info)
@@ -2225,7 +2225,7 @@ Invokes ASYNC-FN when transformation finishes."
           (when (fboundp 'gptel-fsm-prompt)
             (with-no-warnings (setf (gptel-fsm-prompt active-fsm) redirect-text)))
           (macher-agent-set-fsm-info active-fsm
-                                      (plist-put (gptel-fsm-info active-fsm) :prompt redirect-text))))
+                                     (plist-put (gptel-fsm-info active-fsm) :prompt redirect-text))))
 
       (run-hook-with-args 'macher-agent-prepare-wire-prompt-hook
                           active-fsm temp-buf orig-buf state payload prompt-start-marker)
@@ -2524,6 +2524,11 @@ scope submission and error checks to that task ID."
 
 ;;; Tool Scope Enforcement and Buffer Setup
 
+(defvar macher-agent-extra-authorised-tools nil
+  "Dynamic list of extra `gptel-tool' structs authorised during dispatch.
+Plugins such as sandboxed executors may let-bind this around inner tool
+dispatch when declared FSM tools are collapsed to a gateway tool.")
+
 (defun macher-agent-enforce-tool-scope (tool &optional fsm &rest _args)
   "Enforce that TOOL is within the authorised scope of FSM."
   (let* ((canonical-name (macher-agent-canonical-tool-name tool))
@@ -2531,7 +2536,8 @@ scope submission and error checks to that task ID."
          (info (when fsm-obj (ignore-errors (gptel-fsm-info fsm-obj))))
          (fsm-tools (or (when info (plist-get info :tools))
                         (bound-and-true-p gptel-tools)))
-         (authorised-names (mapcar #'macher-agent-canonical-tool-name fsm-tools)))
+         (authorised-names (mapcar #'macher-agent-canonical-tool-name
+                                   (append fsm-tools macher-agent-extra-authorised-tools))))
     (unless (and canonical-name (member canonical-name authorised-names))
       (list
        :block (format "ERROR: Tool '%s' is not accessible in this context or is no longer available. Please select another tool or approach."

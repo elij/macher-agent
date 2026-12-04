@@ -312,6 +312,159 @@
           (macher-agent-test-wait-until (lambda () (or res-mixed err-mixed)) 5.0)
           (expect err-mixed :to-be nil)
           (expect res-mixed :to-equal 180)))))
+
+  ;; --------------------------------------------------------------------------
+  ;; PTC-09: Global macher-ptc-only strips tools and injects discovery directive
+  ;; --------------------------------------------------------------------------
+  (it "PTC-09: macher-ptc-only strips enabled and auto-injected tools leaving only ptc_execution"
+    (macher-agent-test-with-git-workspace (_root ctx owner-buf)
+      (let* ((read-tool (gptel-make-tool
+                         :name "ptc09_read"
+                         :description "Read a workspace item"
+                         :category "perception"
+                         :args '((:name "path" :type "string" :description "Target path"))
+                         :function (lambda (path) (format "READ:%s" path))))
+             (write-tool (gptel-make-tool
+                          :name "ptc09_write"
+                          :description "Write a workspace item"
+                          :category "execution"
+                          :args '((:name "path" :type "string" :description "Target path")
+                                  (:name "body" :type "string" :description "Content"))
+                          :function (lambda (path body) (format "WROTE:%s:%s" path body))))
+             (macher-ptc-only t))
+        (with-current-buffer owner-buf
+          (setq-local gptel-tools (list read-tool write-tool))
+          ;; Simulate active subagent route so auto-enable injects submit_task_result
+          (setq-local macher-agent-current-task-id "task-ptc09")
+          (let* ((tx-state (macher-agent--compile-transmission-payload owner-buf nil nil nil ctx))
+                 (tx-tools (macher-agent-transmission-state-tools tx-state))
+                 (tx-tool-names (mapcar #'macher-agent-canonical-tool-name tx-tools))
+                 (compiled (macher-agent-transmission-state-compiled-prompt tx-state))
+                 (sb-plugin (plist-get (macher-agent-transmission-state-plugins tx-state) :sandbox))
+                 (prims (plist-get sb-plugin :ptc-primitives))
+                 (ptc-tools (plist-get sb-plugin :ptc-tools)))
+            ;; Only ptc_execution is declared in transmission tools
+            (expect tx-tool-names :to-equal '("ptc_execution"))
+            ;; Buffer-local gptel-tools was NOT mutated/wiped
+            (expect (mapcar #'gptel-tool-name gptel-tools)
+                    :to-equal '("ptc09_read" "ptc09_write"))
+            ;; Allow list contains buffer tools AND auto-injected submit_task_result
+            (expect (member "ptc09_read" prims) :to-be-truthy)
+            (expect (member "ptc09_write" prims) :to-be-truthy)
+            (expect (member "submit_task_result" prims) :to-be-truthy)
+            (expect (member "ptc_execution" prims) :to-be nil)
+            (expect (length ptc-tools) :to-equal 3)
+            ;; Compiled directive mentions discovery functions and submit_task_result core directive
+            ;; but does NOT embed individual tool defun schemas
+            (expect compiled :to-match "PTC-ONLY EXECUTION MODE")
+            (expect compiled :to-match "list-ptc-tools")
+            (expect compiled :to-match "describe-ptc-tool")
+            (expect compiled :to-match "submit_task_result")
+            (expect compiled :not :to-match "defun ptc09-read")
+            (expect compiled :not :to-match "defun ptc09-write"))))))
+
+  ;; --------------------------------------------------------------------------
+  ;; PTC-10: Sandbox discovery and strict allow-list enforcement in PTC-only mode
+  ;; --------------------------------------------------------------------------
+  (it "PTC-10: discovers and executes only allow-listed tools under macher-ptc-only"
+    (macher-agent-test-with-git-workspace (_root ctx owner-buf)
+      (let* ((allowed-tool (gptel-make-tool
+                            :name "ptc10_echo"
+                            :description "Echo an input string"
+                            :category "execution"
+                            :args '((:name "text" :type "string" :description "Text to echo"))
+                            :function (lambda (text) (format "ECHO:%s" text))))
+             (blocked-tool (gptel-make-tool
+                            :name "ptc10_secret"
+                            :description "Secret forbidden tool"
+                            :category "execution"
+                            :args nil
+                            :function (lambda () "SECRET")))
+             (ptc-tool (macher-agent-resolve-tool "ptc_execution" nil nil ctx))
+             (fsm (gptel-make-fsm :info (list :tools (list ptc-tool)
+                                              :buffer owner-buf
+                                              :ptc-primitives '("ptc10_echo")
+                                              :ptc-tools (list allowed-tool))))
+             (macher-ptc-only t)
+             (macher-agent-active-fsm fsm)
+             (list-res nil)
+             (desc-res nil)
+             (exec-res nil)
+             (deny-err nil))
+        (unwind-protect
+            (progn
+              (puthash "ptc10_secret" blocked-tool macher-agent-tools-registry)
+              (with-current-buffer owner-buf
+                (setq-local gptel-tools (list allowed-tool))
+                (setq-local gptel-pre-tool-call-functions (list #'macher-agent-enforce-tool-scope))
+
+                ;; 1. list-ptc-tools shows only ptc10-echo, never ptc10-secret
+                (macher-agent-sandbox-execute-ptc-script
+                 "(list-ptc-tools)" ctx owner-buf
+                 (lambda (r) (setq list-res r)) #'ignore
+                 '("ptc10_echo") (list allowed-tool))
+                (expect list-res :to-match "ptc10-echo")
+                (expect list-res :not :to-match "ptc10-secret")
+
+                ;; 2. describe-ptc-tool describes allowed tool and rejects non-enabled tool
+                (macher-agent-sandbox-execute-ptc-script
+                 "(list (describe-ptc-tool \"ptc10-echo\") (describe-ptc-tool \"ptc10-secret\"))"
+                 ctx owner-buf
+                 (lambda (r) (setq desc-res r)) #'ignore
+                 '("ptc10_echo") (list allowed-tool))
+                (expect (car desc-res) :to-match "defun ptc10-echo")
+                (expect (car desc-res) :to-match "Text to echo")
+                (expect (cadr desc-res) :to-match "not enabled in this sandbox")
+
+                ;; 3. Calling allow-listed tool succeeds even with enforce-tool-scope active
+                (macher-agent-sandbox-execute-ptc-script
+                 "(ptc10-echo \"hello\")" ctx owner-buf
+                 (lambda (r) (setq exec-res r)) #'ignore
+                 '("ptc10_echo") (list allowed-tool))
+                (expect exec-res :to-equal "ECHO:hello")
+
+                ;; 4. Calling non-allow-listed tool fails inside sandbox
+                (macher-agent-sandbox-execute-ptc-script
+                 "(ptc10-secret)" ctx owner-buf
+                 (lambda (_r) (error "Should not succeed"))
+                 (lambda (e) (setq deny-err e))
+                 '("ptc10_echo") (list allowed-tool))
+                (expect (plist-get deny-err :status) :to-equal 'error)
+                (expect (plist-get deny-err :error) :to-match "Void or forbidden function")))
+          (remhash "ptc10_secret" macher-agent-tools-registry)))))
+
+  ;; --------------------------------------------------------------------------
+  ;; PTC-11: Subagent submit_task_result works inside ptc_execution in PTC-only mode
+  ;; --------------------------------------------------------------------------
+  (it "PTC-11: allows subagent submit_task_result inside ptc_execution under macher-ptc-only"
+    (macher-agent-test-with-git-workspace (_root ctx owner-buf)
+      (let* ((macher-ptc-only t)
+             (delivered nil)
+             (ptc-res nil)
+             (ptc-err nil))
+        (with-current-buffer owner-buf
+          (setq-local macher-agent-current-task-id "task-ptc11")
+          (setq-local gptel-tools nil)
+          ;; Compile transmission: auto-enables submit_task_result, then PTC-only moves it into sandbox
+          (let* ((tx-state (macher-agent--compile-transmission-payload owner-buf nil nil nil ctx))
+                 (sb (plist-get (macher-agent-transmission-state-plugins tx-state) :sandbox))
+                 (prims (plist-get sb :ptc-primitives))
+                 (ptc-tools (plist-get sb :ptc-tools)))
+            (expect (mapcar #'macher-agent-canonical-tool-name
+                            (macher-agent-transmission-state-tools tx-state))
+                    :to-equal '("ptc_execution"))
+            (cl-letf (((symbol-function 'macher-agent-deliver-staged-submission)
+                       (lambda (_buf &optional _force)
+                         (setq delivered macher-agent-task-result))))
+              (macher-agent-sandbox-execute-ptc-script
+               "(submit-task-result \"subagent-done\")"
+               ctx owner-buf
+               (lambda (r) (setq ptc-res r))
+               (lambda (e) (setq ptc-err e))
+               prims ptc-tools))
+            (expect ptc-err :to-be nil)
+            (expect ptc-res :to-match "SUCCESS")
+            (expect delivered :to-equal "subagent-done"))))))
 )
 
 (provide 'test-ptc)
