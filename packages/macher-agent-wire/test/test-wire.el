@@ -1970,7 +1970,116 @@ Returns a plist with `:step-snapshot', `:turn1-contents', and `:fsm'."
               ;; orig-buf untouched
               (expect (buffer-substring-no-properties (point-min) (point-max))
                       :to-equal "### Prompt\n\nAnswer"))
-          (macher-agent-wire-clear-buffer orig-buf))))))
+          (macher-agent-wire-clear-buffer orig-buf)))))
+
+  ;; --------------------------------------------------------------------------
+  ;; WIR-13: Reasoning-only / empty model-final entries receive visible fallback
+  ;; --------------------------------------------------------------------------
+  (it "WIR-13: preserves thought blocks and thoughtSignature while ensuring non-empty visible output on reasoning-only replies"
+    (let* ((gemini-entry
+            (list :role "model"
+                  :parts (vector (list :text "Internal plan" :thought t)
+                                 (list :text "" :thoughtSignature "SIG-EMPTY-1"))))
+           (gemini-with-text
+            (list :role "model"
+                  :parts (vector (list :text "Internal plan" :thought t)
+                                 (list :text "Visible reply"))))
+           (anthropic-entry
+            (list :role "assistant"
+                  :content (vector (list :type "thinking" :thinking "Deep thought")))))
+      (expect (macher-agent-wire--entry-has-visible-output-p gemini-entry) :to-be nil)
+      (expect (macher-agent-wire--entry-has-visible-output-p gemini-with-text) :to-be-truthy)
+      (expect (macher-agent-wire--entry-has-visible-output-p anthropic-entry) :to-be nil)
+      (let* ((patched-g (macher-agent-wire--ensure-entry-visible-text
+                         gemini-entry "[No visible response]"))
+             (g-parts (append (plist-get patched-g :parts) nil))
+             (patched-a (macher-agent-wire--ensure-entry-visible-text
+                         anthropic-entry "[No visible response]"))
+             (a-blocks (append (plist-get patched-a :content) nil)))
+        (expect (macher-agent-wire--entry-has-visible-output-p patched-g) :to-be-truthy)
+        (expect (length g-parts) :to-equal 2)
+        (expect (plist-get (nth 0 g-parts) :thought) :to-be t)
+        (expect (plist-get (nth 1 g-parts) :text) :to-equal "[No visible response]")
+        (expect (plist-get (nth 1 g-parts) :thoughtSignature) :to-equal "SIG-EMPTY-1")
+        (expect (macher-agent-wire--entry-has-visible-output-p patched-a) :to-be-truthy)
+        (expect (length a-blocks) :to-equal 2)
+        (expect (plist-get (nth 1 a-blocks) :text) :to-equal "[No visible response]"))))
+
+  ;; --------------------------------------------------------------------------
+  ;; WIR-14: drop_current_tool_steps prunes active turn tool trace on DONE
+  ;; --------------------------------------------------------------------------
+  (it "WIR-14: prunes current turn tool-step span on DONE alone and combined with drop_turns"
+    (with-temp-buffer
+      (markdown-mode)
+      (let* ((orig-buf (current-buffer))
+             (backend (gptel-make-openai "WIR14-Mock" :stream nil :models '(mock-model)))
+             (btype (type-of backend))
+             (wbuf (macher-agent-wire-buffer-for orig-buf t)))
+        (setq-local gptel-backend backend)
+        (setq-local macher-agent-wire-backend backend)
+        (setq-local macher-agent-wire-turn-counter 1)
+        (cl-flet ((add-turn (tid u-txt tool-txt f-txt)
+                    (let (ub ue tb te fb fe)
+                      (with-current-buffer orig-buf
+                        (goto-char (point-max))
+                        (unless (= (point) (point-min)) (insert "\n\n"))
+                        (setq ub (set-marker (make-marker) (point) orig-buf))
+                        (insert "### " u-txt)
+                        (setq ue (set-marker (make-marker) (point) orig-buf))
+                        (insert "\n\n")
+                        (when tool-txt
+                          (setq tb (set-marker (make-marker) (point) orig-buf))
+                          (insert tool-txt)
+                          (setq te (set-marker (make-marker) (point) orig-buf))
+                          (insert "\n\n"))
+                        (when f-txt
+                          (setq fb (set-marker (make-marker) (point) orig-buf))
+                          (insert f-txt)
+                          (put-text-property (marker-position fb) (point) 'gptel 'response)
+                          (setq fe (set-marker (make-marker) (point) orig-buf))))
+                      (let ((pos (with-current-buffer wbuf (point-max))))
+                        (setq pos (macher-agent-wire--insert-synthetic-span
+                                   wbuf pos (concat "### " u-txt) 'user-prompt tid
+                                   (list (list :role "user" :content u-txt))
+                                   btype orig-buf ub ue))
+                        (when tool-txt
+                          (setq pos (macher-agent-wire--insert-synthetic-span
+                                     wbuf pos tool-txt 'tool-step tid
+                                     (list (list :role "assistant" :content nil
+                                                 :tool_calls [(:id "c1" :type "function" :function (:name "t" :arguments "{}"))])
+                                           (list :role "tool" :tool_call_id "c1" :content tool-txt))
+                                     btype orig-buf tb te)))
+                        (when f-txt
+                          (macher-agent-wire--insert-synthetic-span
+                           wbuf pos f-txt 'model-final tid
+                           (list (list :role "assistant" :content f-txt))
+                           btype orig-buf fb fe))))))
+          (unwind-protect
+              (progn
+                (add-turn 1 "Old noisy turn" nil "Old reply")
+                ;; Cannot combine replace_all with drop_current_tool_steps
+                (expect (macher-agent-wire-stage-context-edit orig-buf nil nil nil "Summary" t)
+                        :to-throw 'error)
+                ;; Stage drop_turns=(1) + drop_current_tool_steps=t while turn 2 is active
+                (let ((msg (macher-agent-wire-stage-context-edit orig-buf '(1) nil nil nil t)))
+                  (expect msg :to-match "drop_current_tool_steps=t"))
+                ;; Simulate turn 2 completing in capture-done before finalize-done commits edits
+                (setq-local macher-agent-wire-turn-counter 2)
+                (add-turn 2 "Clean up context" "HUGE_CURRENT_TOOL_TRACE" "Cleanup complete.")
+                (macher-agent-wire-apply-pending-context-edits orig-buf 2)
+                (let* ((live-text (buffer-substring-no-properties (point-min) (point-max)))
+                       (wire-text (with-current-buffer wbuf (buffer-substring-no-properties (point-min) (point-max))))
+                       (bundles (macher-agent-wire-build-turn-bundles wbuf orig-buf (point-max) backend))
+                       (roles (cl-loop for b in bundles
+                                       append (mapcar (lambda (e) (plist-get e :role))
+                                                      (plist-get b :entries)))))
+                  (expect live-text :not :to-match "Old noisy turn")
+                  (expect live-text :not :to-match "HUGE_CURRENT_TOOL_TRACE")
+                  (expect live-text :to-match "Cleanup complete.")
+                  (expect wire-text :not :to-match "HUGE_CURRENT_TOOL_TRACE")
+                  (expect (mapcar (lambda (b) (plist-get b :turn-id)) bundles) :to-equal '(2))
+                  (expect roles :to-equal '("user" "assistant"))))
+            (macher-agent-wire-clear-buffer orig-buf)))))))
 
 (provide 'test-wire)
 ;;; test-wire.el ends here

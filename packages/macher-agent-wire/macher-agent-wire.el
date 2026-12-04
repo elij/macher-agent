@@ -1660,6 +1660,80 @@ wire spans."
             (macher-agent-set-fsm-info fsm new-info)
             (setf (gptel-fsm-info fsm) new-info)))))))
 
+(defun macher-agent-wire--part-visible-p (part)
+  "Return non-nil when Gemini content PART carries visible non-thought output."
+  (when (macher-agent-plist-p part)
+    (or (plist-get part :functionCall)
+        (plist-get part :functionResponse)
+        (plist-get part :inlineData)
+        (plist-get part :fileData)
+        (and (not (plist-get part :thought))
+             (let ((txt (plist-get part :text)))
+               (and (stringp txt) (not (string-empty-p txt))))))))
+
+(defun macher-agent-wire--content-block-visible-p (blk)
+  "Return non-nil when OpenAI/Anthropic block BLK carries visible output."
+  (when (macher-agent-plist-p blk)
+    (let ((btype (plist-get blk :type)))
+      (unless (member btype '("thinking" "redacted_thinking" thinking redacted_thinking))
+        (or (member btype '("tool_use" "tool_result" "image" tool_use tool_result image))
+            (let ((txt (or (plist-get blk :text) (plist-get blk :content))))
+              (and (stringp txt) (not (string-empty-p txt)))))))))
+
+(defun macher-agent-wire--entry-has-visible-output-p (entry)
+  "Return non-nil when wire message ENTRY contains visible non-thought output."
+  (when (macher-agent-plist-p entry)
+    (let ((parts (plist-get entry :parts))
+          (content (plist-get entry :content))
+          (tool-calls (plist-get entry :tool_calls)))
+      (cond
+       ((and tool-calls (> (length tool-calls) 0)) t)
+       ((or (vectorp parts) (consp parts))
+        (cl-some #'macher-agent-wire--part-visible-p (append parts nil)))
+       ((stringp content)
+        (not (string-empty-p content)))
+       ((or (vectorp content) (consp content))
+        (cl-some #'macher-agent-wire--content-block-visible-p (append content nil)))
+       (t nil)))))
+
+(defun macher-agent-wire--ensure-entry-visible-text (entry fallback-text)
+  "Return copy of wire message ENTRY with visible FALLBACK-TEXT populated.
+Preserves existing thought blocks and thought signatures so providers
+that strip prior-turn thoughts do not collapse ENTRY into an empty turn."
+  (let ((copy (copy-sequence entry)))
+    (cond
+     ((plist-member copy :parts)
+      (let* ((raw-parts (plist-get copy :parts))
+             (was-vec (vectorp raw-parts))
+             (plist-parts (append raw-parts nil))
+             (replaced nil)
+             (updated
+              (mapcar (lambda (p)
+                        (if (and (not replaced)
+                                 (macher-agent-plist-p p)
+                                 (not (plist-get p :thought))
+                                 (stringp (plist-get p :text))
+                                 (string-empty-p (plist-get p :text)))
+                            (progn
+                              (setq replaced t)
+                              (plist-put (copy-sequence p) :text fallback-text))
+                          p))
+                      plist-parts)))
+        (unless replaced
+          (setq updated (append updated (list (list :text fallback-text)))))
+        (plist-put copy :parts (if was-vec (vconcat updated) updated))))
+     ((and (plist-member copy :content)
+           (or (vectorp (plist-get copy :content))
+               (and (listp (plist-get copy :content))
+                    (macher-agent-plist-p (car (plist-get copy :content))))))
+      (let* ((raw-c (plist-get copy :content))
+             (was-vec (vectorp raw-c))
+             (updated (append (append raw-c nil)
+                              (list (list :type "text" :text fallback-text)))))
+        (plist-put copy :content (if was-vec (vconcat updated) updated))))
+     (t
+      (plist-put copy :content fallback-text)))))
+
 (defun macher-agent-wire--ensure-final-entry (fsm final-text)
   "Ensure FSM `:data' contains the final assistant message for FINAL-TEXT."
   (let* ((info (gptel-fsm-info fsm))
@@ -1772,8 +1846,23 @@ wire spans."
                                 (seq-subseq all-prompts prefix-len tools-start)))
                  (tool-entries (macher-agent-wire-deep-copy-data
                                 (seq-subseq all-prompts tools-start wait-len)))
-                 (final-entries (macher-agent-wire-deep-copy-data
-                                 (nthcdr wait-len all-prompts)))
+                 (raw-final-entries (macher-agent-wire-deep-copy-data
+                                     (nthcdr wait-len all-prompts)))
+                 (final-entries
+                  (if (and raw-final-entries
+                           (null tool-entries)
+                           (not (cl-some #'macher-agent-wire--entry-has-visible-output-p
+                                         raw-final-entries)))
+                      (let* ((fallback (if (and (stringp wire-final-text)
+                                                (not (string-empty-p wire-final-text)))
+                                           wire-final-text
+                                         "[No visible response]"))
+                             (head (butlast raw-final-entries))
+                             (tail (car (last raw-final-entries))))
+                        (append head
+                                (list (macher-agent-wire--ensure-entry-visible-text
+                                       tail fallback))))
+                    raw-final-entries))
                  (orig-tend (cond
                              ((and tool-entries final-entries)
                               (max rbeg (min rend
@@ -1893,6 +1982,7 @@ wire spans."
                      'macher-agent-norm-hash f-hash)))
             (let ((done-info (copy-sequence (gptel-fsm-info fsm))))
               (setq done-info (plist-put done-info :macher-agent-wire-done-captured t))
+              (setq done-info (plist-put done-info :macher-agent-wire-captured-turn-id turn-id))
               (when r-nonempty
                 (setq done-info (plist-put done-info :macher-agent-response-end-marker rend-m)))
               (macher-agent-set-fsm-info fsm done-info)
@@ -1905,14 +1995,15 @@ wire spans."
                 ((macher-agent-plist-p info))
                 (target-buf (plist-get info :buffer))
                 ((buffer-live-p target-buf)))
-      (let ((rend-m (plist-get info :macher-agent-response-end-marker)))
+      (let ((rend-m (plist-get info :macher-agent-response-end-marker))
+            (captured-tid (plist-get info :macher-agent-wire-captured-turn-id)))
         (with-current-buffer target-buf
           (when (and (markerp rend-m)
                      (eq (marker-buffer rend-m) target-buf)
                      (< (marker-position rend-m) (point-max)))
-            (set-marker-insertion-type rend-m t))))
-      (when (buffer-local-value 'macher-agent-wire--pending-context-edits target-buf)
-        (macher-agent-wire-apply-pending-context-edits target-buf)))))
+            (set-marker-insertion-type rend-m t)))
+        (when (buffer-local-value 'macher-agent-wire--pending-context-edits target-buf)
+          (macher-agent-wire-apply-pending-context-edits target-buf captured-tid))))))
 
 (defun macher-agent-wire--rollback-turn (fsm)
   "Roll back uncommitted shadow wire turn output on FSM `ERRS' or `ABRT'."
@@ -2355,23 +2446,25 @@ Runs for ACTIVE-FSM, TEMP-BUF, ORIG-BUF, and FSM INFO."
         (macher-agent-set-fsm-info fsm new-info)
         (setf (gptel-fsm-info fsm) new-info)))))
 
-(defun macher-agent-wire--validate-context-edit (orig-buf drop-turns drop-tool-steps compact-spec replace-all)
-  "Validate DROP-TURNS, DROP-TOOL-STEPS, COMPACT-SPEC, and REPLACE-ALL.
-Checks ORIG-BUF for `User -> Assistant' alternation and completed turns."
-  (if (and (stringp replace-all) (not (string-empty-p (string-trim replace-all))))
-      (progn
-        (when (or drop-turns drop-tool-steps compact-spec)
-          (error "Replace_all cannot be combined with drop_turns, drop_tool_steps, or compact_turns"))
-        (list :mode 'replace-all
-              :replace-all (string-trim replace-all)
-              :estimated-freed (macher-agent-wire-total-chars orig-buf)))
-    (unless (or drop-turns drop-tool-steps compact-spec)
-      (error "Provide at least one of drop_turns, drop_tool_steps, compact_turns, or replace_all"))
-    (let* ((groups (macher-agent-wire--completed-turn-groups orig-buf))
-           (by-id (make-hash-table :test 'eql))
-           (freed 0))
-      (unless groups
-        (error "No completed turns exist in wire buffer to edit"))
+(defun macher-agent-wire--validate-context-edit (orig-buf drop-turns drop-tool-steps compact-spec replace-all &optional drop-current-tool-steps)
+  "Validate context edit arguments against ORIG-BUF.
+Checks DROP-TURNS, DROP-TOOL-STEPS, COMPACT-SPEC, REPLACE-ALL, and
+optional DROP-CURRENT-TOOL-STEPS for `User -> Assistant' alternation."
+  (let ((drop-cur (and drop-current-tool-steps t)))
+    (if (and (stringp replace-all) (not (string-empty-p (string-trim replace-all))))
+        (progn
+          (when (or drop-turns drop-tool-steps compact-spec drop-cur)
+            (error "Replace_all cannot be combined with drop_turns, drop_tool_steps, compact_turns, or drop_current_tool_steps"))
+          (list :mode 'replace-all
+                :replace-all (string-trim replace-all)
+                :estimated-freed (macher-agent-wire-total-chars orig-buf)))
+      (unless (or drop-turns drop-tool-steps compact-spec drop-cur)
+        (error "Provide at least one of drop_turns, drop_tool_steps, compact_turns, drop_current_tool_steps, or replace_all"))
+      (let* ((groups (macher-agent-wire--completed-turn-groups orig-buf))
+             (by-id (make-hash-table :test 'eql))
+             (freed 0))
+        (when (and (null groups) (or drop-turns drop-tool-steps compact-spec))
+          (error "No completed turns exist in wire buffer to edit"))
       (dolist (grp groups)
         (puthash (car grp) (cdr grp) by-id))
       (dolist (tid drop-turns)
@@ -2431,22 +2524,24 @@ Checks ORIG-BUF for `User -> Assistant' alternation and completed turns."
           (list :mode 'partial
                 :drop-turns drop-turns
                 :drop-tool-steps eff-tool-drops
+                :drop-current-tool-steps drop-cur
                 :compact-turns compact-spec
                 :compact-ids compact-ids
-                :estimated-freed freed))))))
+                :estimated-freed freed)))))))
 
-(defun macher-agent-wire-stage-context-edit (orig-buf &optional drop-turns drop-tool-steps compact-turns replace-all)
+(defun macher-agent-wire-stage-context-edit (orig-buf &optional drop-turns drop-tool-steps compact-turns replace-all drop-current-tool-steps)
   "Validate and stage a context edit plan on ORIG-BUF for turn completion.
 DROP-TURNS removes full completed turns, DROP-TOOL-STEPS removes only
 tool-step spans, COMPACT-TURNS replaces a turn range with a summary pair,
-and REPLACE-ALL replaces all turns with a distilled context summary."
+REPLACE-ALL replaces all turns with a distilled context summary, and
+DROP-CURRENT-TOOL-STEPS prunes the active turn's tool trace on `DONE'."
   (let* ((buf (or (and (bufferp orig-buf) (buffer-live-p orig-buf) orig-buf)
                   (current-buffer)))
          (norm-drops (macher-agent-wire--normalize-turn-id-list drop-turns))
          (norm-tools (macher-agent-wire--normalize-turn-id-list drop-tool-steps))
          (norm-compact (macher-agent-wire--extract-compact-spec compact-turns))
          (plan (macher-agent-wire--validate-context-edit
-                buf norm-drops norm-tools norm-compact replace-all)))
+                buf norm-drops norm-tools norm-compact replace-all drop-current-tool-steps)))
     (with-current-buffer buf
       (setq-local macher-agent-wire--pending-context-edits plan))
     (when (eq (plist-get plan :mode) 'replace-all)
@@ -2454,9 +2549,10 @@ and REPLACE-ALL replaces all turns with a distilled context summary."
     (let ((freed (or (plist-get plan :estimated-freed) 0)))
       (if (eq (plist-get plan :mode) 'replace-all)
           (format "SUCCESS: Scheduled full context replacement upon turn completion (~%d chars replaced)." freed)
-        (format "SUCCESS: Scheduled context edit upon turn completion (drop_turns=%S, drop_tool_steps=%S, compact=%s; ~%d chars freed)."
+        (format "SUCCESS: Scheduled context edit upon turn completion (drop_turns=%S, drop_tool_steps=%S, drop_current_tool_steps=%S, compact=%s; ~%d chars freed)."
                 (plist-get plan :drop-turns)
                 (plist-get plan :drop-tool-steps)
+                (plist-get plan :drop-current-tool-steps)
                 (if norm-compact
                     (format "%d..%d" (plist-get norm-compact :from) (plist-get norm-compact :to))
                   "none")
@@ -2549,10 +2645,11 @@ to ORIG-END-M in ORIG-BUF."
                  'macher-agent-norm-hash nhash))
           send)))))
 
-(defun macher-agent-wire-apply-pending-context-edits (target-buf)
+(defun macher-agent-wire-apply-pending-context-edits (target-buf &optional current-turn-id)
   "Commit staged context edits onto TARGET-BUF and its shadow wire buffer.
-Synchronises `gptel--bounds', updates shadow spans, and fires
-`macher-agent-wire-invalidated-hook' with `context-edited'."
+Optional CURRENT-TURN-ID identifies the turn just captured on `DONE' for
+`:drop-current-tool-steps'.  Synchronises `gptel--bounds', updates shadow
+spans, and fires `macher-agent-wire-invalidated-hook' with `context-edited'."
   (when (and (bufferp target-buf) (buffer-live-p target-buf))
     (let ((plan (with-current-buffer target-buf
                   (prog1 macher-agent-wire--pending-context-edits
@@ -2611,12 +2708,24 @@ Synchronises `gptel--bounds', updates shadow spans, and fires
             ;; Partial edits: drop-turns, drop-tool-steps, compact-turns
             (when-let* ((wbuf (macher-agent-wire-buffer-for target-buf nil))
                         (groups (macher-agent-wire--completed-turn-groups target-buf)))
-              (let ((drop-turns (plist-get plan :drop-turns))
-                    (drop-tools (plist-get plan :drop-tool-steps))
-                    (compact-spec (plist-get plan :compact-turns))
-                    (compact-ids (plist-get plan :compact-ids))
-                    (actions nil)
-                    (compact-spans nil))
+              (let* ((drop-turns (plist-get plan :drop-turns))
+                     (drop-tools (copy-sequence (plist-get plan :drop-tool-steps)))
+                     (drop-cur-tools (plist-get plan :drop-current-tool-steps))
+                     (compact-spec (plist-get plan :compact-turns))
+                     (compact-ids (plist-get plan :compact-ids))
+                     (cur-tid (or current-turn-id
+                                  (buffer-local-value 'macher-agent-wire-turn-counter target-buf)))
+                     (actions nil)
+                     (compact-spans nil))
+                (when (and drop-cur-tools (integerp cur-tid)
+                           (not (memq cur-tid drop-turns))
+                           (not (memq cur-tid drop-tools))
+                           (not (memq cur-tid compact-ids)))
+                  (when-let* ((cur-grp (assq cur-tid groups))
+                              (cur-spans (cdr cur-grp))
+                              ((cl-find 'tool-step cur-spans :key (lambda (s) (plist-get s :kind))))
+                              ((cl-find 'model-final cur-spans :key (lambda (s) (plist-get s :kind)))))
+                    (push cur-tid drop-tools)))
                 (dolist (grp groups)
                   (let* ((tid (car grp))
                          (gspans (cdr grp)))

@@ -23,9 +23,13 @@
                (:name "replace_all"
                       :type "string"
                       :optional t
-                      :description "Optional distilled summary string replacing ALL turns in the buffer (similar to replace_own_buffer). Cannot be combined with partial edits."))
+                      :description "Optional distilled summary string replacing ALL turns in the buffer (similar to replace_own_buffer). Cannot be combined with partial edits.")
+               (:name "drop_current_tool_steps"
+                      :type "boolean"
+                      :optional t
+                      :description "Optional boolean; when non-nil, also prune the current turn's tool-step trace upon turn completion while preserving its user prompt and final assistant reply. Cannot be combined with replace_all."))
        :async t
-       :function (macher-agent-with-presentation-context (&optional drop-turns drop-tool-steps compact-turns replace-all)
+       :function (macher-agent-with-presentation-context (&optional drop-turns drop-tool-steps compact-turns replace-all drop-current-tool-steps)
                    (unless (fboundp 'macher-agent-wire-stage-context-edit)
                      (error "Macher-Agent Wire plugin (`macher-agent-wire') is not loaded"))
                    (let ((target-buf (or (when (macher-agent-valid-context-p context)
@@ -33,4 +37,4 @@
                                              (when (and (bufferp ob) (buffer-live-p ob)) ob)))
                                          (current-buffer))))
                      (funcall (symbol-function 'macher-agent-wire-stage-context-edit)
-                              target-buf drop-turns drop-tool-steps compact-turns replace-all)))))
+                              target-buf drop-turns drop-tool-steps compact-turns replace-all drop-current-tool-steps)))))

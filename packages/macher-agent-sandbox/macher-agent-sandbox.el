@@ -1332,6 +1332,24 @@ Return a valid `gptel-tool' satisfying `macher-agent-tool-valid-p', or nil."
 
 ;;; Programmatic Tool Calling (PTC) Prompt Generation
 
+(defun macher-agent-sandbox--json-type-to-elisp (jtype)
+  "Map JSON schema scalar type JTYPE to an Emacs Lisp type symbol."
+  (pcase jtype
+    ((or 'string "string") 'string)
+    ((or 'integer "integer") 'integer)
+    ((or 'number "number") 'number)
+    ((or 'boolean "boolean") 'boolean)
+    ((or 'object "object") 'plist)
+    (_ 't)))
+
+(defun macher-agent-sandbox--array-type-spec (items)
+  "Build Emacs Lisp vector type spec from array schema ITEMS plist."
+  (let* ((itype (and (listp items) (plist-get items :type)))
+         (elem-type (if itype
+                        (macher-agent-sandbox--json-type-to-elisp itype)
+                      'string)))
+    (list 'or 'null (list 'vector elem-type))))
+
 (defun macher-agent-sandbox--build-tool-arg-type-spec (arg lisp-name lisp-arg-name)
   "Build type spec and deftype string for ARG.
 Uses LISP-NAME and LISP-ARG-NAME to name the generated type."
@@ -1348,28 +1366,21 @@ Uses LISP-NAME and LISP-ARG-NAME to name the generated type."
                                 (if (string-prefix-p ":" s) (substring s 1) s))
                  do (push (format ":%s %s"
                                   p-name
-                                  (pcase p-type
-                                    ((or 'string "string") 'string)
-                                    ((or 'number "number") 'number)
-                                    ((or 'boolean "boolean") 'boolean)
-                                    ((or 'array "array") '(or null (vector string)))
-                                    (_ 't)))
+                                  (if (member p-type '(array "array"))
+                                      (macher-agent-sandbox--array-type-spec
+                                       (plist-get p-val :items))
+                                    (macher-agent-sandbox--json-type-to-elisp p-type)))
                           prop-strs))
         (cons (list 'vector type-name)
               (format "(cl-deftype %s () \n  \"Property list for %s.\"\n  '(plist %s))"
                       type-name lisp-arg-name
                       (string-join (nreverse prop-strs) " ")))))
      ((member arg-type '(array "array"))
-      (cons '(or null (vector string)) nil))
+      (cons (macher-agent-sandbox--array-type-spec items) nil))
      ((member arg-type '(object "object"))
       (cons 'plist nil))
      (t
-      (cons (pcase arg-type
-              ((or 'string "string") 'string)
-              ((or 'number "number") 'number)
-              ((or 'boolean "boolean") 'boolean)
-              (_ 't))
-            nil)))))
+      (cons (macher-agent-sandbox--json-type-to-elisp arg-type) nil)))))
 
 (defun macher-agent-sandbox--format-tool-defun (name lisp-name desc arg-names arg-types return-type dummy-return deftypes)
   "Format tool defun string for NAME as LISP-NAME.

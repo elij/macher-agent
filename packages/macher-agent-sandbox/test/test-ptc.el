@@ -559,6 +559,38 @@
                 (expect seen-args :to-equal '("*eshell*" "ls" nil))
                 (expect res :to-equal "ok:*eshell*:ls:nil")))
           (cl-remprop tool-sym 'ptc-function)))))
+
+  ;; --------------------------------------------------------------------------
+  ;; PTC-14: describe-ptc-tool honours array :items and integer schema types
+  ;; --------------------------------------------------------------------------
+  (it "PTC-14: formats integer arrays, scalar integers, and nested array item types accurately"
+    (macher-agent-test-with-git-workspace (_root ctx owner-buf)
+      (let* ((typed-tool
+              (gptel-make-tool
+               :name "ptc14_typed"
+               :description "Typed test tool."
+               :args '((:name "turn_ids" :type "array" :optional t :items (:type "integer")
+                              :description "Integer turn IDs")
+                       (:name "tags" :type "array" :optional t :items (:type "string")
+                              :description "String tags")
+                       (:name "limit" :type "integer" :optional t :description "Max items")
+                       (:name "items" :type "array" :optional t
+                              :items (:type "object"
+                                            :properties (:nums (:type "array" :items (:type "integer"))
+                                                               :count (:type "integer")))))
+               :function (lambda (&rest _args) "ok")))
+             (desc-res nil))
+        (with-current-buffer owner-buf
+          (macher-agent-sandbox-execute-ptc-script
+           "(describe-ptc-tool \"ptc14-typed\")"
+           ctx owner-buf
+           (lambda (r) (setq desc-res r)) #'ignore
+           '("ptc14_typed") (list typed-tool))
+          (expect desc-res :to-match "(or null (vector integer))")
+          (expect desc-res :to-match "(or null (vector string))")
+          (expect desc-res :to-match "(declare (type (function ((or null (vector integer)) (or null (vector string)) integer (vector ptc14-typed-items)) string)))")
+          (expect desc-res :to-match ":nums (or null (vector integer))")
+          (expect desc-res :to-match ":count integer")))))
 )
 
 (provide 'test-ptc)
