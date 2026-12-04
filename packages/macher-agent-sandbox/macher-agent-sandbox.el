@@ -327,21 +327,111 @@ sharing CONTEXT."
 (defconst macher-agent-sandbox--unbound (make-symbol "unbound")
   "Mark unbound variables in the sandbox environment.")
 
+(defvar macher-agent-sandbox--temp-buffer-state nil
+  "Per-execution plist tracking sandbox-owned temporary scratch buffers.")
+
+(defun macher-agent-sandbox-current-temp-buffer ()
+  "Return the active sandbox temporary buffer, or nil if none is active."
+  (let ((buf (car-safe (and (listp macher-agent-sandbox--temp-buffer-state)
+                            (plist-get macher-agent-sandbox--temp-buffer-state :stack)))))
+    (when (and (bufferp buf) (buffer-live-p buf))
+      buf)))
+
+(defun macher-agent-sandbox--require-temp-buffer (op-name)
+  "Return the active sandbox temporary buffer or signal an error for OP-NAME."
+  (or (macher-agent-sandbox-current-temp-buffer)
+      (error "Buffer operation `%s' requires an active `with-temp-buffer' in PTC sandbox"
+             op-name)))
+
+(defun macher-agent-sandbox--cleanup-temp-buffers (state)
+  "Kill any remaining temporary buffers tracked in STATE."
+  (when (listp state)
+    (dolist (buf (plist-get state :all))
+      (when (and (bufferp buf) (buffer-live-p buf))
+        (kill-buffer buf)))
+    (plist-put state :stack nil)
+    (plist-put state :all nil)))
+
+(defconst macher-agent-sandbox--blocked-pure-host-ops
+  '(file-exists-p file-directory-p file-readable-p file-writable-p
+    file-executable-p file-symlink-p file-regular-p file-attributes
+    file-truename file-newer-than-file-p file-modes file-ownership-preserved-p
+    buffer-name buffer-file-name current-buffer buffer-list get-buffer
+    point point-min point-max eobp bobp eolp bolp char-after char-before
+    buffer-size buffer-string buffer-substring buffer-substring-no-properties
+    line-beginning-position line-end-position looking-at-p
+    match-string match-string-no-properties)
+  "Host `side-effect-free' symbols excluded from raw sandbox registration.")
+
+(defconst macher-agent-sandbox--temp-buffer-ops
+  '(point point-min point-max goto-char forward-char backward-char
+    forward-line beginning-of-line end-of-line line-beginning-position
+    line-end-position count-lines eobp bobp eolp bolp char-after char-before
+    buffer-size skip-chars-forward skip-chars-backward looking-at looking-at-p
+    buffer-string buffer-substring buffer-substring-no-properties
+    insert delete-region delete-char erase-buffer replace-match
+    search-forward search-backward re-search-forward re-search-backward)
+  "Buffer operations isolated strictly to the active sandbox temp buffer.")
+
+(defconst macher-agent-sandbox--macroexpand-env
+  `((with-temp-buffer . ,(lambda (&rest body)
+                           `(macher-agent-sandbox--with-temp-buffer ,@body)))
+    (with-temp-file . ,(lambda (file &rest body)
+                         `(macher-agent-sandbox--with-temp-buffer
+                           ,@body
+                           (write-region (point-min) (point-max) ,file))))
+    (save-excursion . ,(lambda (&rest body)
+                         `(macher-agent-sandbox--save-excursion ,@body)))
+    (save-match-data . ,(lambda (&rest body)
+                          `(macher-agent-sandbox--save-match-data ,@body))))
+  "Macroexpansion environment intercepting temp-buffer macros for the sandbox.")
+
 (defun macher-agent-sandbox--populate-pure-primitives (&optional primitives)
-  "Populate PRIMITIVES table with pure host operations."
+  "Populate PRIMITIVES table with pure host and isolated temp-buffer operations."
   (let ((table (or primitives macher-agent-sandbox--primitives)))
     (dolist
         (sym '(not null eq eql equal = + - * / < > <= >= max min
                    length list vector vconcat aref cons car cdr nth reverse
-                   split-string plist-get string= string-match-p format))
+                   split-string plist-get string= string-match string-match-p
+                   format string-trim string-trim-left string-trim-right
+                   replace-regexp-in-string string-replace string-search
+                   string-lines mapconcat file-name-directory
+                   file-name-nondirectory file-name-extension
+                   file-name-sans-extension file-name-as-directory
+                   directory-file-name expand-file-name
+                   match-beginning match-end match-data set-match-data
+                   cl-remove-if cl-remove-if-not cl-find-if cl-some cl-every
+                   seq-filter seq-map seq-take seq-drop))
       (when (fboundp sym)
         (puthash sym sym table)))
     (mapatoms
      (lambda (sym)
        (when (and (fboundp sym)
+                  (not (memq sym macher-agent-sandbox--blocked-pure-host-ops))
                   (or (get sym 'pure)
                       (get sym 'side-effect-free)))
          (puthash sym sym table))))
+    (dolist (op macher-agent-sandbox--temp-buffer-ops)
+      (when (fboundp op)
+        (let ((fn (symbol-function op))
+              (op-sym op))
+          (puthash op-sym
+                   (lambda (&rest args)
+                     (with-current-buffer (macher-agent-sandbox--require-temp-buffer op-sym)
+                       (apply fn args)))
+                   table))))
+    (dolist (msym '(match-string match-string-no-properties))
+      (let ((fn (symbol-function msym)))
+        (puthash msym
+                 (lambda (num &optional str)
+                   (if str
+                       (funcall fn num str)
+                     (let ((tbuf (macher-agent-sandbox-current-temp-buffer)))
+                       (if tbuf
+                           (with-current-buffer tbuf
+                             (funcall fn num))
+                         (funcall fn num)))))
+                 table)))
     (puthash 'list-ptc-tools #'macher-agent-sandbox--ptc-builtin-list-tools table)
     (puthash 'list_ptc_tools #'macher-agent-sandbox--ptc-builtin-list-tools table)
     (puthash 'describe-ptc-tool #'macher-agent-sandbox--ptc-builtin-describe-tool table)
@@ -630,6 +720,43 @@ sharing CONTEXT."
    (throw . ,(iter-lambda (args env)
                           (throw (iter-yield-from (macher-agent-sandbox--eval-iter (car args) env))
                                  (iter-yield-from (macher-agent-sandbox--eval-iter (cadr args) env)))))
+   (macher-agent-sandbox--with-temp-buffer
+    . ,(iter-lambda (args env)
+                    (unless (listp macher-agent-sandbox--temp-buffer-state)
+                      (setq macher-agent-sandbox--temp-buffer-state (list :stack nil :all nil)))
+                    (let ((tbuf (generate-new-buffer " *ptc-temp*" t))
+                          (state macher-agent-sandbox--temp-buffer-state)
+                          (result nil))
+                      (plist-put state :stack (cons tbuf (plist-get state :stack)))
+                      (plist-put state :all (cons tbuf (plist-get state :all)))
+                      (unwind-protect
+                          (dolist (form args result)
+                            (setq result (iter-yield-from
+                                          (macher-agent-sandbox--eval-iter form env))))
+                        (plist-put state :stack (delq tbuf (plist-get state :stack)))
+                        (when (buffer-live-p tbuf)
+                          (kill-buffer tbuf))))))
+   (macher-agent-sandbox--save-excursion
+    . ,(iter-lambda (args env)
+                    (let* ((tbuf (macher-agent-sandbox-current-temp-buffer))
+                           (saved-pt (when tbuf (with-current-buffer tbuf (point))))
+                           (result nil))
+                      (unwind-protect
+                          (dolist (form args result)
+                            (setq result (iter-yield-from
+                                          (macher-agent-sandbox--eval-iter form env))))
+                        (when (and saved-pt (buffer-live-p tbuf))
+                          (with-current-buffer tbuf
+                            (goto-char (min saved-pt (point-max)))))))))
+   (macher-agent-sandbox--save-match-data
+    . ,(iter-lambda (args env)
+                    (let ((saved (match-data))
+                          (result nil))
+                      (unwind-protect
+                          (dolist (form args result)
+                            (setq result (iter-yield-from
+                                          (macher-agent-sandbox--eval-iter form env))))
+                        (set-match-data saved)))))
    (fboundp . ,(iter-lambda (args env)
                             (let ((sym (iter-yield-from
                                         (macher-agent-sandbox--eval-iter (car args) env))))
@@ -954,19 +1081,18 @@ Uses ACTIVE-PRIMITIVES and AVAILABLE-TOOLS when non-nil."
 
 (defun macher-agent-sandbox--format-compact-arglist (tool-obj)
   "Format a compact Lisp parameter list string for TOOL-OBJ."
-  (let ((req nil)
-        (opt nil))
+  (let ((parts nil)
+        (in-opt nil))
     (dolist (arg (gptel-tool-args tool-obj))
       (let* ((raw (plist-get arg :name))
              (nm (replace-regexp-in-string
                   "_" "-"
                   (if (symbolp raw) (symbol-name raw) (format "%s" raw)))))
-        (if (plist-get arg :optional)
-            (push nm opt)
-          (push nm req))))
-    (let ((parts (append (nreverse req)
-                         (when opt (cons "&optional" (nreverse opt))))))
-      (format "(%s)" (string-join parts " ")))))
+        (when (and (plist-get arg :optional) (not in-opt))
+          (setq in-opt t)
+          (push "&optional" parts))
+        (push nm parts)))
+    (format "(%s)" (string-join (nreverse parts) " "))))
 
 (defun macher-agent-sandbox--ptc-builtin-list-tools (&optional filter)
   "Return a formatted list of enabled PTC tool functions.
@@ -1151,12 +1277,15 @@ Runs pre-tool hooks with ARGS and optional CONTEXT."
                                     (symbol-value tool-var))))))
          (block-reason nil))
     (when (bound-and-true-p gptel-pre-tool-call-functions)
-      (let ((macher-agent-extra-authorised-tools active-ptc-tools))
+      (let ((macher-agent-extra-authorised-tools active-ptc-tools)
+            (hook-tool-name (if (macher-agent-tool-valid-p resolved-tool)
+                                (gptel-tool-name resolved-tool)
+                              original-name-str)))
         (run-hook-wrapped
          'gptel-pre-tool-call-functions
          (lambda (f)
            (let ((res (ignore-errors
-                        (funcall f (list :name original-name-str :args args
+                        (funcall f (list :name hook-tool-name :args args
                                          :buffer (buffer-name target-buf)
                                          :model (bound-and-true-p gptel-model))))))
              (when (and res (listp res) (plist-get res :block))
@@ -1400,14 +1529,15 @@ STOP-ITER-FN."
       (when (functionp on-error)
         (funcall on-error (list :status 'error :error reason))))))
 
-(defun macher-agent-sandbox--ptc-resume-step (iterator resolved-ctx resolved-buf active-ptc-prims on-success on-error stop-iter-fn input &optional active-ptc-tools)
+(defun macher-agent-sandbox--ptc-resume-step (iterator resolved-ctx resolved-buf active-ptc-prims on-success on-error stop-iter-fn input &optional active-ptc-tools temp-buf-state)
   "Advance PTC ITERATOR iteratively via a trampoline starting with INPUT.
-Runs inside RESOLVED-BUF with RESOLVED-CTX, ACTIVE-PTC-PRIMS, and
-optional ACTIVE-PTC-TOOLS, routing outcomes to ON-SUCCESS, ON-ERROR, and
-STOP-ITER-FN without growing the Elisp call stack across yields."
+Runs inside RESOLVED-BUF with RESOLVED-CTX, ACTIVE-PTC-PRIMS, optional
+ACTIVE-PTC-TOOLS, and optional TEMP-BUF-STATE, routing outcomes to
+ON-SUCCESS, ON-ERROR, and STOP-ITER-FN without growing the call stack."
   (let ((macher-agent-sandbox-active-ptc-execution t)
         (macher-agent-sandbox-active-ptc-primitives active-ptc-prims)
         (macher-agent-sandbox-active-ptc-tools active-ptc-tools)
+        (macher-agent-sandbox--temp-buffer-state temp-buf-state)
         (cur-input input)
         (running t))
     (while running
@@ -1432,7 +1562,7 @@ STOP-ITER-FN without growing the Elisp call stack across yields."
                              (macher-agent-sandbox--ptc-resume-step
                               iterator resolved-ctx resolved-buf active-ptc-prims
                               on-success on-error stop-iter-fn next-input
-                              active-ptc-tools))))))
+                              active-ptc-tools temp-buf-state))))))
                   (macher-agent-sandbox--ptc-handle-yielded-value
                    step resolved-ctx resolved-buf resume-cb on-error stop-iter-fn)
                   (setq in-dispatch nil)
@@ -1440,26 +1570,28 @@ STOP-ITER-FN without growing the Elisp call stack across yields."
                     (setq cur-input sync-val
                           running t))))))
         (iter-end-of-sequence
+         (macher-agent-sandbox--cleanup-temp-buffers temp-buf-state)
          (when (functionp on-success)
            (if (buffer-live-p resolved-buf)
                (with-current-buffer resolved-buf
                  (funcall on-success (cdr iter-err)))
              (funcall on-success (cdr iter-err)))))
         (error
+         (macher-agent-sandbox--cleanup-temp-buffers temp-buf-state)
          (when (functionp on-error)
            (if (buffer-live-p resolved-buf)
                (with-current-buffer resolved-buf
                  (funcall on-error (list :status 'error :error (error-message-string iter-err))))
              (funcall on-error (list :status 'error :error (error-message-string iter-err))))))))))
 
-(defun macher-agent-sandbox--ptc-resume-loop-start (iterator resolved-ctx resolved-buf active-ptc-prims on-success on-error stop-iter-fn &optional active-ptc-tools)
+(defun macher-agent-sandbox--ptc-resume-loop-start (iterator resolved-ctx resolved-buf active-ptc-prims on-success on-error stop-iter-fn &optional active-ptc-tools temp-buf-state)
   "Start PTC execution loop for ITERATOR with ACTIVE-PTC-PRIMS.
-Evaluates inside RESOLVED-BUF with RESOLVED-CTX and optional
-ACTIVE-PTC-TOOLS, routing outcomes to ON-SUCCESS, ON-ERROR, and
-STOP-ITER-FN."
+Evaluates inside RESOLVED-BUF with RESOLVED-CTX, optional
+ACTIVE-PTC-TOOLS, and optional TEMP-BUF-STATE, routing outcomes to
+ON-SUCCESS, ON-ERROR, and STOP-ITER-FN."
   (macher-agent-sandbox--ptc-resume-step
    iterator resolved-ctx resolved-buf active-ptc-prims
-   on-success on-error stop-iter-fn nil active-ptc-tools))
+   on-success on-error stop-iter-fn nil active-ptc-tools temp-buf-state))
 
 (defun macher-agent-sandbox-execute-ptc-script (script context target-buf on-success on-error &optional extra-operations ptc-tools)
   "Execute PTC SCRIPT using CONTEXT in TARGET-BUF.
@@ -1516,21 +1648,30 @@ explicit PTC-TOOLS structs."
     (cl-check-type resolved-ctx macher-agent-context)
     (condition-case err
         (progn
-          (with-current-buffer resolved-buf
-            (setq-local macher-agent-persistent-context resolved-ctx)
-            (setq macher-agent-sandbox--globals (make-hash-table :test 'eq)
-                  macher-agent-sandbox--primitives (make-hash-table :test 'eq)
-                  macher-agent-sandbox--functions (make-hash-table :test 'eq))
-            (macher-agent-sandbox--init prims))
-          (let* ((ast (macroexpand-all (read (format "(progn\n%s\n)" script))))
-                 (iterator (with-current-buffer resolved-buf
-                             (macher-agent-sandbox--eval-iter ast nil)))
-                 (stop-iter-fn (lambda (reason)
-                                 (when (functionp on-error)
-                                   (funcall on-error (list :status 'error :error reason))))))
-            (macher-agent-sandbox--ptc-resume-loop-start
-             iterator resolved-ctx resolved-buf active-ptc-prims
-             on-success on-error stop-iter-fn active-ptc-tools)))
+          (let* ((ws-root (or (macher-agent-context-project-root resolved-ctx)
+                              (with-current-buffer resolved-buf default-directory)))
+                 (temp-buf-state (list :stack nil :all nil)))
+            (with-current-buffer resolved-buf
+              (setq-local macher-agent-persistent-context resolved-ctx)
+              (setq macher-agent-sandbox--globals (make-hash-table :test 'eq)
+                    macher-agent-sandbox--primitives (make-hash-table :test 'eq)
+                    macher-agent-sandbox--functions (make-hash-table :test 'eq))
+              (when (stringp ws-root)
+                (puthash 'default-directory
+                         (file-name-as-directory ws-root)
+                         macher-agent-sandbox--globals))
+              (macher-agent-sandbox--init prims))
+            (let* ((ast (macroexpand-all (read (format "(progn\n%s\n)" script))
+                                         macher-agent-sandbox--macroexpand-env))
+                   (iterator (with-current-buffer resolved-buf
+                               (macher-agent-sandbox--eval-iter ast nil)))
+                   (stop-iter-fn (lambda (reason)
+                                   (macher-agent-sandbox--cleanup-temp-buffers temp-buf-state)
+                                   (when (functionp on-error)
+                                     (funcall on-error (list :status 'error :error reason))))))
+              (macher-agent-sandbox--ptc-resume-loop-start
+               iterator resolved-ctx resolved-buf active-ptc-prims
+               on-success on-error stop-iter-fn active-ptc-tools temp-buf-state))))
       (error
        (when (functionp on-error)
          (funcall on-error (list :status 'error :error (error-message-string err))))))))
@@ -1554,7 +1695,10 @@ Evaluates inside TARGET-BUF using CONTEXT."
                   (macher-agent-sandbox--functions (make-hash-table :test 'eq))
                   (macher-agent-sandbox--globals (make-hash-table :test 'eq)))
               (macher-agent-sandbox--init extra-operations)
-              (let* ((iterator (macher-agent-sandbox--eval-iter (macroexpand-all expression) nil))
+              (let* ((macher-agent-sandbox--temp-buffer-state (list :stack nil :all nil))
+                     (iterator (macher-agent-sandbox--eval-iter
+                                (macroexpand-all expression macher-agent-sandbox--macroexpand-env)
+                                nil))
                      (yield-val nil)
                      (next-yield nil))
                 (condition-case err

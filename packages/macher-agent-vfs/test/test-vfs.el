@@ -1631,7 +1631,126 @@
             (expect content :not :to-match re-sbx-priv)
             (expect content :not :to-match re-gptel-priv)
             (expect content :not :to-match re-wire)
-            (expect content :not :to-match re-zero-mem)))))))
+            (expect content :not :to-match re-zero-mem))))))
+
+  ;; --------------------------------------------------------------------------
+  ;; VFS-29: VFS Elisp file shims operate purely on in-memory VFS inside PTC
+  ;; --------------------------------------------------------------------------
+  (it "VFS-29: executes idiomatic Elisp file shims inside PTC strictly on in-memory VFS without touching disk"
+    (macher-agent-test-with-git-workspace (root ctx owner-buf '(("src/lib.rs" . "pub fn add(a: i32, b: i32) -> i32 { a + b }\n")))
+      (let* ((shims (macher-agent-vfs-elisp-shim-tools 'all))
+             (prim-names (mapcar #'macher-agent-canonical-tool-name shims))
+             (macher-ptc-only t)
+             (script (concat
+                      "(let* ((existed-before (file-exists-p \"src/lib.rs\"))\n"
+                      "       (dir-before (file-directory-p \"src\"))\n"
+                      "       (_ (with-temp-buffer\n"
+                      "            (insert-file-contents \"src/lib.rs\")\n"
+                      "            (goto-char (point-min))\n"
+                      "            (search-forward \"a + b\")\n"
+                      "            (replace-match \"a + b + 0\" t t)\n"
+                      "            (write-region (point-min) (point-max) \"src/lib.rs\")))\n"
+                      "       (_ (with-temp-file \"Cargo.toml\"\n"
+                      "            (insert \"[package]\nname = \\\"demo\\\"\n\")))\n"
+                      "       (_ (copy-file \"Cargo.toml\" \"Cargo.bak\"))\n"
+                      "       (_ (rename-file \"Cargo.bak\" \"notes/old.toml\"))\n"
+                      "       (dirs (directory-files \".\"))\n"
+                      "       (rec (directory-files-recursively \".\" \"\\\\.toml$\"))\n"
+                      "       (notes-dir (file-directory-p \"notes\"))\n"
+                      "       (_ (delete-file \"notes/old.toml\"))\n"
+                      "       (deleted-exists (file-exists-p \"notes/old.toml\"))\n"
+                      "       (edited (with-temp-buffer\n"
+                      "                 (insert-file-contents \"src/lib.rs\")\n"
+                      "                 (buffer-string))))\n"
+                      "  (list existed-before dir-before dirs rec notes-dir deleted-exists edited))\n"))
+             (res nil)
+             (err nil)
+             (escape-err nil)
+             (buf-err nil))
+        (with-current-buffer owner-buf
+          (setq-local gptel-pre-tool-call-functions (list #'macher-agent-enforce-tool-scope))
+          (macher-agent-sandbox-execute-ptc-script
+           script ctx owner-buf
+           (lambda (r) (setq res r))
+           (lambda (e) (setq err e))
+           prim-names shims)
+          (expect err :to-be nil)
+          (expect (nth 0 res) :to-be t)
+          (expect (nth 1 res) :to-be t)
+          (expect (member "Cargo.toml" (nth 2 res)) :to-be-truthy)
+          (expect (member "notes" (nth 2 res)) :to-be-truthy)
+          (expect (nth 3 res) :to-equal '("Cargo.toml" "notes/old.toml"))
+          (expect (nth 4 res) :to-be t)
+          (expect (nth 5 res) :to-be nil)
+          (expect (nth 6 res) :to-equal "pub fn add(a: i32, b: i32) -> i32 { a + b + 0 }\n")
+
+          ;; Physical disk untouched: Cargo.toml absent, src/lib.rs original
+          (expect (file-exists-p (expand-file-name "Cargo.toml" root)) :to-be nil)
+          (expect (with-temp-buffer
+                    (insert-file-contents (expand-file-name "src/lib.rs" root))
+                    (buffer-string))
+                  :to-equal "pub fn add(a: i32, b: i32) -> i32 { a + b }\n")
+
+          ;; Path traversal blocked
+          (macher-agent-sandbox-execute-ptc-script
+           "(with-temp-buffer (insert-file-contents \"../outside.txt\"))"
+           ctx owner-buf
+           #'ignore (lambda (e) (setq escape-err e))
+           prim-names shims)
+          (expect (plist-get escape-err :error) :to-match "SECURITY ERROR")
+
+          ;; Buffer primitive outside with-temp-buffer blocked
+          (macher-agent-sandbox-execute-ptc-script
+           "(buffer-string)"
+           ctx owner-buf
+           #'ignore (lambda (e) (setq buf-err e))
+           prim-names shims)
+          (expect (plist-get buf-err :error) :to-match "requires an active")))))
+
+  ;; --------------------------------------------------------------------------
+  ;; VFS-30: macher-vfs-elisp-shims swaps Macher tools for shims under PTC-only
+  ;; --------------------------------------------------------------------------
+  (it "VFS-30: replaces Macher file tools with VFS Elisp shims in transmission under macher-ptc-only"
+    (macher-agent-test-with-git-workspace (_root ctx owner-buf)
+      (let* ((read-tool (gptel-make-tool :name "read_file_in_workspace" :description "Read" :category "macher" :function #'ignore))
+             (write-tool (gptel-make-tool :name "write_file_in_workspace" :description "Write" :category "macher" :function #'ignore))
+             (macher-ptc-only t)
+             (macher-vfs-elisp-shims t))
+        (with-current-buffer owner-buf
+          ;; 1. Read-only buffer gets only read shims, no write-region/delete-file
+          (setq-local gptel-tools (list read-tool))
+          (let* ((init-ro (make-macher-agent-transmission-state
+                           :target-buffer owner-buf
+                           :context ctx))
+                 (tx-ro (macher-agent-run-pipeline 'transmission init-ro))
+                 (sb-ro (plist-get (macher-agent-transmission-state-plugins tx-ro) :sandbox))
+                 (prims-ro (plist-get sb-ro :ptc-primitives)))
+            (expect (mapcar #'macher-agent-canonical-tool-name
+                            (macher-agent-transmission-state-tools tx-ro))
+                    :to-equal '("ptc_execution"))
+            (expect (member "read_file_in_workspace" prims-ro) :to-be nil)
+            (expect (member "insert-file-contents" prims-ro) :to-be-truthy)
+            (expect (member "directory-files" prims-ro) :to-be-truthy)
+            (expect (member "write-region" prims-ro) :to-be nil)
+            (expect (member "delete-file" prims-ro) :to-be nil))
+
+          ;; 2. Read-write buffer gets both read and write shims, zero raw macher tools
+          (setq-local gptel-tools (list read-tool write-tool))
+          (let* ((init-rw (make-macher-agent-transmission-state
+                           :target-buffer owner-buf
+                           :context ctx))
+                 (tx-rw (macher-agent-run-pipeline 'transmission init-rw))
+                 (sb-rw (plist-get (macher-agent-transmission-state-plugins tx-rw) :sandbox))
+                 (prims-rw (plist-get sb-rw :ptc-primitives)))
+            (expect (mapcar #'macher-agent-canonical-tool-name
+                            (macher-agent-transmission-state-tools tx-rw))
+                    :to-equal '("ptc_execution"))
+            (expect (member "read_file_in_workspace" prims-rw) :to-be nil)
+            (expect (member "write_file_in_workspace" prims-rw) :to-be nil)
+            (expect (member "insert-file-contents" prims-rw) :to-be-truthy)
+            (expect (member "write-region" prims-rw) :to-be-truthy)
+            (expect (member "delete-file" prims-rw) :to-be-truthy)
+            (expect (member "rename-file" prims-rw) :to-be-truthy)))))))
 
 (provide 'test-vfs)
 ;;; test-vfs.el ends here
