@@ -2605,6 +2605,94 @@ Returns a plist with `:step-snapshot', `:turn1-contents', and `:fsm'."
                   (expect (plist-get f-sp :orig-nonempty) :to-be nil)
                   (expect (plist-get f-sp :norm-hash) :to-be nil)))
             (macher-agent-wire-clear-buffer orig-buf))))))
+
+  (it "WIR-20: prunes multiple tool-step spans, replaces empty-text model-finals, tolerates orphaned partials and empty vector compact_turns"
+    (with-temp-buffer
+      (markdown-mode)
+      (let* ((orig-buf (current-buffer))
+             (backend (gptel-make-openai "WIR20-Mock" :stream nil :models '(mock-model)))
+             (btype (type-of backend))
+             (wbuf (macher-agent-wire-buffer-for orig-buf t)))
+        (setq-local gptel-backend backend)
+        (setq-local macher-agent-wire-backend backend)
+        (setq-local macher-agent-wire-turn-counter 3)
+        ;; Turn 1: user + two tool-step spans + normal model-final
+        (insert "### Turn 1\n\nTOOL_1A\nTOOL_1B\n\nFinal 1.\n\n### Turn 2\n\nTOOL_2\n\n### Orphan\n\nORPHAN_TOOL\n\nOrphan final.")
+        (let* ((m (lambda (b e)
+                    (cons (set-marker (make-marker) b orig-buf)
+                          (set-marker (make-marker) e orig-buf))))
+               (pos (with-current-buffer wbuf (point-min))))
+          (cl-flet ((find-range (s)
+                      (with-current-buffer orig-buf
+                        (goto-char (point-min))
+                        (search-forward s)
+                        (funcall m (match-beginning 0) (match-end 0)))))
+            (let ((r (find-range "### Turn 1")))
+              (setq pos (macher-agent-wire--insert-synthetic-span
+                         wbuf pos "### Turn 1" 'user-prompt 1
+                         '((:role "user" :content "Turn 1")) btype orig-buf (car r) (cdr r))))
+            (let ((r (find-range "TOOL_1A")))
+              (setq pos (macher-agent-wire--insert-synthetic-span
+                         wbuf pos "TOOL_1A" 'tool-step 1
+                         '((:role "assistant" :content nil) (:role "tool" :content "TOOL_1A"))
+                         btype orig-buf (car r) (cdr r))))
+            (let ((r (find-range "TOOL_1B")))
+              (setq pos (macher-agent-wire--insert-synthetic-span
+                         wbuf pos "TOOL_1B" 'tool-step 1
+                         '((:role "assistant" :content nil) (:role "tool" :content "TOOL_1B"))
+                         btype orig-buf (car r) (cdr r))))
+            (let ((r (find-range "Final 1.")))
+              (setq pos (macher-agent-wire--insert-synthetic-span
+                         wbuf pos "Final 1." 'model-final 1
+                         '((:role "assistant" :content "Final 1.")) btype orig-buf (car r) (cdr r))))
+            ;; Turn 2: user + tool-step + empty Gemini-style model-final (:parts [(:text "")])
+            (let ((r (find-range "### Turn 2")))
+              (setq pos (macher-agent-wire--insert-synthetic-span
+                         wbuf pos "### Turn 2" 'user-prompt 2
+                         '((:role "user" :content "Turn 2")) btype orig-buf (car r) (cdr r))))
+            (let ((r (find-range "TOOL_2")))
+              (setq pos (macher-agent-wire--insert-synthetic-span
+                         wbuf pos "TOOL_2" 'tool-step 2
+                         '((:role "assistant" :content nil) (:role "tool" :content "TOOL_2"))
+                         btype orig-buf (car r) (cdr r)))
+              (setq pos (macher-agent-wire--insert-synthetic-span
+                         wbuf pos "" 'model-final 2
+                         (list (list :role "model" :parts (vector (list :text ""))))
+                         btype orig-buf (cdr r) (cdr r))))
+            ;; Turn 3: pre-existing orphaned tool-step + final without user-prompt
+            (let ((r (find-range "ORPHAN_TOOL")))
+              (setq pos (macher-agent-wire--insert-synthetic-span
+                         wbuf pos "ORPHAN_TOOL" 'tool-step 3
+                         '((:role "assistant" :content nil) (:role "tool" :content "ORPHAN_TOOL"))
+                         btype orig-buf (car r) (cdr r))))
+            (let ((r (find-range "Orphan final.")))
+              (setq pos (macher-agent-wire--insert-synthetic-span
+                         wbuf pos "Orphan final." 'model-final 3
+                         '((:role "assistant" :content "Orphan final."))
+                         btype orig-buf (car r) (cdr r)))))
+          (unwind-protect
+              (progn
+                ;; Mix nil/:json-null in drop_tool_steps and empty vector [] for compact_turns
+                (let ((msg (macher-agent-wire-stage-context-edit
+                            orig-buf nil [1 nil :json-null 2 3] [] nil nil)))
+                  (expect msg :to-match "SUCCESS: Scheduled context edit")
+                  (expect msg :to-match "drop_tool_steps=(1 3)")
+                  (expect msg :to-match "replace_tool_steps=(2)"))
+                (macher-agent-wire-apply-pending-context-edits orig-buf 3)
+                (let* ((spans (macher-agent-wire-collect-spans wbuf))
+                       (tool-spans (cl-remove-if-not (lambda (s) (eq (plist-get s :kind) 'tool-step)) spans))
+                       (t2-finals (cl-remove-if-not
+                                   (lambda (s) (and (equal (plist-get s :turn-id) 2)
+                                                    (eq (plist-get s :kind) 'model-final)))
+                                   spans)))
+                  (expect tool-spans :to-be nil)
+                  (expect (length t2-finals) :to-equal 1)
+                  (expect (macher-agent-wire--span-has-visible-text-p (car t2-finals)) :to-be-truthy)
+                  (expect (buffer-substring-no-properties (point-min) (point-max))
+                          :not :to-match "TOOL_1A\|TOOL_1B\|TOOL_2\|ORPHAN_TOOL")
+                  (expect (buffer-substring-no-properties (point-min) (point-max))
+                          :to-match "\[Tool-step trace pruned\]")))
+            (macher-agent-wire-clear-buffer orig-buf))))))
 )
 
 (provide 'test-wire)

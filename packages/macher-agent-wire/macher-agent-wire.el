@@ -2390,6 +2390,35 @@ Runs for ACTIVE-FSM, TEMP-BUF, ORIG-BUF, and FSM INFO."
 (defconst macher-agent-wire--pruned-tool-placeholder "[Tool-step trace pruned]"
   "Compact placeholder replacing pruned tool-step traces lacking a final reply.")
 
+(defun macher-agent-wire--span-has-visible-text-p (span)
+  "Return non-nil if SPAN contains at least one non-empty visible text entry.
+Handles OpenAI `:content' strings, Anthropic `:content' text blocks,
+and Gemini `:parts' text blocks."
+  (when span
+    (cl-some
+     (lambda (entry)
+       (when (listp entry)
+         (let ((content (plist-get entry :content))
+               (parts (plist-get entry :parts)))
+           (or (and (stringp content)
+                    (not (string-empty-p (string-trim content))))
+               (and (or (vectorp content) (listp content))
+                    (cl-some (lambda (blk)
+                               (and (listp blk)
+                                    (let ((txt (plist-get blk :text)))
+                                      (and (stringp txt)
+                                           (not (string-empty-p (string-trim txt)))))))
+                             (if (vectorp content) (append content nil) content)))
+               (and (or (vectorp parts) (listp parts))
+                    (cl-some (lambda (p)
+                               (and (listp p)
+                                    (not (plist-get p :thought))
+                                    (let ((txt (plist-get p :text)))
+                                      (and (stringp txt)
+                                           (not (string-empty-p (string-trim txt)))))))
+                             (if (vectorp parts) (append parts nil) parts)))))))
+     (plist-get span :entries))))
+
 (defun macher-agent-wire--normalize-bool (val)
   "Coerce VAL into an Elisp boolean (t or nil).
 Treats nil, `:json-false', `:false', `false', `:json-null', `:null',
@@ -2455,10 +2484,13 @@ notes for any unparseable entries."
            (parsed nil)
            (skipped nil))
       (dolist (x items)
-        (let ((tid (macher-agent-wire--parse-turn-id x)))
-          (if tid
-              (push tid parsed)
-            (push (format "%s: ignored unparseable turn ID %S" fname x) skipped))))
+        (unless (or (null x)
+                    (memq x '(:json-null :null null :json-false :false false))
+                    (and (stringp x) (string-empty-p (string-trim x))))
+          (let ((tid (macher-agent-wire--parse-turn-id x)))
+            (if tid
+                (push tid parsed)
+              (push (format "%s: ignored unparseable turn ID %S" fname x) skipped)))))
       (cons (cl-delete-duplicates (nreverse parsed) :test #'equal :from-end t)
             (nreverse skipped))))))
 
@@ -2474,6 +2506,7 @@ notes for any unparseable entries."
   (unless (or (null raw)
               (memq raw '(:json-false :false false :json-null :null null))
               (and (stringp raw) (string-empty-p (string-trim raw)))
+              (and (vectorp raw) (zerop (length raw)))
               (and (hash-table-p raw) (zerop (hash-table-count raw))))
     (let* ((get-field
             (lambda (&rest keys)
@@ -2627,12 +2660,13 @@ untouched standalone gap spans or pre-existing partial turns."
            (t
             (let* ((gspans (gethash tid by-id))
                    (u-sp (cl-find 'user-prompt gspans :key (lambda (s) (plist-get s :kind))))
-                   (t-sp (cl-find 'tool-step gspans :key (lambda (s) (plist-get s :kind))))
-                   (f-sp (cl-find 'model-final gspans :key (lambda (s) (plist-get s :kind)))))
+                   (t-sps (cl-remove-if-not (lambda (s) (eq (plist-get s :kind) 'tool-step)) gspans))
+                   (f-sp (cl-find 'model-final gspans :key (lambda (s) (plist-get s :kind))))
+                   (f-visible (and f-sp (macher-agent-wire--span-has-visible-text-p f-sp))))
               (cond
-               ((not t-sp)
+               ((not t-sps)
                 (push (format "drop_tool_steps %s: turn has no tool-step span" tid) skipped))
-               (f-sp
+               (f-visible
                 (push tid eff-tool-drops))
                (u-sp
                 (push tid eff-tool-replaces))
@@ -2654,8 +2688,10 @@ untouched standalone gap spans or pre-existing partial turns."
             (let* ((tid (car grp))
                    (gspans (cdr grp))
                    (u-sp (cl-find 'user-prompt gspans :key (lambda (s) (plist-get s :kind))))
-                   (t-sp (cl-find 'tool-step gspans :key (lambda (s) (plist-get s :kind))))
-                   (f-sp (cl-find 'model-final gspans :key (lambda (s) (plist-get s :kind)))))
+                   (t-sps (cl-remove-if-not (lambda (s) (eq (plist-get s :kind) 'tool-step)) gspans))
+                   (t-chars (cl-loop for s in t-sps sum (or (plist-get s :chars) 0)))
+                   (f-sp (cl-find 'model-final gspans :key (lambda (s) (plist-get s :kind))))
+                   (had-complete (and u-sp (or f-sp t-sps) t)))
               (cond
                ((member tid eff-drops)
                 (setq freed (+ freed (cl-loop for s in gspans sum (or (plist-get s :chars) 0)))))
@@ -2663,23 +2699,25 @@ untouched standalone gap spans or pre-existing partial turns."
                 (setq compact-chars
                       (+ compact-chars (cl-loop for s in gspans sum (or (plist-get s :chars) 0))))
                 (when (equal tid (car compact-ids))
-                  (push (list :tid tid :modified t :has-user t :has-asst t) surviving)))
+                  (push (list :tid tid :modified t :had-complete t :has-user t :has-asst t) surviving)))
                ((member tid eff-tool-drops)
-                (setq freed (+ freed (or (plist-get t-sp :chars) 0)))
+                (setq freed (+ freed t-chars))
                 (when (or u-sp f-sp)
-                  (push (list :tid tid :modified t :has-user (and u-sp t) :has-asst (and f-sp t))
+                  (push (list :tid tid :modified t :had-complete had-complete
+                              :has-user (and u-sp t) :has-asst (and f-sp t))
                         surviving)))
                ((member tid eff-tool-replaces)
-                (setq freed (+ freed (max 0 (- (or (plist-get t-sp :chars) 0)
+                (setq freed (+ freed (max 0 (- t-chars
                                                (length macher-agent-wire--pruned-tool-placeholder)))))
-                (push (list :tid tid :modified t :has-user (and u-sp t) :has-asst t)
+                (push (list :tid tid :modified t :had-complete had-complete
+                            :has-user (and u-sp t) :has-asst t)
                       surviving))
                (t nil))))
           (when eff-compact-spec
             (setq freed (+ freed (max 0 (- compact-chars
                                            (length (plist-get eff-compact-spec :summary)))))))
           (dolist (st (nreverse surviving))
-            (when (plist-get st :modified)
+            (when (and (plist-get st :modified) (plist-get st :had-complete))
               (unless (and (plist-get st :has-user) (plist-get st :has-asst))
                 (error "Edit would leave incomplete turn %s violating User -> Assistant alternation"
                        (plist-get st :tid))))))
@@ -2917,7 +2955,8 @@ spans, and fires `macher-agent-wire-invalidated-hook' with `context-edited'."
                     (let ((u-sp (cl-find 'user-prompt cur-spans :key (lambda (s) (plist-get s :kind))))
                           (f-sp (cl-find 'model-final cur-spans :key (lambda (s) (plist-get s :kind)))))
                       (cond
-                       (f-sp (push cur-tid drop-tools))
+                       ((and f-sp (macher-agent-wire--span-has-visible-text-p f-sp))
+                        (push cur-tid drop-tools))
                        (u-sp (push cur-tid replace-tools))
                        (t (push cur-tid drop-tools))))))
                 (dolist (grp groups)
@@ -2939,27 +2978,44 @@ spans, and fires `macher-agent-wire-invalidated-hook' with `context-edited'."
                      ((and compact-spec (member tid compact-ids))
                       (setq compact-spans (append compact-spans gspans)))
                      ((member tid drop-tools)
-                      (when-let* ((t-sp (cl-find 'tool-step gspans :key (lambda (s) (plist-get s :kind)))))
-                        (let ((ob (plist-get t-sp :orig-beg))
-                              (oe (plist-get t-sp :orig-end)))
+                      (when-let* ((t-sps (cl-remove-if-not (lambda (s) (eq (plist-get s :kind) 'tool-step)) gspans)))
+                        (let* ((bounds (cl-loop for s in t-sps
+                                                for ob = (plist-get s :orig-beg)
+                                                for oe = (plist-get s :orig-end)
+                                                when (and (markerp ob) (markerp oe)
+                                                          (eq (marker-buffer ob) target-buf)
+                                                          (eq (marker-buffer oe) target-buf))
+                                                collect (cons (marker-position ob) (marker-position oe))))
+                               (min-b (when bounds (apply #'min (mapcar #'car bounds))))
+                               (max-e (when bounds (apply #'max (mapcar #'cdr bounds)))))
                           (push (list :op 'drop
-                                      :spans (list t-sp)
-                                      :orig-beg (and (markerp ob) (eq (marker-buffer ob) target-buf)
-                                                     (marker-position ob))
-                                      :orig-end (and (markerp oe) (eq (marker-buffer oe) target-buf)
-                                                     (marker-position oe)))
+                                      :spans t-sps
+                                      :orig-beg min-b
+                                      :orig-end max-e)
                                 actions))))
                      ((member tid replace-tools)
-                      (when-let* ((t-sp (cl-find 'tool-step gspans :key (lambda (s) (plist-get s :kind)))))
-                        (let ((ob (plist-get t-sp :orig-beg))
-                              (oe (plist-get t-sp :orig-end)))
+                      (when-let* ((t-sps (cl-remove-if-not (lambda (s) (eq (plist-get s :kind) 'tool-step)) gspans)))
+                        (let* ((empty-finals
+                                (cl-remove-if-not
+                                 (lambda (s)
+                                   (and (eq (plist-get s :kind) 'model-final)
+                                        (not (macher-agent-wire--span-has-visible-text-p s))))
+                                 gspans))
+                               (target-spans (append t-sps empty-finals))
+                               (bounds (cl-loop for s in target-spans
+                                                for ob = (plist-get s :orig-beg)
+                                                for oe = (plist-get s :orig-end)
+                                                when (and (markerp ob) (markerp oe)
+                                                          (eq (marker-buffer ob) target-buf)
+                                                          (eq (marker-buffer oe) target-buf))
+                                                collect (cons (marker-position ob) (marker-position oe))))
+                               (min-b (when bounds (apply #'min (mapcar #'car bounds))))
+                               (max-e (when bounds (apply #'max (mapcar #'cdr bounds)))))
                           (push (list :op 'replace-tool-step
                                       :turn-id tid
-                                      :spans (list t-sp)
-                                      :orig-beg (and (markerp ob) (eq (marker-buffer ob) target-buf)
-                                                     (marker-position ob))
-                                      :orig-end (and (markerp oe) (eq (marker-buffer oe) target-buf)
-                                                     (marker-position oe)))
+                                      :spans target-spans
+                                      :orig-beg min-b
+                                      :orig-end max-e)
                                 actions)))))))
                 (when (and compact-spec compact-spans)
                   (let* ((bounds (cl-loop for s in compact-spans
