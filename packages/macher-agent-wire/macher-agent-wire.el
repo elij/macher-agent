@@ -1,8 +1,8 @@
 ;;; macher-agent-wire.el --- Lossless shadow wire buffer for Macher Agent -*- lexical-binding: t; -*-
 
 ;; Author: Elijah Charles
-;; Version: 0.8.3.66
-;; Package-Requires: ((emacs "30.1") (gptel "0.9.9.6") (macher-agent "0.8.3.66"))
+;; Version: 0.8.3.67
+;; Package-Requires: ((emacs "30.1") (gptel "0.9.9.6") (macher-agent "0.8.3.68"))
 ;; Keywords: convenience, gptel, llm
 ;; URL: https://github.com/elij/macher-agent
 ;; SPDX-License-Identifier: GPL-3.0-or-later
@@ -54,10 +54,11 @@
   "Directory containing the `macher-agent-wire' library.")
 
 (defun macher-agent-wire-skills-directory ()
-  "Return the bundled skills directory for `macher-agent-wire', or nil."
-  (let ((dir (expand-file-name "skills" macher-agent-wire--package-dir)))
-    (when (file-directory-p dir)
-      dir)))
+  "Return the bundled asset root directory for `macher-agent-wire', or nil."
+  (when (and macher-agent-wire--package-dir
+             (or (file-directory-p (expand-file-name "skills" macher-agent-wire--package-dir))
+                 (file-directory-p (expand-file-name "commands" macher-agent-wire--package-dir))))
+    macher-agent-wire--package-dir))
 
 (defgroup macher-agent-wire nil
   "Lossless shadow wire buffer integration for Macher Agent."
@@ -131,6 +132,14 @@ buffer directly."
 (defvar-local macher-agent-wire--last-media-hash nil
   "Hash of `gptel-context' media already injected into cached wire history.")
 (put 'macher-agent-wire--last-media-hash 'permanent-local t)
+
+(defvar-local macher-agent-wire--last-api-tokens nil
+  "Last single-API-call token usage plist reported by `gptel' for this buffer.")
+(put 'macher-agent-wire--last-api-tokens 'permanent-local t)
+
+(defvar-local macher-agent-wire--last-api-tokens-stale nil
+  "Non-nil when partial context edits occurred after last API token report.")
+(put 'macher-agent-wire--last-api-tokens-stale 'permanent-local t)
 
 ;;; Shadow Buffer Lifecycle and Inspection
 
@@ -1403,7 +1412,7 @@ ORIG-BUF, return the pinned bounds without clearing or mutating them."
                               (ignore-errors
                                 (plist-get (macher-agent-extract-fsm-info fsm) :model))))))
                        (effective-max (or max-chars
-                                          (macher-agent-get-max-context-chars orig-buf active-model)))
+                                          (macher-agent-get-context-window-chars orig-buf active-model)))
                        (wire-backend (buffer-local-value 'macher-agent-wire-backend orig-buf))
                        (bundles (macher-agent-wire-build-turn-bundles
                                  wbuf orig-buf nil wire-backend))
@@ -1493,7 +1502,7 @@ wire spans."
                           (macher-agent-prompt-start-pos (or end-pos (point-max))))))
              (disable-local-tools (and (macher-agent-plist-p info)
                                        (plist-get info :disable-local-tools)))
-             (max-chars (macher-agent-get-max-context-chars
+             (max-chars (macher-agent-get-context-window-chars
                          buf (and (macher-agent-plist-p info)
                                   (plist-get info :model))))
              (hist (macher-agent-wire--reconcile-history
@@ -1797,8 +1806,22 @@ that strip prior-turn thoughts do not collapse ENTRY into an empty turn."
                  props)))
       e)))
 
+(defun macher-agent-wire--record-api-tokens (fsm)
+  "Capture single-call `:tokens' from FSM onto its origin buffer."
+  (when (and fsm (fboundp 'gptel-fsm-info))
+    (when-let* ((info (ignore-errors (gptel-fsm-info fsm)))
+                ((macher-agent-plist-p info))
+                (tokens (plist-get info :tokens))
+                ((macher-agent-plist-p tokens))
+                (target-buf (plist-get info :buffer))
+                ((buffer-live-p target-buf)))
+      (with-current-buffer target-buf
+        (setq-local macher-agent-wire--last-api-tokens (copy-sequence tokens))
+        (setq-local macher-agent-wire--last-api-tokens-stale nil)))))
+
 (defun macher-agent-wire--capture-done (fsm)
   "Commit lossless wire entries and markers for FSM into shadow wire buffer."
+  (macher-agent-wire--record-api-tokens fsm)
   (when (and fsm (fboundp 'gptel-fsm-info))
     (let* ((info (gptel-fsm-info fsm))
            (target-buf (and (macher-agent-plist-p info) (plist-get info :buffer))))
@@ -2012,6 +2035,7 @@ that strip prior-turn thoughts do not collapse ENTRY into an empty turn."
 
 (defun macher-agent-wire--rollback-turn (fsm)
   "Roll back uncommitted shadow wire turn output on FSM `ERRS' or `ABRT'."
+  (macher-agent-wire--record-api-tokens fsm)
   (when (and fsm (fboundp 'gptel-fsm-info))
     (let* ((info (gptel-fsm-info fsm))
            (target-buf (and (macher-agent-plist-p info) (plist-get info :buffer))))
@@ -2054,6 +2078,8 @@ that strip prior-turn thoughts do not collapse ENTRY into an empty turn."
             (dedup-tid (buffer-local-value 'macher-agent-wire-dedup-turn-id parent-buf))
             (span-cnt (buffer-local-value 'macher-agent-wire--span-counter parent-wbuf))
             (media-h (buffer-local-value 'macher-agent-wire--last-media-hash parent-buf))
+            (last-toks (buffer-local-value 'macher-agent-wire--last-api-tokens parent-buf))
+            (toks-stale (buffer-local-value 'macher-agent-wire--last-api-tokens-stale parent-buf))
             (wire-b (buffer-local-value 'macher-agent-wire-backend parent-buf))
             (marker-map (make-hash-table :test 'eq)))
         (with-current-buffer child-buf
@@ -2062,6 +2088,9 @@ that strip prior-turn thoughts do not collapse ENTRY into an empty turn."
           (setq-local macher-agent-wire-horizon-lines-deleted horizon-lines)
           (setq-local macher-agent-wire-dedup-turn-id dedup-tid)
           (setq-local macher-agent-wire--last-media-hash media-h)
+          (setq-local macher-agent-wire--last-api-tokens
+                      (and (listp last-toks) (copy-sequence last-toks)))
+          (setq-local macher-agent-wire--last-api-tokens-stale toks-stale)
           (setq-local macher-agent-wire-backend wire-b))
         (with-current-buffer child-wbuf
           (let ((inhibit-read-only t)
@@ -2104,6 +2133,8 @@ that strip prior-turn thoughts do not collapse ENTRY into an empty turn."
     (when (buffer-live-p buf)
       (with-current-buffer buf
         (setq-local macher-agent-wire--last-media-hash nil)
+        (setq-local macher-agent-wire--last-api-tokens nil)
+        (setq-local macher-agent-wire--last-api-tokens-stale nil)
         (setq-local macher-agent-wire-backend nil)
         (setq-local macher-agent-wire-turn-counter 0)
       (setq-local macher-agent-wire--pending-context-edits nil)
@@ -2183,7 +2214,7 @@ that strip prior-turn thoughts do not collapse ENTRY into an empty turn."
           (macher-agent-set-fsm-info fsm inf)
           (setf (gptel-fsm-info fsm) inf))))
     (let* ((handlers (gptel-fsm-handlers fsm))
-           (all-states (delete-dups (append (mapcar #'car handlers) '(INIT WAIT DONE ERRS ABRT))))
+           (all-states (delete-dups (append (mapcar #'car handlers) '(INIT WAIT TPRE DONE ERRS ABRT))))
            (augmented
             (cl-loop for state in all-states
                      for funcs = (alist-get state handlers)
@@ -2199,6 +2230,10 @@ that strip prior-turn thoughts do not collapse ENTRY into an empty turn."
                                        (unless (memq #'macher-agent-wire--apply-prefix-to-fsm f)
                                          (setq f (cons #'macher-agent-wire--apply-prefix-to-fsm f)))
                                        f))
+                                    ((eq state 'TPRE)
+                                     (if (memq #'macher-agent-wire--record-api-tokens funcs)
+                                         funcs
+                                       (cons #'macher-agent-wire--record-api-tokens funcs)))
                                     ((eq state 'DONE)
                                      (let ((f funcs))
                                        (unless (memq #'macher-agent-wire--capture-done f)
@@ -2293,14 +2328,43 @@ Runs for ACTIVE-FSM, TEMP-BUF, ORIG-BUF, and FSM INFO."
               (spans (macher-agent-wire-collect-spans wbuf)))
     (macher-agent-wire--group-spans-by-turn spans)))
 
+(defun macher-agent-wire--active-api-tokens (orig-buf)
+  "Return `(TOKENS . STALE-P)' for ORIG-BUF from active FSM or cached last call."
+  (let ((fsm-tokens
+         (when-let* ((fsm (or (and (fboundp 'macher-agent-get-active-fsm)
+                                   (macher-agent-get-active-fsm))
+                              (buffer-local-value 'macher-agent-active-fsm orig-buf)))
+                     ((fboundp 'gptel-fsm-info))
+                     (info (ignore-errors (gptel-fsm-info fsm)))
+                     ((macher-agent-plist-p info))
+                     ((eq (plist-get info :buffer) orig-buf))
+                     (toks (plist-get info :tokens))
+                     ((macher-agent-plist-p toks)))
+           toks)))
+    (if fsm-tokens
+        (cons fsm-tokens nil)
+      (cons (buffer-local-value 'macher-agent-wire--last-api-tokens orig-buf)
+            (buffer-local-value 'macher-agent-wire--last-api-tokens-stale orig-buf)))))
+
 (defun macher-agent-wire--context-stats (orig-buf &optional model)
-  "Compute context size statistics plist for ORIG-BUF and optional MODEL."
+  "Compute API token and wire statistics plist for ORIG-BUF and optional MODEL."
   (let* ((wbuf (macher-agent-wire-buffer-for orig-buf nil))
          (groups (macher-agent-wire--completed-turn-groups orig-buf))
          (total-chars 0)
          (tool-chars 0)
          (turn-count (length groups))
-         (max-chars (max 1 (or (with-current-buffer orig-buf (macher-agent-get-max-context-chars orig-buf model)) 100000))))
+         (tok-pair (macher-agent-wire--active-api-tokens orig-buf))
+         (api-tokens (car tok-pair))
+         (stale (cdr tok-pair))
+         (input-tokens (when api-tokens (or (plist-get api-tokens :input) 0)))
+         (cached-tokens (when api-tokens (or (plist-get api-tokens :cached) 0)))
+         (output-tokens (when api-tokens (or (plist-get api-tokens :output) 0)))
+         (prompt-tokens (when api-tokens (+ input-tokens cached-tokens)))
+         (used-tokens (when api-tokens (+ prompt-tokens output-tokens)))
+         (window-tokens (with-current-buffer orig-buf
+                          (macher-agent-get-context-window-tokens orig-buf model)))
+         (ratio (when (and used-tokens window-tokens (> window-tokens 0))
+                  (/ (float used-tokens) (float window-tokens)))))
     (dolist (grp groups)
       (dolist (sp (cdr grp))
         (let ((c (or (plist-get sp :chars) 0)))
@@ -2312,24 +2376,43 @@ Runs for ACTIVE-FSM, TEMP-BUF, ORIG-BUF, and FSM INFO."
           :turn-count turn-count
           :total-chars total-chars
           :tool-chars tool-chars
-          :max-chars max-chars
-          :ratio (/ (float total-chars) (float max-chars)))))
+          :api-tokens api-tokens
+          :input-tokens input-tokens
+          :cached-tokens cached-tokens
+          :output-tokens output-tokens
+          :prompt-tokens prompt-tokens
+          :used-tokens used-tokens
+          :window-tokens window-tokens
+          :ratio ratio
+          :stale stale)))
 
 (defun macher-agent-wire--format-context-signal (orig-buf &optional model)
   "Format one-line ephemeral context telemetry suffix for ORIG-BUF and MODEL."
   (when (and (bufferp orig-buf) (buffer-live-p orig-buf))
     (let* ((stats (macher-agent-wire--context-stats orig-buf model))
            (turns (plist-get stats :turn-count))
-           (total (plist-get stats :total-chars))
            (tools (plist-get stats :tool-chars))
-           (max-c (plist-get stats :max-chars))
+           (used (plist-get stats :used-tokens))
+           (window (plist-get stats :window-tokens))
            (ratio (plist-get stats :ratio))
+           (stale (plist-get stats :stale))
+           (stale-tag (if stale " [stale after edit]" ""))
+           (turn-word (if (= turns 1) "turn" "turns"))
            (thresh (or macher-agent-wire-context-signal-threshold 0.0)))
-      (when (and (> turns 0) (>= ratio thresh))
-        (format "[context: %d/%d chars (%d%%), %d %s, %d chars in tool steps]"
-                total max-c (round (* 100.0 ratio))
-                turns (if (= turns 1) "turn" "turns")
-                tools)))))
+      (when (> turns 0)
+        (cond
+         ((and used window ratio)
+          (when (>= ratio thresh)
+            (format "[context: %d/%d tokens (%d%%)%s, %d %s, %d chars in tool steps]"
+                    used window (round (* 100.0 ratio)) stale-tag
+                    turns turn-word tools)))
+         (used
+          (when (<= thresh 0.0)
+            (format "[context: %d tokens (window unknown)%s, %d %s, %d chars in tool steps]"
+                    used stale-tag turns turn-word tools)))
+         ((<= thresh 0.0)
+          (format "[context: awaiting API token usage, %d %s, %d chars in tool steps]"
+                  turns turn-word tools)))))))
 
 (defun macher-agent-wire-inspect-context (&optional buffer)
   "Return a structured human-readable report of completed turns in BUFFER."
@@ -2340,20 +2423,37 @@ Runs for ACTIVE-FSM, TEMP-BUF, ORIG-BUF, and FSM INFO."
          (groups (plist-get stats :groups))
          (total (plist-get stats :total-chars))
          (tools (plist-get stats :tool-chars))
-         (max-c (plist-get stats :max-chars))
-         (pct (round (* 100.0 (plist-get stats :ratio))))
-         (pending (buffer-local-value 'macher-agent-wire--pending-context-edits orig-buf)))
+         (used (plist-get stats :used-tokens))
+         (input-t (plist-get stats :input-tokens))
+         (cached-t (plist-get stats :cached-tokens))
+         (output-t (plist-get stats :output-tokens))
+         (window (plist-get stats :window-tokens))
+         (ratio (plist-get stats :ratio))
+         (stale (plist-get stats :stale))
+         (pending (buffer-local-value 'macher-agent-wire--pending-context-edits orig-buf))
+         (token-summary
+          (cond
+           ((and used window ratio)
+            (format "%d/%d tokens (%d%%; last API: %d input + %d cached + %d output)"
+                    used window (round (* 100.0 ratio)) input-t cached-t output-t))
+           (used
+            (format "%d tokens (window unknown; last API: %d input + %d cached + %d output)"
+                    used input-t cached-t output-t))
+           (window
+            (format "awaiting API token usage (window: %d tokens)" window))
+           (t
+            "awaiting API token usage (window unknown)")))
+         (flags (concat (if stale " [stale after edit]" "")
+                        (if pending " [pending edit staged]" ""))))
     (if (null groups)
-        (format "Context summary for %s: 0 completed turns (0/%d chars, 0%%).%s"
-                (buffer-name orig-buf) max-c
-                (if pending " Pending edit staged for turn end." ""))
+        (format "Context summary for %s: 0 completed turns (%s).%s"
+                (buffer-name orig-buf) token-summary flags)
       (let ((lines
-             (list (format "Context summary for %s: %d completed %s, %d/%d chars (%d%%), %d chars in tool steps%s"
+             (list (format "Context summary for %s: %d completed %s, %s, %d wire chars, %d chars in tool steps%s"
                            (buffer-name orig-buf)
                            (length groups)
                            (if (= (length groups) 1) "turn" "turns")
-                           total max-c pct tools
-                           (if pending " [pending edit staged]" "")))))
+                           token-summary total tools flags))))
         (dolist (grp groups)
           (let* ((tid (car grp))
                  (gspans (cdr grp))
@@ -3153,7 +3253,9 @@ spans, and fires `macher-agent-wire-invalidated-hook' with `context-edited'."
                 (with-current-buffer target-buf
                   (setq-local macher-agent-wire-horizon-turn-id nil)
                   (setq-local macher-agent-wire-horizon-lines-deleted nil)
-                  (setq-local macher-agent-wire-dedup-turn-id nil))
+                  (setq-local macher-agent-wire-dedup-turn-id nil)
+                  (when macher-agent-wire--last-api-tokens
+                    (setq-local macher-agent-wire--last-api-tokens-stale t)))
                 (run-hook-with-args 'macher-agent-wire-invalidated-hook target-buf 'context-edited)))))))))
 
 (defun macher-agent-wire--on-prepare-prompt (active-fsm temp-buf orig-buf state payload prompt-start-marker)
@@ -3214,7 +3316,7 @@ Uses ORIG-BUF, transmission STATE, PAYLOAD, and PROMPT-START-MARKER."
                   (macher-agent-transmission-state-disable-local-tools state)
                   (with-current-buffer orig-buf
                     (bound-and-true-p gptel--num-messages-to-send))
-                  (macher-agent-get-max-context-chars
+                  (macher-agent-get-context-window-chars
                    orig-buf (plist-get payload :model)))))
             (when (> ps-pos (point-min))
               (delete-region (point-min) ps-pos))

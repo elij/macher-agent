@@ -197,10 +197,12 @@
                            "read_media_in_workspace"
                            "read_buffer_in_workspace"
                            "wait_for_vfs_semaphore"
-                           "replace_own_buffer"))
+                           "inspect_context"
+                           "edit_context"))
         (let ((resolved (macher-agent-resolve-tool tool-name nil nil ctx)))
           (expect (macher-agent-tool-valid-p resolved) :to-be t)
-          (expect (gptel-tool-name resolved) :to-equal tool-name)))))
+          (expect (gptel-tool-name resolved) :to-equal tool-name)))
+      (expect (assq 'compact (macher-agent-workspace-skills-alist ctx)) :to-be-truthy)))
 
   ;; --------------------------------------------------------------------------
   ;; MONO-03: macher-agent-wire + macher-agent-zero-mem cooperation
@@ -290,9 +292,11 @@
                       "Visible turn 2: Latest active prompt discussing UI layout.\n"
                       (make-string 160 ?x))
               (let* ((before-tx (buffer-string))
-                     (macher-agent-max-context-chars '((nil . 120)))
+                     (small-model (make-symbol "mono03-small-model"))
+                     (_ (put small-model :context-window 0.03))
                      (state (make-macher-agent-transmission-state
                              :target-buffer orig-buf
+                             :model small-model
                              :tools nil)))
                 (macher-agent-zero-mem--pipe-inject-tool state)
                 (macher-agent-zero-mem-truncate-buffer state)
@@ -309,7 +313,7 @@
                         :to-be-truthy)))
 
             ;; Zero-Mem search recalls archived Turn 1 from the shadow wire buffer
-            ;; even after max-context-chars reverts to default while horizon remains pinned
+            ;; even after context-window reverts to default while horizon remains pinned
             (let ((recall (with-current-buffer orig-buf
                             (macher-agent-zero-mem-search orig-buf "Quantum Lattice Protocol"))))
               (expect recall :not :to-match "No matches found")

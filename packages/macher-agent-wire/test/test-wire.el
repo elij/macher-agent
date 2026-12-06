@@ -881,8 +881,11 @@ Returns a plist with `:step-snapshot', `:turn1-contents', and `:fsm'."
                 ;; 4. Truncates even a single oversized prior turn and recalls hidden shadow tool output via glob search
                 (setq-local gptel-backend gemini)
                 (setq-local gptel-model 'gemini-3.1-pro-preview)
-                (let ((macher-agent-max-context-chars '((nil . 120))))
-                  (erase-buffer)
+                (let ((orig-cw (get 'gemini-3.1-pro-preview :context-window)))
+                  (put 'gemini-3.1-pro-preview :context-window 0.03)
+                  (unwind-protect
+                      (progn
+                        (erase-buffer)
                   (macher-agent-wire-clear-buffer chat-buf)
                   (insert "### @wire-ro read sentinel\n\n")
                   (macher-agent-test--simulate-gemini-tool-turn
@@ -907,6 +910,7 @@ Returns a plist with `:step-snapshot', `:turn1-contents', and `:fsm'."
                     (expect (plist-get hbounds :wire-managed) :to-be t)
                     (expect (plist-get hbounds :offset) :to-be-greater-than 1)
                     (expect recall :to-match "SENTINEL_QUANTUM_TOKEN_98765")))
+                    (put 'gemini-3.1-pro-preview :context-window orig-cw)))
 
                 ;; 5. Mid-turn macher-agent-wire-clear-buffer (such as mid-turn backend switch)
                 ;; resets active FSM shadow offsets without signaling args-out-of-range at DONE
@@ -1263,9 +1267,12 @@ Returns a plist with `:step-snapshot', `:turn1-contents', and `:fsm'."
                 ;; 1. Quantised compaction ratio pins horizon and alert across consecutive turns
                 (let ((macher-agent-context-compaction-ratio 0.25)
                       (macher-agent-max-duplicate-tools 0)
-                      (macher-agent-max-context-chars '((gemini-3.1-pro-preview . 800)
-                                                        (gemini-large . 500000)
-                                                        (nil . 2000000))))
+                      (orig-cw-small (get 'gemini-3.1-pro-preview :context-window))
+                      (orig-cw-large (get 'gemini-large :context-window)))
+                  (put 'gemini-3.1-pro-preview :context-window 0.2)
+                  (put 'gemini-large :context-window 125)
+                  (unwind-protect
+                      (progn
                   (dotimes (i 3)
                     (goto-char (point-max))
                     (insert (format "### prompt %d with topic alpha_%d\n\n" (1+ i) (1+ i)))
@@ -1309,6 +1316,8 @@ Returns a plist with `:step-snapshot', `:turn1-contents', and `:fsm'."
                       (expect macher-agent-wire-horizon-turn-id :to-be nil)
                       (expect (plist-get (aref (plist-get (aref c-lg 0) :parts) 0) :text)
                               :not :to-match "SYSTEM ALERT"))))
+                    (put 'gemini-3.1-pro-preview :context-window orig-cw-small)
+                    (put 'gemini-large :context-window orig-cw-large)))
 
                 ;; 2. Epoch-pinned wire deduplication on Gemini thinking turns + Zero-Mem recall
                 (erase-buffer)
@@ -1389,9 +1398,12 @@ Returns a plist with `:step-snapshot', `:turn1-contents', and `:fsm'."
                   (setq-local macher-agent-wire-turn-counter 2)
                   (setq-local macher-agent-wire-backend gemini)
                   (let* ((all-chars (macher-agent-wire-total-chars chat-buf))
-                         ;; Set max-chars just below total-all so dedup drops rem <= max-chars without truncating Turn 1!
-                         (macher-agent-max-context-chars (list (cons 'gemini-3.1-pro-preview (- all-chars 50)))))
-                    (goto-char (point-max))
+                         ;; Set :context-window so derived chars sit just below total-all and dedup avoids truncating Turn 1
+                         (orig-cw (get 'gemini-3.1-pro-preview :context-window)))
+                    (put 'gemini-3.1-pro-preview :context-window (/ (float (- all-chars 50)) 4000.0))
+                    (unwind-protect
+                        (progn
+                          (goto-char (point-max))
                     (insert "follow up 3\n\n")
                     (goto-char (point-max))
                     (let* ((fsm-d1 (gptel-request nil :dry-run t :stream t
@@ -1411,7 +1423,8 @@ Returns a plist with `:step-snapshot', `:turn1-contents', and `:fsm'."
                       (let ((fsm-d2 (gptel-request nil :dry-run t :stream t
                                                    :transforms gptel-prompt-transform-functions)))
                         (expect (plist-get (plist-get (gptel-fsm-info fsm-d2) :data) :contents)
-                                :to-equal c-d1)))))
+                                :to-equal c-d1))))
+                      (put 'gemini-3.1-pro-preview :context-window orig-cw))))
 
                 ;; 3. Anthropic, OpenAI Chat, and OpenAI Responses ID correlation in deduplication
                 (let ((macher-agent-max-duplicate-tools 1))
@@ -1616,8 +1629,11 @@ Returns a plist with `:step-snapshot', `:turn1-contents', and `:fsm'."
             (setq-local gptel-model 'gemini-3.1-pro-preview)
             (setq-local macher-agent-wire-backend gemini)
             (let ((wbuf (macher-agent-wire-buffer-for chat-buf t))
-                  (macher-agent-max-context-chars '((gemini-3.1-pro-preview . 180) (nil . 2000000)))
+                  (orig-cw (get 'gemini-3.1-pro-preview :context-window))
                   (macher-agent-context-compaction-ratio 0.25))
+              (put 'gemini-3.1-pro-preview :context-window 0.045)
+              (unwind-protect
+                  (progn
               (cl-flet ((add-span (text turn-id kind entries chars response-p &optional shadow-text)
                           (let ((obeg (copy-marker (point) nil))
                                 (nonempty (not (string-empty-p text))))
@@ -1701,7 +1717,8 @@ Returns a plist with `:step-snapshot', `:turn1-contents', and `:fsm'."
                   (expect printed-toolless :not :to-match ":functionCall")
                   (expect printed-toolless :not :to-match ":functionResponse")
                   (expect printed-toolless :to-match "\\[Prior tool call wire_read_tool")
-                  (expect printed-toolless :to-match "\\[Prior tool result wire_read_tool")))))
+                  (expect printed-toolless :to-match "\\[Prior tool result wire_read_tool"))))
+                (put 'gemini-3.1-pro-preview :context-window orig-cw))))
         (when (buffer-live-p chat-buf) (kill-buffer chat-buf)))))
 
   ;; --------------------------------------------------------------------------
@@ -1936,16 +1953,19 @@ Returns a plist with `:step-snapshot', `:turn1-contents', and `:fsm'."
           (macher-agent-wire-clear-buffer orig-buf)))))
 
   ;; --------------------------------------------------------------------------
-  ;; WIR-12: Cache-friendly context usage signal suffix
+  ;; WIR-12: Cache-friendly API-reported context usage signal suffix
   ;; --------------------------------------------------------------------------
-  (it "WIR-12: formats ephemeral context usage signal honouring threshold without mutating orig-buf"
+  (it "WIR-12: formats ephemeral context usage signal from last API tokens and model :context-window"
     (with-temp-buffer
       (markdown-mode)
       (let* ((orig-buf (current-buffer))
-             (backend (gptel-make-openai "WIR12-Mock" :stream nil :models '(mock-model)))
-             (wbuf (macher-agent-wire-buffer-for orig-buf t))
-             (macher-agent-max-context-chars '((nil . 1000))))
+             (test-model (make-symbol "wir12-model"))
+             (unknown-model (make-symbol "wir12-unknown-model"))
+             (backend (gptel-make-openai "WIR12-Mock" :stream nil :models (list test-model)))
+             (wbuf (macher-agent-wire-buffer-for orig-buf t)))
+        (put test-model :context-window 100) ; 100,000 tokens
         (setq-local gptel-backend backend)
+        (setq-local gptel-model test-model)
         (insert "### Prompt\n\nAnswer")
         (let ((ub (set-marker (make-marker) 1 orig-buf))
               (ue (set-marker (make-marker) 11 orig-buf))
@@ -1961,12 +1981,31 @@ Returns a plist with `:step-snapshot', `:turn1-contents', and `:fsm'."
              (type-of backend) orig-buf fb fe)))
         (unwind-protect
             (progn
+              ;; Before any API feedback arrives
+              (let ((macher-agent-wire-context-signal-threshold 0.0))
+                (expect (macher-agent-wire--format-context-signal orig-buf)
+                        :to-match "awaiting API token usage"))
+              (let ((macher-agent-wire-context-signal-threshold 0.5))
+                (expect (macher-agent-wire--format-context-signal orig-buf) :to-be nil))
+
+              ;; Simulate cumulative gptel--token-usage (inflated across tool steps) vs last single API call
+              (setq-local gptel--token-usage
+                          (list (list :input 400000 :cached 400000 :output 20000)
+                                (list :input 900000 :cached 900000 :output 50000)))
+              (setq-local macher-agent-wire--last-api-tokens
+                          (list :input 10000 :cached 45000 :output 5000)) ; 60,000 / 100,000 = 60%
               (let ((macher-agent-wire-context-signal-threshold 0.5))
                 (let ((sig (macher-agent-wire--format-context-signal orig-buf)))
-                  (expect sig :to-match "\\[context: ")
-                  (expect sig :to-match "1 turn")))
+                  (expect sig :to-equal "[context: 60000/100000 tokens (60%), 1 turn, 0 chars in tool steps]")))
               (let ((macher-agent-wire-context-signal-threshold 0.9))
                 (expect (macher-agent-wire--format-context-signal orig-buf) :to-be nil))
+              ;; Model lacking :context-window reports raw API tokens without bogus percentage
+              (let ((macher-agent-wire-context-signal-threshold 0.0))
+                (expect (macher-agent-wire--format-context-signal orig-buf unknown-model)
+                        :to-equal "[context: 60000 tokens (window unknown), 1 turn, 0 chars in tool steps]"))
+              ;; inspect_context surfaces API token breakdown alongside wire char totals
+              (let ((report (macher-agent-wire-inspect-context orig-buf)))
+                (expect report :to-match (regexp-quote "60000/100000 tokens (60%; last API: 10000 input + 45000 cached + 5000 output)")))
               ;; orig-buf untouched
               (expect (buffer-substring-no-properties (point-min) (point-max))
                       :to-equal "### Prompt\n\nAnswer"))
@@ -2693,6 +2732,160 @@ Returns a plist with `:step-snapshot', `:turn1-contents', and `:fsm'."
                   (expect (buffer-substring-no-properties (point-min) (point-max))
                           :to-match "\[Tool-step trace pruned\]")))
             (macher-agent-wire-clear-buffer orig-buf))))))
+
+  ;; --------------------------------------------------------------------------
+  ;; WIR-21: Wire package discovers compact command and edit_context replace_all ends at TRET -> DONE
+  ;; --------------------------------------------------------------------------
+  (it "WIR-21: discovers compact command using edit_context and routes replace_all TRET directly to DONE"
+    (let ((macher-agent-plugin-skill-directories nil)
+          (macher-agent-skill-directories nil)
+          (macher-agent-install-hook nil)
+          (gptel--known-tools nil)
+          (gptel--known-presets nil)
+          (gptel-directives nil)
+          (macher-agent-global-skills-alist nil)
+          (macher-agent-tools-registry nil)
+          (wait-called nil))
+      (unwind-protect
+          (progn
+            (macher-agent-wire-install)
+            (macher-agent-initialize-skills)
+            (let* ((compact-entry (assq 'compact macher-agent-global-skills-alist))
+                   (compact-meta (cdr compact-entry))
+                   (ctx-mgr-entry (assq 'context-manager macher-agent-global-skills-alist))
+                   (edit-tool (gptel-get-tool "edit_context"))
+                   (inspect-tool (gptel-get-tool "inspect_context")))
+              (expect compact-entry :to-be-truthy)
+              (expect (plist-get compact-meta :is-command) :to-be t)
+              (expect (mapcar #'gptel-tool-name (plist-get compact-meta :tools)) :to-equal '("edit_context"))
+              (expect ctx-mgr-entry :to-be-truthy)
+              (expect edit-tool :to-be-truthy)
+              (expect inspect-tool :to-be-truthy)
+              (with-temp-buffer
+                (markdown-mode)
+                (insert "### Old turn\n\nOld long conversation text")
+                (setq-local gptel-mode t)
+                (setq-local gptel-post-response-functions nil)
+                (let* ((buf (current-buffer))
+                       (backend (gptel-make-openai "WIR17-Mock" :key "dummy" :models '(gpt-4o)))
+                       (start-marker (copy-marker (point-max)))
+                       (tool-call (list :name "edit_context"
+                                        :args (list :replace_all "Compacted state summary")
+                                        :id "call_1"))
+                       (fsm (gptel-make-fsm
+                             :state 'TOOL
+                             :table gptel-send--transitions
+                             :handlers gptel-send--handlers
+                             :info (list :buffer buf
+                                         :position start-marker
+                                         :backend backend
+                                         :model 'gpt-4o
+                                         :tools (list edit-tool)
+                                         :tool-use (list tool-call)
+                                         :data (list :messages [(:role "user" :content "@compact")])
+                                         :callback #'ignore))))
+                  (setq-local gptel-backend backend)
+                  (setq-local macher-agent-active-fsm fsm)
+                  (setq-local macher-agent-wire--last-api-tokens '(:input 50000 :cached 20000 :output 2000))
+                  (macher-agent-wire--on-fsm-hijack fsm buf)
+                  (cl-letf (((symbol-function 'gptel--handle-wait)
+                             (lambda (_f) (setq wait-called t)))
+                            ((symbol-function 'gptel--update-status)
+                             (lambda (&rest _) nil))
+                            ((symbol-function 'gptel--update-token-usage)
+                             (lambda (&rest _) nil))
+                            ((symbol-function 'gptel-prompt-prefix-string)
+                             (lambda () "### ")))
+                    (gptel--handle-tool-use fsm)
+                    (expect wait-called :to-be nil)
+                    (expect (gptel-fsm-state fsm) :to-equal 'DONE)
+                    (expect (buffer-substring-no-properties (point-min) (point-max))
+                            :to-equal "### [Compacted Context]\n\nCompacted state summary\n\n### ")
+                    ;; replace_all clears stale pre-compaction API token cache
+                    (expect macher-agent-wire--last-api-tokens :to-be nil)
+                    (expect (macher-agent-wire-has-spans-p buf) :to-be-truthy))
+                  (macher-agent-wire-clear-buffer buf)))))
+        (macher-agent-wire-uninstall)
+        (macher-agent-wire-install))))
+
+  ;; --------------------------------------------------------------------------
+  ;; WIR-22: API token capture lifecycle across TPRE, DONE, partial edit, and clone
+  ;; --------------------------------------------------------------------------
+  (it "WIR-22: captures single-call API tokens on TPRE/DONE, marks stale on partial edit, and copies on clone"
+    (let ((orig-buf (generate-new-buffer "*wir18-orig*"))
+          (child-buf (generate-new-buffer "*wir18-child*"))
+          (test-model (make-symbol "wir18-model")))
+      (put test-model :context-window 200) ; 200,000 tokens
+      (unwind-protect
+          (with-current-buffer orig-buf
+            (markdown-mode)
+            (let* ((backend (gptel-make-openai "WIR18-Mock" :stream nil :models (list test-model)))
+                   (btype (type-of backend))
+                   (wbuf (macher-agent-wire-buffer-for orig-buf t)))
+              (setq-local gptel-backend backend)
+              (setq-local gptel-model test-model)
+              (setq-local macher-agent-wire-backend backend)
+              (insert "### Turn 1\n\nTool output\n\nReply 1")
+              (let ((ub (set-marker (make-marker) 1 orig-buf))
+                    (ue (set-marker (make-marker) 11 orig-buf))
+                    (tb (set-marker (make-marker) 13 orig-buf))
+                    (te (set-marker (make-marker) 24 orig-buf))
+                    (fb (set-marker (make-marker) 26 orig-buf))
+                    (fe (set-marker (make-marker) 33 orig-buf)))
+                (put-text-property 26 33 'gptel 'response)
+                (let ((p (macher-agent-wire--insert-synthetic-span
+                          wbuf (point-min) "### Turn 1" 'user-prompt 1
+                          '((:role "user" :content "Turn 1")) btype orig-buf ub ue)))
+                  (setq p (macher-agent-wire--insert-synthetic-span
+                           wbuf p "Tool output" 'tool-step 1
+                           '((:role "assistant" :content nil) (:role "tool" :content "Tool output"))
+                           btype orig-buf tb te))
+                  (macher-agent-wire--insert-synthetic-span
+                   wbuf p "Reply 1" 'model-final 1
+                   '((:role "assistant" :content "Reply 1")) btype orig-buf fb fe)))
+              ;; 1. TPRE handler captures single-call :tokens without summing :tokens-full
+              (let ((fsm (gptel-make-fsm
+                          :state 'TPRE
+                          :handlers (copy-alist gptel-send--handlers)
+                          :info (list :buffer orig-buf
+                                      :tokens '(:input 20000 :cached 60000 :output 2000)
+                                      :tokens-full '(:input 180000 :cached 500000 :output 15000)
+                                      :callback #'ignore))))
+                (macher-agent-wire--on-fsm-hijack fsm orig-buf)
+                (let ((tpre-fns (alist-get 'TPRE (gptel-fsm-handlers fsm))))
+                  (expect (memq #'macher-agent-wire--record-api-tokens tpre-fns) :to-be-truthy))
+                (macher-agent-wire--record-api-tokens fsm)
+                (expect macher-agent-wire--last-api-tokens :to-equal '(:input 20000 :cached 60000 :output 2000))
+                (expect macher-agent-wire--last-api-tokens-stale :to-be nil)
+                (expect (macher-agent-wire--format-context-signal orig-buf)
+                        :to-match "82000/200000 tokens (41%)"))
+              ;; 2. Partial edit marks cached API token count as stale
+              (macher-agent-wire-stage-context-edit orig-buf nil '(1) nil nil nil)
+              (macher-agent-wire-apply-pending-context-edits orig-buf)
+              (expect macher-agent-wire--last-api-tokens-stale :to-be t)
+              (expect (macher-agent-wire--format-context-signal orig-buf)
+                      :to-match "\[stale after edit\]")
+              ;; 3. Branch cloning copies last API tokens and stale flag to child buffer
+              (macher-agent-wire-clone-buffer orig-buf child-buf)
+              (expect (buffer-local-value 'macher-agent-wire--last-api-tokens child-buf)
+                      :to-equal '(:input 20000 :cached 60000 :output 2000))
+              (expect (buffer-local-value 'macher-agent-wire--last-api-tokens-stale child-buf)
+                      :to-be t)
+              ;; 4. Next API response on DONE clears stale flag and updates count
+              (let ((fsm2 (gptel-make-fsm
+                           :state 'DONE
+                           :info (list :buffer orig-buf
+                                       :tokens '(:input 5000 :cached 35000 :output 1000)))))
+                (macher-agent-wire--capture-done fsm2)
+                (expect macher-agent-wire--last-api-tokens-stale :to-be nil)
+                (expect (macher-agent-wire--format-context-signal orig-buf)
+                        :to-match (regexp-quote "41000/200000 tokens (20%)")))))
+        (when (buffer-live-p orig-buf)
+          (macher-agent-wire-clear-buffer orig-buf)
+          (kill-buffer orig-buf))
+        (when (buffer-live-p child-buf)
+          (macher-agent-wire-clear-buffer child-buf)
+          (kill-buffer child-buf)))))
 )
 
 (provide 'test-wire)

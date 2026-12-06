@@ -163,12 +163,11 @@ test:
 	$(EMACS) -Q --batch \
 		-L . \
 		-L test \
-		-L skills/scripts \
 		-L ../macher-agent \
 		-L ../macher-agent/test \
 		-L ../macher-agent/skills/scripts \
 		--eval "$$SETUP_DEPS" \
-		--eval "(progn (push (expand-file-name \"../macher-agent/skills/scripts\" default-directory) load-path) (push (expand-file-name \"../macher-agent/test\" default-directory) load-path) (push (expand-file-name \"../macher-agent\" default-directory) load-path) (push (expand-file-name \"skills/scripts\" default-directory) load-path) (push (expand-file-name \"test\" default-directory) load-path) (push (expand-file-name default-directory) load-path))" \
+		--eval "(progn (push (expand-file-name \"../macher-agent/skills/scripts\" default-directory) load-path) (push (expand-file-name \"../macher-agent/test\" default-directory) load-path) (push (expand-file-name \"../macher-agent\" default-directory) load-path) (push (expand-file-name \"test\" default-directory) load-path) (push (expand-file-name default-directory) load-path))" \
 		--eval "(unless (require 'buttercup nil t) (unless package-archive-contents (package-refresh-contents)) (package-install 'buttercup) (require 'buttercup))" \
 		-l test/macher-agent-skills-test-setup.el \
 		-f buttercup-run-discover test

@@ -643,16 +643,31 @@ unconditionally; otherwise run it only when buffer state diverges."
     (macher-agent-reconcile-restored-buffer t)
     (setq-local macher-agent--is-restored-session t)))
 
-(defun macher-agent-get-max-context-chars (&optional buf model-override)
-  "Resolve max context characters based on MODEL-OVERRIDE or the model in BUF."
-  (let* ((target-buf (or buf (current-buffer)))
+(defun macher-agent-get-context-window-tokens (&optional buf model-override)
+  "Return context window in tokens for MODEL-OVERRIDE or BUF's `gptel-model'.
+Reads the `:context-window' property (in thousands of tokens) from the
+resolved model symbol, returning an integer token count or nil if unset."
+  (let* ((target-buf (or (and (bufferp buf) (buffer-live-p buf) buf)
+                         (current-buffer)))
          (model (or model-override
                     (when (buffer-live-p target-buf)
                       (buffer-local-value 'gptel-model target-buf))))
-         (model-sym (if (stringp model) (intern model) model)))
-    (or (alist-get model-sym macher-agent-max-context-chars)
-        (alist-get nil macher-agent-max-context-chars)
-        2000000)))
+         (model-sym (cond
+                     ((symbolp model) model)
+                     ((stringp model) (intern-soft model))
+                     (t nil)))
+         (ctx-win (and model-sym (get model-sym :context-window))))
+    (when (and (numberp ctx-win) (> ctx-win 0))
+      (max 1 (round (* ctx-win 1000.0))))))
+
+(defun macher-agent-get-context-window-chars (&optional buf model-override)
+  "Return derived snip character budget for MODEL-OVERRIDE or BUF.
+Converts `macher-agent-get-context-window-tokens' via
+`macher-agent-chars-per-token', falling back to
+`macher-agent-default-snip-chars' when `:context-window' is unset."
+  (if-let* ((tokens (macher-agent-get-context-window-tokens buf model-override)))
+      (* tokens macher-agent-chars-per-token)
+    macher-agent-default-snip-chars))
 
 ;;; Prompt Transformation and Inline Skill Extraction
 
@@ -1246,12 +1261,12 @@ Returns the effective `macher-agent-presets' list for ORIG-BUF in CONTEXT."
   state)
 
 (defun macher-agent-pipe--inject-dynamic-context-tools (state)
-  "Inject dynamic context tools into STATE when buffer exceeds `max-chars'."
+  "Inject dynamic context tools into STATE when buffer exceeds snip budget."
   (cl-check-type state macher-agent-transmission-state)
   (unless (macher-agent-transmission-state-disable-local-tools state)
     (let* ((target-buf (or (macher-agent-transmission-state-target-buffer state)
                            (current-buffer)))
-           (max-chars (macher-agent-get-max-context-chars
+           (max-chars (macher-agent-get-context-window-chars
                        target-buf (macher-agent-transmission-state-model state)))
            (buf-size (if (and target-buf (buffer-live-p target-buf))
                          (max (with-current-buffer target-buf (buffer-size))

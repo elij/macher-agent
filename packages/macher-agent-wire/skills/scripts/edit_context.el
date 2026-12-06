@@ -23,7 +23,7 @@
                (:name "replace_all"
                       :type "string"
                       :optional t
-                      :description "Optional distilled summary string replacing ALL turns in the buffer (similar to replace_own_buffer). Cannot be combined with partial edits.")
+                      :description "Optional distilled summary string replacing ALL turns in the buffer. Cannot be combined with partial edits.")
                (:name "drop_current_tool_steps"
                       :type "boolean"
                       :optional t
