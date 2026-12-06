@@ -591,6 +591,138 @@
           (expect desc-res :to-match "(declare (type (function ((or null (vector integer)) (or null (vector string)) integer (vector ptc14-typed-items)) string)))")
           (expect desc-res :to-match ":nums (or null (vector integer))")
           (expect desc-res :to-match ":count integer")))))
+
+  ;; --------------------------------------------------------------------------
+  ;; PTC-15: gptel-abort cancels a cooperatively yielding PTC loop
+  ;; --------------------------------------------------------------------------
+  (it "PTC-15: gptel-abort cancels a yielding ptc_execution loop and transitions FSM to ABRT"
+    (macher-agent-test-with-git-workspace (_root ctx owner-buf)
+      (let* ((macher-agent-sandbox--force-async-yield t)
+             (macher-agent-sandbox-time-slice-seconds 0.001)
+             (aborted-cb nil)
+             (abrt-handler-ran nil)
+             (tool-cb-called nil)
+             (fsm (gptel-make-fsm
+                   :state 'TOOL
+                   :info (list :buffer owner-buf
+                               :callback (lambda (resp _info)
+                                           (when (eq resp 'abort)
+                                             (setq aborted-cb t))))
+                   :handlers (list (cons 'ABRT
+                                         (list (lambda (_f) (setq abrt-handler-ran t)))))))
+             (macher-agent-active-fsm fsm)
+             (ptc-fn (gptel-tool-function macher-agent-ptc-execution-tool)))
+        (unwind-protect
+            (with-current-buffer owner-buf
+              (funcall ptc-fn
+                       (lambda (_res) (setq tool-cb-called t))
+                       "(let ((i 0)) (while (< i 500000) (setq i (1+ i))) i)")
+              (expect (cl-find-if (lambda (e) (eq (cadr e) fsm)) gptel--request-alist)
+                      :not :to-be nil)
+              (gptel-abort owner-buf)
+              (expect aborted-cb :to-be t)
+              (expect abrt-handler-ran :to-be t)
+              (expect (gptel-fsm-state fsm) :to-be 'ABRT)
+              (expect (cl-find-if (lambda (e) (eq (cadr e) fsm)) gptel--request-alist)
+                      :to-be nil)
+              (expect (gethash fsm macher-agent--active-abort-handlers) :to-be nil)
+              (accept-process-output nil 0.05)
+              (expect tool-cb-called :to-be nil))
+          (setq gptel--request-alist
+                (cl-remove-if (lambda (e) (eq (cadr e) fsm)) gptel--request-alist))
+          (remhash fsm macher-agent--active-abort-handlers)))))
+
+  ;; --------------------------------------------------------------------------
+  ;; PTC-16: gptel-abort during an in-flight async child tool ignores late callback
+  ;; --------------------------------------------------------------------------
+  (it "PTC-16: gptel-abort cancels PTC awaiting an async tool and ignores late tool result"
+    (macher-agent-test-with-git-workspace (_root ctx owner-buf)
+      (let* ((saved-cb nil)
+             (tool-cb-called nil)
+             (slow-tool (gptel-make-tool
+                         :name "ptc16_slow_tool"
+                         :description "Slow async tool."
+                         :async t
+                         :args nil
+                         :function (lambda (cb) (setq saved-cb cb))))
+             (fsm (gptel-make-fsm
+                   :state 'TOOL
+                   :info (list :buffer owner-buf
+                               :ptc-primitives '("ptc16_slow_tool")
+                               :ptc-tools (list slow-tool)
+                               :callback #'ignore)
+                   :handlers (list (cons 'ABRT (list #'ignore)))))
+             (macher-agent-active-fsm fsm)
+             (ptc-fn (gptel-tool-function macher-agent-ptc-execution-tool)))
+        (unwind-protect
+            (with-current-buffer owner-buf
+              (funcall ptc-fn
+                       (lambda (_res) (setq tool-cb-called t))
+                       "(ptc16-slow-tool)")
+              (expect (functionp saved-cb) :to-be t)
+              (let ((buf-before-abort (buffer-string)))
+                (gptel-abort owner-buf)
+                (expect (gptel-fsm-state fsm) :to-be 'ABRT)
+                (expect (cl-find-if (lambda (e) (eq (cadr e) fsm)) gptel--request-alist)
+                        :to-be nil)
+                ;; Simulate late async child tool completion after abort
+                (funcall saved-cb "late-result-payload")
+                (accept-process-output nil 0.05)
+                (expect tool-cb-called :to-be nil)
+                (expect (buffer-string) :to-equal buf-before-abort)))
+          (setq gptel--request-alist
+                (cl-remove-if (lambda (e) (eq (cadr e) fsm)) gptel--request-alist))
+          (remhash fsm macher-agent--active-abort-handlers)))))
+
+  ;; --------------------------------------------------------------------------
+  ;; PTC-17: Normal completion unregisters; one gptel-abort stops parallel PTC calls
+  ;; --------------------------------------------------------------------------
+  (it "PTC-17: cleans up on normal completion and cancels parallel ptc_execution calls together"
+    (macher-agent-test-with-git-workspace (_root ctx owner-buf)
+      (let* ((fsm-ok (gptel-make-fsm
+                      :state 'TOOL
+                      :info (list :buffer owner-buf :callback #'ignore)
+                      :handlers (list (cons 'ABRT (list #'ignore)))))
+             (ok-result nil)
+             (ptc-fn (gptel-tool-function macher-agent-ptc-execution-tool)))
+        (with-current-buffer owner-buf
+          (let ((macher-agent-active-fsm fsm-ok))
+            (funcall ptc-fn (lambda (r) (setq ok-result r)) "(+ 20 22)")))
+        (expect ok-result :to-equal "42")
+        (expect (cl-find-if (lambda (e) (eq (cadr e) fsm-ok)) gptel--request-alist)
+                :to-be nil)
+        (expect (gethash fsm-ok macher-agent--active-abort-handlers) :to-be nil))
+      (let* ((saved-cbs nil)
+             (delivered-count 0)
+             (hold-tool (gptel-make-tool
+                         :name "ptc17_hold"
+                         :description "Hold async tool."
+                         :async t
+                         :args nil
+                         :function (lambda (cb) (push cb saved-cbs))))
+             (fsm-par (gptel-make-fsm
+                       :state 'TOOL
+                       :info (list :buffer owner-buf
+                                   :ptc-primitives '("ptc17_hold")
+                                   :ptc-tools (list hold-tool)
+                                   :callback #'ignore)
+                       :handlers (list (cons 'ABRT (list #'ignore)))))
+             (macher-agent-active-fsm fsm-par)
+             (ptc-fn (gptel-tool-function macher-agent-ptc-execution-tool)))
+        (unwind-protect
+            (with-current-buffer owner-buf
+              (funcall ptc-fn (lambda (_r) (setq delivered-count (1+ delivered-count))) "(ptc17-hold)")
+              (funcall ptc-fn (lambda (_r) (setq delivered-count (1+ delivered-count))) "(ptc17-hold)")
+              (expect (length saved-cbs) :to-equal 2)
+              (gptel-abort owner-buf)
+              (expect (gptel-fsm-state fsm-par) :to-be 'ABRT)
+              (dolist (cb saved-cbs) (funcall cb "late"))
+              (accept-process-output nil 0.05)
+              (expect delivered-count :to-equal 0)
+              (expect (gethash fsm-par macher-agent--active-abort-handlers) :to-be nil))
+          (setq gptel--request-alist
+                (cl-remove-if (lambda (e) (eq (cadr e) fsm-par)) gptel--request-alist))
+          (remhash fsm-par macher-agent--active-abort-handlers)))))
 )
 
 (provide 'test-ptc)

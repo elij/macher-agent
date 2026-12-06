@@ -1,8 +1,8 @@
 ;;; macher-agent-sandbox.el --- Sandboxed PTC evaluator for Macher Agent -*- lexical-binding: t; -*-
 
 ;; Author: Elijah Charles
-;; Version: 0.8.3.68
-;; Package-Requires: ((emacs "30.1") (gptel "0.9.9.6") (macher-agent "0.8.3.66"))
+;; Version: 0.8.3.69
+;; Package-Requires: ((emacs "30.1") (gptel "0.9.9.6") (macher-agent "0.8.3.69"))
 ;; Keywords: convenience, gptel, llm
 ;; URL: https://github.com/elij/macher-agent
 ;; SPDX-License-Identifier: GPL-3.0-or-later
@@ -1954,10 +1954,31 @@ STOP-ITER-FN."
           (when (functionp on-error)
             (funcall on-error (list :status 'error :error msg)))))))))
 
-(defun macher-agent-sandbox--ptc-handle-yielded-value (yielded-val context target-buf ptc-callback &optional on-error stop-iter-fn)
+
+
+(defun macher-agent-sandbox--schedule-resume (exec-state &rest args)
+  "Schedule PTC resume step with ARGS and store timer in EXEC-STATE."
+  (unless (and (listp exec-state) (plist-get exec-state :finished))
+    (let ((timer (apply #'run-at-time 0 nil #'macher-agent-sandbox--ptc-resume-step args)))
+      (when (listp exec-state)
+        (plist-put exec-state :timer timer))
+      timer)))
+
+(defun macher-agent-sandbox--abort-child-subagents (context parent-buf)
+  "Abort active child subagents under CONTEXT, excluding PARENT-BUF."
+  (when (and (macher-agent-context-p context)
+             (fboundp 'macher-agent-bridge-abort))
+    (dolist (entry (macher-agent-context-subagents context))
+      (let* ((name (if (consp entry) (car entry) entry))
+             (sub-buf (when (stringp name) (get-buffer name))))
+        (when (and (buffer-live-p sub-buf)
+                   (not (eq sub-buf parent-buf)))
+          (ignore-errors (macher-agent-bridge-abort sub-buf)))))))
+
+(defun macher-agent-sandbox--ptc-handle-yielded-value (yielded-val context target-buf ptc-callback &optional on-error stop-iter-fn exec-state)
   "Dispatch YIELDED-VAL tool call in CONTEXT and TARGET-BUF.
 Resumes via PTC-CALLBACK or reports failures to ON-ERROR and
-STOP-ITER-FN."
+STOP-ITER-FN, skipping stale writes when EXEC-STATE is finished."
   (cl-check-type context macher-agent-context)
   (cl-check-type target-buf buffer)
   (if (or (macher-agent-tool-call-p yielded-val) (listp yielded-val))
@@ -1972,10 +1993,11 @@ STOP-ITER-FN."
              (resolved-tool (cdr tool-info))
              (call-str (prin1-to-string `(:name ,original-name-str :args ,args)))
              (cb (lambda (res-data)
-                   (let ((str-res (if (stringp res-data) res-data (prin1-to-string res-data))))
-                     (macher-agent-sandbox--insert-ptc-tool-result
-                      target-buf call-str str-res original-name-str resolved-tool)
-                     (funcall ptc-callback res-data)))))
+                   (unless (and (listp exec-state) (plist-get exec-state :finished))
+                     (let ((str-res (if (stringp res-data) res-data (prin1-to-string res-data))))
+                       (macher-agent-sandbox--insert-ptc-tool-result
+                        target-buf call-str str-res original-name-str resolved-tool)
+                       (funcall ptc-callback res-data))))))
         (if (and resolved-tool (macher-agent-tool-valid-p resolved-tool))
             (macher-agent-sandbox--dispatch-ptc-primitive
              context target-buf tool-lisp-sym resolved-tool args
@@ -1998,6 +2020,8 @@ Runs inside RESOLVED-BUF with RESOLVED-CTX, ACTIVE-PTC-PRIMS, optional
 ACTIVE-PTC-TOOLS, TEMP-BUF-STATE, and EXEC-STATE, routing outcomes to
 ON-SUCCESS, ON-ERROR, and STOP-ITER-FN without blocking the event loop."
   (unless (and (listp exec-state) (plist-get exec-state :finished))
+    (when (listp exec-state)
+      (plist-put exec-state :timer nil))
     (if (not (buffer-live-p resolved-buf))
         (progn
           (when (listp exec-state) (plist-put exec-state :finished t))
@@ -2033,9 +2057,8 @@ ON-SUCCESS, ON-ERROR, and STOP-ITER-FN without blocking the event loop."
                                 (iter-next iterator cur-input))))
                     (cond
                      ((eq step macher-agent-sandbox--yield-marker)
-                      (run-at-time
-                       0 nil
-                       #'macher-agent-sandbox--ptc-resume-step
+                      (macher-agent-sandbox--schedule-resume
+                       exec-state
                        iterator resolved-ctx resolved-buf active-ptc-prims
                        on-success on-error stop-iter-fn nil
                        active-ptc-tools temp-buf-state exec-state))
@@ -2057,9 +2080,8 @@ ON-SUCCESS, ON-ERROR, and STOP-ITER-FN without blocking the event loop."
                                        (setq sync-resolved t
                                              sync-val next-input)
                                      (if yield-p
-                                         (run-at-time
-                                          0 nil
-                                          #'macher-agent-sandbox--ptc-resume-step
+                                         (macher-agent-sandbox--schedule-resume
+                                          exec-state
                                           iterator resolved-ctx resolved-buf active-ptc-prims
                                           on-success on-error stop-iter-fn next-input
                                           active-ptc-tools temp-buf-state exec-state)
@@ -2068,15 +2090,14 @@ ON-SUCCESS, ON-ERROR, and STOP-ITER-FN without blocking the event loop."
                                         on-success on-error stop-iter-fn next-input
                                         active-ptc-tools temp-buf-state exec-state)))))))
                           (macher-agent-sandbox--ptc-handle-yielded-value
-                           step resolved-ctx resolved-buf resume-cb on-error stop-iter-fn)
+                           step resolved-ctx resolved-buf resume-cb on-error stop-iter-fn exec-state)
                           (setq in-dispatch nil)
                           (when (and sync-resolved
                                      (not (and (listp exec-state)
                                                (plist-get exec-state :finished))))
                             (if (and yield-p (macher-agent-sandbox--check-budget-and-yield-p))
-                                (run-at-time
-                                 0 nil
-                                 #'macher-agent-sandbox--ptc-resume-step
+                                (macher-agent-sandbox--schedule-resume
+                                 exec-state
                                  iterator resolved-ctx resolved-buf active-ptc-prims
                                  on-success on-error stop-iter-fn sync-val
                                  active-ptc-tools temp-buf-state exec-state)
@@ -2114,9 +2135,8 @@ ON-SUCCESS, ON-ERROR, and STOP-ITER-FN."
                      (plist-get exec-state :yield-p)
                    (macher-agent-sandbox--should-yield-p))))
     (if yield-p
-        (run-at-time
-         0 nil
-         #'macher-agent-sandbox--ptc-resume-step
+        (macher-agent-sandbox--schedule-resume
+         exec-state
          iterator resolved-ctx resolved-buf active-ptc-prims
          on-success on-error stop-iter-fn nil active-ptc-tools temp-buf-state exec-state)
       (macher-agent-sandbox--ptc-resume-step
@@ -2126,7 +2146,9 @@ ON-SUCCESS, ON-ERROR, and STOP-ITER-FN."
 (defun macher-agent-sandbox-execute-ptc-script (script context target-buf on-success on-error &optional extra-operations ptc-tools)
   "Execute PTC SCRIPT using CONTEXT in TARGET-BUF.
 Invokes ON-SUCCESS or ON-ERROR, optionally allowing EXTRA-OPERATIONS and
-explicit PTC-TOOLS structs."
+explicit PTC-TOOLS structs.  Returns a zero-argument cancellation
+function that aborts in-flight execution, cancels pending yield timers,
+cleans up temporary buffers, and aborts child subagents."
   (cl-check-type script string)
   (cl-check-type target-buf (or buffer string null))
   (cl-check-type on-success (or function null))
@@ -2174,7 +2196,19 @@ explicit PTC-TOOLS structs."
                                                 (null buf-prims)))
                                    caller-prims)))))
          (yield-p (macher-agent-sandbox--should-yield-p))
-         (exec-state (list :finished nil :cpu-elapsed 0.0 :yield-p yield-p))
+         (exec-state (list :finished nil :aborted nil :timer nil :cpu-elapsed 0.0 :yield-p yield-p))
+         (temp-buf-state (list :stack nil :all nil))
+         (cancel-fn
+          (lambda ()
+            (unless (plist-get exec-state :finished)
+              (plist-put exec-state :finished t)
+              (plist-put exec-state :aborted t)
+              (when-let* ((tmr (plist-get exec-state :timer)))
+                (plist-put exec-state :timer nil)
+                (when (timerp tmr)
+                  (cancel-timer tmr)))
+              (macher-agent-sandbox--cleanup-temp-buffers temp-buf-state)
+              (macher-agent-sandbox--abort-child-subagents resolved-ctx resolved-buf))))
          (safe-on-success
           (lambda (val)
             (when (functionp on-success)
@@ -2188,8 +2222,7 @@ explicit PTC-TOOLS structs."
     (cl-check-type resolved-ctx macher-agent-context)
     (condition-case err
         (let* ((ws-root (or (macher-agent-context-project-root resolved-ctx)
-                            (with-current-buffer resolved-buf default-directory)))
-               (temp-buf-state (list :stack nil :all nil)))
+                            (with-current-buffer resolved-buf default-directory))))
           (with-current-buffer resolved-buf
             (setq-local macher-agent-persistent-context resolved-ctx)
             (setq macher-agent-sandbox--globals (make-hash-table :test 'eq)
@@ -2219,11 +2252,18 @@ explicit PTC-TOOLS structs."
             (macher-agent-sandbox--ptc-resume-loop-start
              iterator resolved-ctx resolved-buf active-ptc-prims
              safe-on-success safe-on-error stop-iter-fn active-ptc-tools
-             temp-buf-state exec-state)))
+             temp-buf-state exec-state)
+            cancel-fn))
       (error
        (unless (plist-get exec-state :finished)
          (plist-put exec-state :finished t)
-         (funcall safe-on-error (list :status 'error :error (error-message-string err))))))))
+         (when-let* ((tmr (plist-get exec-state :timer)))
+           (plist-put exec-state :timer nil)
+           (when (timerp tmr)
+             (cancel-timer tmr)))
+         (macher-agent-sandbox--cleanup-temp-buffers temp-buf-state)
+         (funcall safe-on-error (list :status 'error :error (error-message-string err))))
+       cancel-fn))))
 
 (defun macher-agent-sandbox-run (expression extra-operations context target-buf)
   "Execute Lisp EXPRESSION in sandbox with EXTRA-OPERATIONS.

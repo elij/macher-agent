@@ -12,6 +12,8 @@
 (eval-and-compile
   (require 'gv))
 (require 'gptel)
+
+(defvar gptel--request-alist)
 (require 'macher-agent-core)
 (require 'macher-agent-presets)
 
@@ -2905,6 +2907,40 @@ TARGET-BUF defaults to `current-buffer'."
           (gptel-abort buf)
         (wrong-number-of-arguments
          (funcall (symbol-function 'gptel-abort)))))))
+
+
+(defvar macher-agent--active-abort-handlers (make-hash-table :test 'eq)
+  "Map active `gptel-fsm' objects to (:key KEY :cancels LIST) abort slots.")
+
+(defun macher-agent-bridge-register-abort-handler (fsm cancel-fn)
+  "Register CANCEL-FN on FSM in `gptel--request-alist' for `gptel-abort'.
+Groups concurrent asynchronous tool runs on the same FSM under one entry
+so a single `gptel-abort' cancels all of them."
+  (when (and fsm (functionp cancel-fn) (boundp 'gptel--request-alist))
+    (let ((slot (gethash fsm macher-agent--active-abort-handlers)))
+      (if slot
+          (plist-put slot :cancels (cons cancel-fn (plist-get slot :cancels)))
+        (let* ((req-key (list 'macher-agent-tool-abort fsm))
+               (new-slot (list :key req-key :cancels (list cancel-fn)))
+               (abort-fn
+                (lambda ()
+                  (when-let* ((cur (gethash fsm macher-agent--active-abort-handlers)))
+                    (remhash fsm macher-agent--active-abort-handlers)
+                    (dolist (fn (plist-get cur :cancels))
+                      (ignore-errors (funcall fn)))))))
+          (puthash fsm new-slot macher-agent--active-abort-handlers)
+          (setf (alist-get req-key gptel--request-alist)
+                (cons fsm abort-fn)))))))
+
+(defun macher-agent-bridge-unregister-abort-handler (fsm cancel-fn)
+  "Unregister CANCEL-FN from FSM, clearing `gptel--request-alist' if empty."
+  (when (and fsm (boundp 'gptel--request-alist))
+    (when-let* ((slot (gethash fsm macher-agent--active-abort-handlers)))
+      (let ((remaining (delq cancel-fn (plist-get slot :cancels))))
+        (if remaining
+            (plist-put slot :cancels remaining)
+          (remhash fsm macher-agent--active-abort-handlers)
+          (setf (alist-get (plist-get slot :key) gptel--request-alist nil 'remove) nil))))))
 
 (provide 'macher-agent-gptel)
 ;;; macher-agent-gptel.el ends here
