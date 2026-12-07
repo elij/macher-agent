@@ -1,7 +1,7 @@
 ;;; macher-agent-sandbox.el --- Sandboxed PTC evaluator for Macher Agent -*- lexical-binding: t; -*-
 
 ;; Author: Elijah Charles
-;; Version: 0.8.3.69
+;; Version: 0.8.3.70
 ;; Package-Requires: ((emacs "30.1") (gptel "0.9.9.6") (macher-agent "0.8.3.69"))
 ;; Keywords: convenience, gptel, llm
 ;; URL: https://github.com/elij/macher-agent
@@ -138,6 +138,19 @@ budget.  Set to nil or 0 to disable the limit."
 
 (defvar macher-agent-sandbox-active-ptc-execution nil
   "Dynamic flag bound non-nil while executing inside a PTC script.")
+
+(defvar-local macher-agent-sandbox-bypass nil
+  "When non-nil in a buffer, run PTC scripts with full host Emacs Lisp.
+PTC tool primitives remain callable and suspend asynchronously as usual,
+while non-PTC expressions evaluate natively with `eval' in the live
+Emacs session.")
+(put 'macher-agent-sandbox-bypass 'permanent-local t)
+
+(defvar macher-agent-sandbox--bypass-active nil
+  "Dynamic flag bound non-nil while executing a bypassed PTC script.")
+
+(defvar macher-agent-sandbox--exec-state nil
+  "Dynamic reference to the active PTC execution state plist.")
 
 (defvar-local macher-agent-sandbox--cached-baseline-ptc-primitives nil
   "Cached `macher-agent-sandbox-active-ptc-primitives' before `use_skill'.")
@@ -377,7 +390,9 @@ sharing CONTEXT."
 (defun macher-agent-sandbox--ptc-primitive-p (sym)
   "Check whether SYM is an active Programmatic Tool Calling primitive."
   (unless (memq sym '(ptc-execution ptc_execution))
-    (let ((active (bound-and-true-p macher-agent-sandbox-active-ptc-primitives)))
+    (let ((active (or (bound-and-true-p macher-agent-sandbox-active-ptc-primitives)
+                      (and (listp macher-agent-sandbox--exec-state)
+                           (plist-get macher-agent-sandbox--exec-state :ptc-primitives)))))
       (cond
        (active
         (let ((table
@@ -554,6 +569,72 @@ sharing CONTEXT."
 
 (defvar macher-agent-sandbox--special-forms)
 
+(defun macher-agent-sandbox--functions-table ()
+  "Return the active sandbox function hash table, even across buffer switches."
+  (or (and (hash-table-p macher-agent-sandbox--functions)
+           macher-agent-sandbox--functions)
+      (and (listp macher-agent-sandbox--exec-state)
+           (let ((tbl (plist-get macher-agent-sandbox--exec-state :functions)))
+             (and (hash-table-p tbl) tbl)))))
+
+(defun macher-agent-sandbox--ptc-or-local-fn-p (sym)
+  "Return non-nil if SYM is an active PTC primitive or local sandbox function."
+  (and (symbolp sym)
+       (or (macher-agent-sandbox--ptc-primitive-p sym)
+           (when-let* ((fns (macher-agent-sandbox--functions-table)))
+             (gethash sym fns)))))
+
+(defun macher-agent-sandbox--contains-ptc-call-p (expr)
+  "Return non-nil if EXPR calls an active PTC primitive or local function."
+  (cond
+   ((not (consp expr)) nil)
+   ((eq (car expr) 'quote) nil)
+   ((macher-agent-sandbox--ptc-or-local-fn-p (car expr)) t)
+   ((and (memq (car expr) '(funcall apply mapcar mapc))
+         (consp (cdr expr))
+         (let ((fn-form (cadr expr)))
+           (or (and (consp fn-form)
+                    (memq (car fn-form) '(quote function))
+                    (macher-agent-sandbox--ptc-or-local-fn-p (cadr fn-form)))
+               (macher-agent-sandbox--contains-ptc-call-p fn-form))))
+    t)
+   (t
+    (let ((cur expr)
+          (found nil))
+      (while (and (consp cur) (not found))
+        (when (macher-agent-sandbox--contains-ptc-call-p (car cur))
+          (setq found t))
+        (setq cur (cdr cur)))
+      found))))
+
+(defun macher-agent-sandbox--contains-higher-order-call-p (expr)
+  "Return non-nil if EXPR contains `funcall', `apply', `mapcar', or `mapc'."
+  (cond
+   ((not (consp expr)) nil)
+   ((eq (car expr) 'quote) nil)
+   ((memq (car expr) '(funcall apply mapcar mapc)) t)
+   (t
+    (let ((cur expr)
+          (found nil))
+      (while (and (consp cur) (not found))
+        (when (macher-agent-sandbox--contains-higher-order-call-p (car cur))
+          (setq found t))
+        (setq cur (cdr cur)))
+      found))))
+
+(defun macher-agent-sandbox--eval-native (expr env)
+  "Evaluate EXPR natively in host Emacs using lexical ENV.
+Temporarily binds `list-ptc-tools' and `describe-ptc-tool' builtins."
+  (cl-letf (((symbol-function 'list-ptc-tools)
+             #'macher-agent-sandbox--ptc-builtin-list-tools)
+            ((symbol-function 'list_ptc_tools)
+             #'macher-agent-sandbox--ptc-builtin-list-tools)
+            ((symbol-function 'describe-ptc-tool)
+             #'macher-agent-sandbox--ptc-builtin-describe-tool)
+            ((symbol-function 'describe_ptc_tool)
+             #'macher-agent-sandbox--ptc-builtin-describe-tool))
+    (eval expr (or env t))))
+
 (defun macher-agent-sandbox--pure-expr-list-p (exprs)
   "Return non-nil if every expression in EXPRS can evaluate without yielding."
   (let ((ok t))
@@ -565,248 +646,255 @@ sharing CONTEXT."
 
 (defun macher-agent-sandbox--pure-expr-p (expr)
   "Return non-nil if EXPR can be evaluated directly without generator suspension."
-  (cond
-   ((or (numberp expr) (stringp expr) (vectorp expr) (symbolp expr))
-    t)
-   ((not (consp expr)) nil)
-   (t
-    (let ((op (car expr))
-          (args (cdr expr)))
-      (when (and (symbolp op)
-                 (not (macher-agent-sandbox--ptc-primitive-p op)))
-        (pcase op
-          ((or 'quote 'lambda) t)
-          ('function
-           (or (symbolp (car args))
-               (macher-agent-sandbox--pure-expr-p (car args))))
-          ((or 'progn 'if 'and 'or 'catch 'throw 'fboundp 'boundp 'functionp
-               'unwind-protect
-               'macher-agent-sandbox--with-temp-buffer
-               'macher-agent-sandbox--save-excursion
-               'macher-agent-sandbox--save-match-data)
-           (macher-agent-sandbox--pure-expr-list-p args))
-          ((or 'let 'let*)
-           (and (listp (car args))
-                (let ((ok t)
-                      (bs (car args)))
-                  (while (and ok bs)
-                    (let ((b (car bs)))
-                      (when (consp b)
-                        (unless (macher-agent-sandbox--pure-expr-p (cadr b))
-                          (setq ok nil))))
-                    (setq bs (cdr bs)))
-                  ok)
-                (macher-agent-sandbox--pure-expr-list-p (cdr args))))
-          ('setq
-           (let ((ok t)
-                 (cur args))
-             (while (and ok cur)
-               (unless (and (consp (cdr cur))
-                            (macher-agent-sandbox--pure-expr-p (cadr cur)))
-                 (setq ok nil))
-               (setq cur (cddr cur)))
-             ok))
-          ('cond
-           (let ((ok t)
-                 (clauses args))
-             (while (and ok clauses)
-               (unless (and (consp (car clauses))
-                            (macher-agent-sandbox--pure-expr-list-p (car clauses)))
-                 (setq ok nil))
-               (setq clauses (cdr clauses)))
-             ok))
-          ('condition-case
-           (and (macher-agent-sandbox--pure-expr-p (cadr args))
-                (let ((ok t)
-                      (handlers (cddr args)))
-                  (while (and ok handlers)
-                    (unless (and (consp (car handlers))
-                                 (macher-agent-sandbox--pure-expr-list-p (cdar handlers)))
-                      (setq ok nil))
-                    (setq handlers (cdr handlers)))
-                  ok)))
-          (_
-           (and (not (assq op macher-agent-sandbox--special-forms))
-                (not (and macher-agent-sandbox--functions
-                          (gethash op macher-agent-sandbox--functions)))
-                macher-agent-sandbox--primitives
-                (gethash op macher-agent-sandbox--primitives)
-                (macher-agent-sandbox--pure-expr-list-p args)))))))))
+  (if macher-agent-sandbox--bypass-active
+      (and (not (macher-agent-sandbox--contains-ptc-call-p expr))
+           (not (and (listp macher-agent-sandbox--exec-state)
+                     (plist-get macher-agent-sandbox--exec-state :has-sandbox-closures)
+                     (macher-agent-sandbox--contains-higher-order-call-p expr))))
+    (cond
+     ((or (numberp expr) (stringp expr) (vectorp expr) (symbolp expr))
+      t)
+     ((not (consp expr)) nil)
+     (t
+      (let ((op (car expr))
+            (args (cdr expr)))
+        (when (and (symbolp op)
+                   (not (macher-agent-sandbox--ptc-primitive-p op)))
+          (pcase op
+            ((or 'quote 'lambda) t)
+            ('function
+             (or (symbolp (car args))
+                 (macher-agent-sandbox--pure-expr-p (car args))))
+            ((or 'progn 'if 'and 'or 'catch 'throw 'fboundp 'boundp 'functionp
+                 'unwind-protect
+                 'macher-agent-sandbox--with-temp-buffer
+                 'macher-agent-sandbox--save-excursion
+                 'macher-agent-sandbox--save-match-data)
+             (macher-agent-sandbox--pure-expr-list-p args))
+            ((or 'let 'let*)
+             (and (listp (car args))
+                  (let ((ok t)
+                        (bs (car args)))
+                    (while (and ok bs)
+                      (let ((b (car bs)))
+                        (when (consp b)
+                          (unless (macher-agent-sandbox--pure-expr-p (cadr b))
+                            (setq ok nil))))
+                      (setq bs (cdr bs)))
+                    ok)
+                  (macher-agent-sandbox--pure-expr-list-p (cdr args))))
+            ('setq
+             (let ((ok t)
+                   (cur args))
+               (while (and ok cur)
+                 (unless (and (consp (cdr cur))
+                              (macher-agent-sandbox--pure-expr-p (cadr cur)))
+                   (setq ok nil))
+                 (setq cur (cddr cur)))
+               ok))
+            ('cond
+             (let ((ok t)
+                   (clauses args))
+               (while (and ok clauses)
+                 (unless (and (consp (car clauses))
+                              (macher-agent-sandbox--pure-expr-list-p (car clauses)))
+                   (setq ok nil))
+                 (setq clauses (cdr clauses)))
+               ok))
+            ('condition-case
+                (and (macher-agent-sandbox--pure-expr-p (cadr args))
+                     (let ((ok t)
+                           (handlers (cddr args)))
+                       (while (and ok handlers)
+                         (unless (and (consp (car handlers))
+                                      (macher-agent-sandbox--pure-expr-list-p (cdar handlers)))
+                           (setq ok nil))
+                         (setq handlers (cdr handlers)))
+                       ok)))
+            (_
+             (and (not (assq op macher-agent-sandbox--special-forms))
+                  (not (and macher-agent-sandbox--functions
+                            (gethash op macher-agent-sandbox--functions)))
+                  macher-agent-sandbox--primitives
+                  (gethash op macher-agent-sandbox--primitives)
+                  (macher-agent-sandbox--pure-expr-list-p args))))))))))
 
 (defun macher-agent-sandbox--eval-direct (expr env)
   "Evaluate pure sandbox expression EXPR directly in ENV without generators."
-  (cond
-   ((or (numberp expr) (stringp expr) (vectorp expr) (memq expr '(t nil)))
-    expr)
-   ((symbolp expr)
-    (macher-agent-sandbox--eval-symbol expr env))
-   ((consp expr)
-    (let ((op (car expr))
-          (args (cdr expr)))
-      (pcase op
-        ('quote (car args))
-        ('lambda (list 'closure (car args) (cdr args) env))
-        ('function
-         (let ((target (car args)))
-           (if (symbolp target)
-               target
-             (macher-agent-sandbox--eval-direct target env))))
-        ('progn
-         (let ((res nil))
-           (dolist (f args res)
-             (setq res (macher-agent-sandbox--eval-direct f env)))))
-        ('if
-         (if (macher-agent-sandbox--eval-direct (car args) env)
-             (macher-agent-sandbox--eval-direct (cadr args) env)
+  (if macher-agent-sandbox--bypass-active
+      (macher-agent-sandbox--eval-native expr env)
+    (cond
+     ((or (numberp expr) (stringp expr) (vectorp expr) (memq expr '(t nil)))
+      expr)
+     ((symbolp expr)
+      (macher-agent-sandbox--eval-symbol expr env))
+     ((consp expr)
+      (let ((op (car expr))
+            (args (cdr expr)))
+        (pcase op
+          ('quote (car args))
+          ('lambda (list 'closure (car args) (cdr args) env))
+          ('function
+           (let ((target (car args)))
+             (if (symbolp target)
+                 target
+               (macher-agent-sandbox--eval-direct target env))))
+          ('progn
+            (let ((res nil))
+              (dolist (f args res)
+                (setq res (macher-agent-sandbox--eval-direct f env)))))
+          ('if
+              (if (macher-agent-sandbox--eval-direct (car args) env)
+                  (macher-agent-sandbox--eval-direct (cadr args) env)
+                (let ((res nil))
+                  (dolist (f (cddr args) res)
+                    (setq res (macher-agent-sandbox--eval-direct f env))))))
+          ('and
+           (let ((res t))
+             (while (and args res)
+               (setq res (macher-agent-sandbox--eval-direct (pop args) env)))
+             res))
+          ('or
            (let ((res nil))
-             (dolist (f (cddr args) res)
-               (setq res (macher-agent-sandbox--eval-direct f env))))))
-        ('and
-         (let ((res t))
-           (while (and args res)
-             (setq res (macher-agent-sandbox--eval-direct (pop args) env)))
-           res))
-        ('or
-         (let ((res nil))
-           (while (and args (not res))
-             (setq res (macher-agent-sandbox--eval-direct (pop args) env)))
-           res))
-        ('cond
-         (let ((res nil)
-               (matched nil))
-           (while (and args (not matched))
-             (let* ((clause (pop args))
-                    (cval (macher-agent-sandbox--eval-direct (car clause) env)))
-               (when cval
-                 (setq matched t)
-                 (if (cdr clause)
-                     (dolist (f (cdr clause))
-                       (setq res (macher-agent-sandbox--eval-direct f env)))
-                   (setq res cval)))))
-           res))
-        ('setq
-         (let ((val nil))
-           (while args
-             (let* ((var (pop args))
-                    (rhs (pop args))
-                    (evaled (macher-agent-sandbox--eval-direct rhs env))
-                    (binding (assq var env)))
-               (setq val evaled)
-               (if binding
-                   (setcdr binding val)
-                 (puthash var val macher-agent-sandbox--globals))))
-           val))
-        ((or 'let 'let*)
-         (let ((is-star (eq op 'let*))
-               (new-env env)
-               (res nil))
-           (dolist (b (car args))
-             (let* ((eval-env (if is-star new-env env))
-                    (var (if (consp b) (car b) b))
-                    (val (when (consp b)
-                           (macher-agent-sandbox--eval-direct (cadr b) eval-env))))
-               (setq new-env (cons (cons var val) new-env))))
-           (dolist (f (cdr args) res)
-             (setq res (macher-agent-sandbox--eval-direct f new-env)))))
-        ('condition-case
-         (let ((var (car args))
-               (bodyform (cadr args))
-               (handlers (cddr args)))
-           (condition-case err
-               (macher-agent-sandbox--eval-direct bodyform env)
-             (error
-              (let* ((err-sym (car err))
-                     (err-conditions (get err-sym 'error-conditions))
-                     (matched-handler nil))
-                (dolist (handler handlers)
-                  (let ((cond-spec (car handler)))
-                    (when (or (eq cond-spec t)
-                              (memq cond-spec err-conditions)
-                              (and (listp cond-spec)
-                                   (cl-intersection cond-spec err-conditions)))
-                      (setq matched-handler handler))))
-                (if matched-handler
-                    (let ((new-env (if var (cons (cons var err) env) env))
-                          (res nil))
-                      (dolist (f (cdr matched-handler) res)
-                        (setq res (macher-agent-sandbox--eval-direct f new-env))))
-                  (signal (car err) (cdr err))))))))
-        ('unwind-protect
-         (let ((body-res nil))
-           (unwind-protect
-               (setq body-res (macher-agent-sandbox--eval-direct (car args) env))
-             (dolist (f (cdr args))
-               (macher-agent-sandbox--eval-direct f env)))
-           body-res))
-        ('catch
-         (catch (macher-agent-sandbox--eval-direct (car args) env)
-           (let ((res nil))
+             (while (and args (not res))
+               (setq res (macher-agent-sandbox--eval-direct (pop args) env)))
+             res))
+          ('cond
+           (let ((res nil)
+                 (matched nil))
+             (while (and args (not matched))
+               (let* ((clause (pop args))
+                      (cval (macher-agent-sandbox--eval-direct (car clause) env)))
+                 (when cval
+                   (setq matched t)
+                   (if (cdr clause)
+                       (dolist (f (cdr clause))
+                         (setq res (macher-agent-sandbox--eval-direct f env)))
+                     (setq res cval)))))
+             res))
+          ('setq
+           (let ((val nil))
+             (while args
+               (let* ((var (pop args))
+                      (rhs (pop args))
+                      (evaled (macher-agent-sandbox--eval-direct rhs env))
+                      (binding (assq var env)))
+                 (setq val evaled)
+                 (if binding
+                     (setcdr binding val)
+                   (puthash var val macher-agent-sandbox--globals))))
+             val))
+          ((or 'let 'let*)
+           (let ((is-star (eq op 'let*))
+                 (new-env env)
+                 (res nil))
+             (dolist (b (car args))
+               (let* ((eval-env (if is-star new-env env))
+                      (var (if (consp b) (car b) b))
+                      (val (when (consp b)
+                             (macher-agent-sandbox--eval-direct (cadr b) eval-env))))
+                 (setq new-env (cons (cons var val) new-env))))
              (dolist (f (cdr args) res)
-               (setq res (macher-agent-sandbox--eval-direct f env))))))
-        ('throw
-         (throw (macher-agent-sandbox--eval-direct (car args) env)
-                (macher-agent-sandbox--eval-direct (cadr args) env)))
-        ('macher-agent-sandbox--with-temp-buffer
-         (unless (listp macher-agent-sandbox--temp-buffer-state)
-           (setq macher-agent-sandbox--temp-buffer-state (list :stack nil :all nil)))
-         (let ((tbuf (generate-new-buffer " *ptc-temp*" t))
-               (state macher-agent-sandbox--temp-buffer-state)
-               (res nil))
-           (plist-put state :stack (cons tbuf (plist-get state :stack)))
-           (plist-put state :all (cons tbuf (plist-get state :all)))
-           (unwind-protect
-               (dolist (f args res)
-                 (setq res (macher-agent-sandbox--eval-direct f env)))
-             (plist-put state :stack (delq tbuf (plist-get state :stack)))
-             (when (buffer-live-p tbuf)
-               (kill-buffer tbuf)))))
-        ('macher-agent-sandbox--save-excursion
-         (let* ((tbuf (macher-agent-sandbox-current-temp-buffer))
-                (saved-pt (when tbuf (with-current-buffer tbuf (point))))
-                (res nil))
-           (unwind-protect
-               (dolist (f args res)
-                 (setq res (macher-agent-sandbox--eval-direct f env)))
-             (when (and saved-pt (buffer-live-p tbuf))
-               (with-current-buffer tbuf
-                 (goto-char (min saved-pt (point-max))))))))
-        ('macher-agent-sandbox--save-match-data
-         (let ((saved (match-data))
-               (res nil))
-           (unwind-protect
-               (dolist (f args res)
-                 (setq res (macher-agent-sandbox--eval-direct f env)))
-             (set-match-data saved))))
-        ('fboundp
-         (let ((sym (macher-agent-sandbox--eval-direct (car args) env)))
-           (when (symbolp sym)
-             (if (or (gethash sym macher-agent-sandbox--primitives)
-                     (gethash sym macher-agent-sandbox--functions)
-                     (macher-agent-sandbox--ptc-primitive-p sym)
-                     (assq sym macher-agent-sandbox--special-forms))
-                 t nil))))
-        ('boundp
-         (let ((sym (macher-agent-sandbox--eval-direct (car args) env)))
-           (when (symbolp sym)
-             (if (or (assq sym env)
-                     (not (eq (gethash sym macher-agent-sandbox--globals
-                                       macher-agent-sandbox--unbound)
-                              macher-agent-sandbox--unbound)))
-                 t nil))))
-        ('functionp
-         (let ((val (macher-agent-sandbox--eval-direct (car args) env)))
-           (or (and (consp val) (memq (car val) '(closure lambda macro)))
-               (and (symbolp val)
-                    (or (gethash val macher-agent-sandbox--primitives)
-                        (gethash val macher-agent-sandbox--functions)
-                        (macher-agent-sandbox--ptc-primitive-p val)))
-               (functionp val))))
-        (_
-         (let ((prim (gethash op macher-agent-sandbox--primitives))
-               (evaled nil))
-           (dolist (a args)
-             (push (macher-agent-sandbox--eval-direct a env) evaled))
-           (apply prim (nreverse evaled)))))))))
+               (setq res (macher-agent-sandbox--eval-direct f new-env)))))
+          ('condition-case
+              (let ((var (car args))
+                    (bodyform (cadr args))
+                    (handlers (cddr args)))
+                (condition-case err
+                    (macher-agent-sandbox--eval-direct bodyform env)
+                  (error
+                   (let* ((err-sym (car err))
+                          (err-conditions (get err-sym 'error-conditions))
+                          (matched-handler nil))
+                     (dolist (handler handlers)
+                       (let ((cond-spec (car handler)))
+                         (when (or (eq cond-spec t)
+                                   (memq cond-spec err-conditions)
+                                   (and (listp cond-spec)
+                                        (cl-intersection cond-spec err-conditions)))
+                           (setq matched-handler handler))))
+                     (if matched-handler
+                         (let ((new-env (if var (cons (cons var err) env) env))
+                               (res nil))
+                           (dolist (f (cdr matched-handler) res)
+                             (setq res (macher-agent-sandbox--eval-direct f new-env))))
+                       (signal (car err) (cdr err))))))))
+          ('unwind-protect
+              (let ((body-res nil))
+                (unwind-protect
+                    (setq body-res (macher-agent-sandbox--eval-direct (car args) env))
+                  (dolist (f (cdr args))
+                    (macher-agent-sandbox--eval-direct f env)))
+                body-res))
+          ('catch
+              (catch (macher-agent-sandbox--eval-direct (car args) env)
+                (let ((res nil))
+                  (dolist (f (cdr args) res)
+                    (setq res (macher-agent-sandbox--eval-direct f env))))))
+          ('throw
+           (throw (macher-agent-sandbox--eval-direct (car args) env)
+                  (macher-agent-sandbox--eval-direct (cadr args) env)))
+          ('macher-agent-sandbox--with-temp-buffer
+           (unless (listp macher-agent-sandbox--temp-buffer-state)
+             (setq macher-agent-sandbox--temp-buffer-state (list :stack nil :all nil)))
+           (let ((tbuf (generate-new-buffer " *ptc-temp*" t))
+                 (state macher-agent-sandbox--temp-buffer-state)
+                 (res nil))
+             (plist-put state :stack (cons tbuf (plist-get state :stack)))
+             (plist-put state :all (cons tbuf (plist-get state :all)))
+             (unwind-protect
+                 (dolist (f args res)
+                   (setq res (macher-agent-sandbox--eval-direct f env)))
+               (plist-put state :stack (delq tbuf (plist-get state :stack)))
+               (when (buffer-live-p tbuf)
+                 (kill-buffer tbuf)))))
+          ('macher-agent-sandbox--save-excursion
+           (let* ((tbuf (macher-agent-sandbox-current-temp-buffer))
+                  (saved-pt (when tbuf (with-current-buffer tbuf (point))))
+                  (res nil))
+             (unwind-protect
+                 (dolist (f args res)
+                   (setq res (macher-agent-sandbox--eval-direct f env)))
+               (when (and saved-pt (buffer-live-p tbuf))
+                 (with-current-buffer tbuf
+                   (goto-char (min saved-pt (point-max))))))))
+          ('macher-agent-sandbox--save-match-data
+           (let ((saved (match-data))
+                 (res nil))
+             (unwind-protect
+                 (dolist (f args res)
+                   (setq res (macher-agent-sandbox--eval-direct f env)))
+               (set-match-data saved))))
+          ('fboundp
+           (let ((sym (macher-agent-sandbox--eval-direct (car args) env)))
+             (when (symbolp sym)
+               (if (or (gethash sym macher-agent-sandbox--primitives)
+                       (gethash sym macher-agent-sandbox--functions)
+                       (macher-agent-sandbox--ptc-primitive-p sym)
+                       (assq sym macher-agent-sandbox--special-forms))
+                   t nil))))
+          ('boundp
+           (let ((sym (macher-agent-sandbox--eval-direct (car args) env)))
+             (when (symbolp sym)
+               (if (or (assq sym env)
+                       (not (eq (gethash sym macher-agent-sandbox--globals
+                                         macher-agent-sandbox--unbound)
+                                macher-agent-sandbox--unbound)))
+                   t nil))))
+          ('functionp
+           (let ((val (macher-agent-sandbox--eval-direct (car args) env)))
+             (or (and (consp val) (memq (car val) '(closure lambda macro)))
+                 (and (symbolp val)
+                      (or (gethash val macher-agent-sandbox--primitives)
+                          (gethash val macher-agent-sandbox--functions)
+                          (macher-agent-sandbox--ptc-primitive-p val)))
+                 (functionp val))))
+          (_
+           (let ((prim (gethash op macher-agent-sandbox--primitives))
+                 (evaled nil))
+             (dolist (a args)
+               (push (macher-agent-sandbox--eval-direct a env) evaled))
+             (apply prim (nreverse evaled))))))))))
 
 (iter-defun macher-agent-sandbox--eval-args-iter (args env)
   "Evaluate a list of ARGS in ENV using the generator evaluator."
@@ -842,10 +930,11 @@ sharing CONTEXT."
 
 (iter-defun macher-agent-sandbox--funcall-symbol-iter (func eval-args)
   "Execute function symbol FUNC with EVAL-ARGS in the sandbox."
-  (let ((prim (and macher-agent-sandbox--primitives
-                   (gethash func macher-agent-sandbox--primitives)))
-        (closure (and macher-agent-sandbox--functions
-                      (gethash func macher-agent-sandbox--functions))))
+  (let* ((prim (and (not macher-agent-sandbox--bypass-active)
+                    macher-agent-sandbox--primitives
+                    (gethash func macher-agent-sandbox--primitives)))
+         (fns (macher-agent-sandbox--functions-table))
+         (closure (and fns (gethash func fns))))
     (cond
      ((macher-agent-sandbox--ptc-primitive-p func)
       (iter-yield (make-macher-agent-tool-call
@@ -853,6 +942,14 @@ sharing CONTEXT."
                    :args (macher-agent-sandbox--normalize-args-to-plist eval-args))))
      (prim (apply prim eval-args))
      (closure (iter-yield-from (macher-agent-sandbox--apply-closure-iter closure eval-args)))
+     ((and macher-agent-sandbox--bypass-active
+           (memq func '(list-ptc-tools list_ptc_tools)))
+      (apply #'macher-agent-sandbox--ptc-builtin-list-tools eval-args))
+     ((and macher-agent-sandbox--bypass-active
+           (memq func '(describe-ptc-tool describe_ptc_tool)))
+      (apply #'macher-agent-sandbox--ptc-builtin-describe-tool eval-args))
+     ((and macher-agent-sandbox--bypass-active (fboundp func))
+      (apply func eval-args))
      (t (error "Void or forbidden function: %s" func)))))
 
 (iter-defun macher-agent-sandbox--funcall-iter (func eval-args)
@@ -866,6 +963,8 @@ sharing CONTEXT."
     (iter-yield-from (macher-agent-sandbox--apply-closure-iter func eval-args)))
    ((symbolp func)
     (iter-yield-from (macher-agent-sandbox--funcall-symbol-iter func eval-args)))
+   ((and macher-agent-sandbox--bypass-active (functionp func))
+    (apply func eval-args))
    (t (error "Invalid function target: %s" func))))
 
 (defun macher-agent-sandbox--normalize-args-to-plist (args)
@@ -955,7 +1054,9 @@ sharing CONTEXT."
         (setq val evaled)
         (if binding
             (setcdr binding val)
-          (puthash var val macher-agent-sandbox--globals))))
+          (if macher-agent-sandbox--bypass-active
+              (set var val)
+            (puthash var val macher-agent-sandbox--globals)))))
     val))
 
 (iter-defun macher-agent-sandbox--eval-mapcar-iter (args env)
@@ -1011,7 +1112,53 @@ sharing CONTEXT."
                         fn-target
                       (iter-yield-from (macher-agent-sandbox--eval-iter fn-target env))))))
    (lambda . ,(iter-lambda (args env)
+                (when (listp macher-agent-sandbox--exec-state)
+                  (plist-put macher-agent-sandbox--exec-state :has-sandbox-closures t))
                 (list 'closure (car args) (cdr args) env)))
+   (prog1 . ,(iter-lambda (args env)
+               (let ((first-val (if (macher-agent-sandbox--pure-expr-p (car args))
+                                    (macher-agent-sandbox--eval-direct (car args) env)
+                                  (iter-yield-from
+                                   (macher-agent-sandbox--eval-iter (car args) env)))))
+                 (dolist (form (cdr args) first-val)
+                   (if (macher-agent-sandbox--pure-expr-p form)
+                       (macher-agent-sandbox--eval-direct form env)
+                     (iter-yield-from
+                      (macher-agent-sandbox--eval-iter form env)))))))
+   (save-current-buffer
+     . ,(iter-lambda (args env)
+          (unless macher-agent-sandbox--bypass-active
+            (error "Void or forbidden function: save-current-buffer"))
+          (let ((saved-buf (current-buffer))
+                (result nil))
+            (unwind-protect
+                (dolist (form args result)
+                  (setq result
+                        (if (macher-agent-sandbox--pure-expr-p form)
+                            (macher-agent-sandbox--eval-direct form env)
+                          (iter-yield-from
+                           (macher-agent-sandbox--eval-iter form env)))))
+              (when (buffer-live-p saved-buf)
+                (set-buffer saved-buf))))))
+   (save-excursion
+     . ,(iter-lambda (args env)
+          (unless macher-agent-sandbox--bypass-active
+            (error "Void or forbidden function: save-excursion"))
+          (let ((saved-buf (current-buffer))
+                (saved-pt (point-marker))
+                (result nil))
+            (unwind-protect
+                (dolist (form args result)
+                  (setq result
+                        (if (macher-agent-sandbox--pure-expr-p form)
+                            (macher-agent-sandbox--eval-direct form env)
+                          (iter-yield-from
+                           (macher-agent-sandbox--eval-iter form env)))))
+              (when (buffer-live-p saved-buf)
+                (set-buffer saved-buf)
+                (when (marker-position saved-pt)
+                  (goto-char saved-pt)))
+              (set-marker saved-pt nil)))))
    (progn . ,(iter-lambda (args env)
                (let ((result nil))
                  (dolist (form args result)
@@ -1090,7 +1237,8 @@ sharing CONTEXT."
                                     (macher-agent-sandbox--eval-iter (car args) env)))
                         (func-body (iter-yield-from
                                     (macher-agent-sandbox--eval-iter (cadr args) env))))
-                    (puthash func-name func-body macher-agent-sandbox--functions)
+                    (when-let* ((fns (macher-agent-sandbox--functions-table)))
+                      (puthash func-name func-body fns))
                     func-name)))
    (funcall . ,(iter-lambda (args env)
                  (let ((func (iter-yield-from
@@ -1191,8 +1339,11 @@ sharing CONTEXT."
                  (let ((sym (iter-yield-from
                              (macher-agent-sandbox--eval-iter (car args) env))))
                    (when (symbolp sym)
-                     (if (or (gethash sym macher-agent-sandbox--primitives)
-                             (gethash sym macher-agent-sandbox--functions)
+                     (if (or (and macher-agent-sandbox--bypass-active (fboundp sym))
+                             (and macher-agent-sandbox--primitives
+                                  (gethash sym macher-agent-sandbox--primitives))
+                             (and macher-agent-sandbox--functions
+                                  (gethash sym macher-agent-sandbox--functions))
                              (macher-agent-sandbox--ptc-primitive-p sym)
                              (assoc sym macher-agent-sandbox--special-forms))
                          t nil)))))
@@ -1201,16 +1352,18 @@ sharing CONTEXT."
                             (macher-agent-sandbox--eval-iter (car args) env))))
                   (when (symbolp sym)
                     (if (or (assoc sym env)
-                            (not (eq (gethash sym macher-agent-sandbox--globals
-                                              macher-agent-sandbox--unbound)
-                                     macher-agent-sandbox--unbound)))
+                            (and macher-agent-sandbox--bypass-active (boundp sym))
+                            (and macher-agent-sandbox--globals
+                                 (not (eq (gethash sym macher-agent-sandbox--globals
+                                                   macher-agent-sandbox--unbound)
+                                          macher-agent-sandbox--unbound))))
                         t nil)))))
    (macroexpand . ,(iter-lambda (args env)
                      (let* ((form (iter-yield-from
                                    (macher-agent-sandbox--eval-iter (car args) env)))
                             (macro-def (when (and (consp form) (symbolp (car form)))
-                                         (gethash (car form)
-                                                  macher-agent-sandbox--functions))))
+                                         (when-let* ((fns (macher-agent-sandbox--functions-table)))
+                                           (gethash (car form) fns)))))
                        (if (and (consp macro-def) (eq (car macro-def) 'macro))
                            (iter-yield-from
                             (macher-agent-sandbox--funcall-iter (cdr macro-def) (cdr form)))
@@ -1220,8 +1373,10 @@ sharing CONTEXT."
                                (macher-agent-sandbox--eval-iter (car args) env))))
                      (or (and (consp val) (memq (car val) '(closure lambda macro)))
                          (and (symbolp val)
-                              (or (gethash val macher-agent-sandbox--primitives)
-                                  (gethash val macher-agent-sandbox--functions)
+                              (or (and (hash-table-p macher-agent-sandbox--primitives)
+                                       (gethash val macher-agent-sandbox--primitives))
+                                  (when-let* ((fns (macher-agent-sandbox--functions-table)))
+                                    (gethash val fns))
                                   (macher-agent-sandbox--ptc-primitive-p val)))
                          (functionp val)))))))
 
@@ -1232,10 +1387,14 @@ sharing CONTEXT."
     (let ((binding (assoc expression environment)))
       (if binding
           (cdr binding)
-        (let ((val (gethash expression macher-agent-sandbox--globals macher-agent-sandbox--unbound)))
-          (when (eq val macher-agent-sandbox--unbound)
-            (error "Unbound variable: %s" expression))
-          val)))))
+        (if macher-agent-sandbox--bypass-active
+            (if (boundp expression)
+                (symbol-value expression)
+              (error "Unbound variable: %s" expression))
+          (let ((val (gethash expression macher-agent-sandbox--globals macher-agent-sandbox--unbound)))
+            (when (eq val macher-agent-sandbox--unbound)
+              (error "Unbound variable: %s" expression))
+            val))))))
 
 (iter-defun macher-agent-sandbox--eval-compound-iter (expression environment)
   "Evaluate compound form EXPRESSION in ENVIRONMENT."
@@ -1243,8 +1402,10 @@ sharing CONTEXT."
          (arguments (cdr expression))
          (special-handler (and (symbolp operator)
                                (cdr (assoc operator macher-agent-sandbox--special-forms))))
+         (fns (macher-agent-sandbox--functions-table))
          (macro-def (and (symbolp operator)
-                         (gethash operator macher-agent-sandbox--functions))))
+                         fns
+                         (gethash operator fns))))
     (cond
      ((and (symbolp operator)
            (macher-agent-sandbox--ptc-primitive-p operator))
@@ -1467,9 +1628,10 @@ optional DEFTYPES."
                       (gptel-tool-args tool)))
            tools))
 
-(defun macher-agent-sandbox--inject-ptc-prompt (existing-prompt &optional active-primitives available-tools)
+(defun macher-agent-sandbox--inject-ptc-prompt (existing-prompt &optional active-primitives available-tools bypass)
   "Append Programmatic Tool Calling instructions to EXISTING-PROMPT.
-Uses ACTIVE-PRIMITIVES and AVAILABLE-TOOLS when non-nil."
+Uses ACTIVE-PRIMITIVES and AVAILABLE-TOOLS when non-nil.  When BYPASS is
+non-nil, note that host Emacs Lisp runs directly."
   (let* ((active (or active-primitives (bound-and-true-p macher-agent-sandbox-active-ptc-primitives)))
          (tools (or available-tools (bound-and-true-p gptel-tools)))
          (matching-tools (macher-agent-sandbox--filter-ptc-matching-tools tools active)))
@@ -1481,6 +1643,9 @@ Uses ACTIVE-PRIMITIVES and AVAILABLE-TOOLS when non-nil."
        "You are equipped with a `ptc_execution` tool. Instead of outputting multiple sequential \\\n"
        "JSON tool calls, you MUST use `ptc_execution` to orchestrate complex tasks via an Emacs \\\n"
        "Lisp script.\n\n"
+       (if bypass
+           "Sandbox bypass is active for this buffer: `ptc_execution` evaluates directly in the live Emacs session with full host Emacs Lisp access (open buffers, buffer-local variables, files, processes, and active runtime state). Write Emacs Lisp directly without wrapping it in `eval-elisp-full`.\n\n"
+         "")
        "lisp tool aliases:\n"
        (string-join
         (mapcar #'macher-agent-sandbox--format-tool-lisp-docstring matching-tools) "\n\n")
@@ -1492,10 +1657,14 @@ Uses ACTIVE-PRIMITIVES and AVAILABLE-TOOLS when non-nil."
 
 (defun macher-agent-sandbox--active-ptc-tool-objects ()
   "Return the ordered list of allowed `gptel-tool' structs in PTC."
-  (let ((explicit (bound-and-true-p macher-agent-sandbox-active-ptc-tools)))
+  (let ((explicit (or (bound-and-true-p macher-agent-sandbox-active-ptc-tools)
+                      (and (listp macher-agent-sandbox--exec-state)
+                           (plist-get macher-agent-sandbox--exec-state :ptc-tools)))))
     (if explicit
         (cl-remove-if-not #'macher-agent-tool-valid-p explicit)
-      (let* ((active (bound-and-true-p macher-agent-sandbox-active-ptc-primitives))
+      (let* ((active (or (bound-and-true-p macher-agent-sandbox-active-ptc-primitives)
+                         (and (listp macher-agent-sandbox--exec-state)
+                              (plist-get macher-agent-sandbox--exec-state :ptc-primitives))))
              (buf-tools (bound-and-true-p gptel-tools))
              (matched (when active
                         (macher-agent-sandbox--filter-ptc-matching-tools buf-tools active)))
@@ -1655,13 +1824,17 @@ TARGET may be a string, symbol, list or vector of names, or nil/\"*\" for all."
                          tools)
                  ", ")))))))
 
-(defun macher-agent-sandbox--inject-ptc-only-prompt ()
-  "Build concise PTC-only mode directive without enumerating tool schemas."
+(defun macher-agent-sandbox--inject-ptc-only-prompt (&optional bypass)
+  "Build concise PTC-only mode directive without enumerating tool schemas.
+When BYPASS is non-nil, note that host Emacs Lisp runs directly."
   (concat
    "=== PTC-ONLY EXECUTION MODE ===\n"
    "Only `ptc_execution` is exposed as a tool. Every enabled tool (including any "
    "tool referenced in instructions or directives) is callable exclusively as an "
    "Emacs Lisp function inside `ptc_execution`.\n\n"
+   (if bypass
+       "Sandbox bypass is active for this buffer: `ptc_execution` evaluates directly in the live Emacs session with full host Emacs Lisp access (open buffers, buffer-local variables, files, processes, and active runtime state). Write Emacs Lisp directly without wrapping it in `eval-elisp-full`.\n\n"
+     "")
    "Enabled tool definitions are not listed in this prompt. Use `ptc_execution` to discover them:\n"
    "- `(list-ptc-tools)` returns all enabled tool function names and short descriptions.\n"
    "the list of tools can change between turns"
@@ -2043,9 +2216,12 @@ ON-SUCCESS, ON-ERROR, and STOP-ITER-FN without blocking the event loop."
               (when yield-p
                 (+ slice-start
                    (max 0.001 (float (or macher-agent-sandbox-time-slice-seconds 0.015))))))
+             (bypass-p (and (listp exec-state) (plist-get exec-state :bypass-p)))
              (macher-agent-sandbox-active-ptc-execution t)
              (macher-agent-sandbox-active-ptc-primitives active-ptc-prims)
              (macher-agent-sandbox-active-ptc-tools active-ptc-tools)
+             (macher-agent-sandbox--bypass-active bypass-p)
+             (macher-agent-sandbox--exec-state exec-state)
              (macher-agent-sandbox--temp-buffer-state temp-buf-state)
              (cur-input input)
              (running t))
@@ -2053,8 +2229,15 @@ ON-SUCCESS, ON-ERROR, and STOP-ITER-FN without blocking the event loop."
             (while running
               (setq running nil)
               (condition-case iter-err
-                  (let ((step (with-current-buffer resolved-buf
-                                (iter-next iterator cur-input))))
+                  (let* ((step-buf (or (and bypass-p
+                                            (plist-get exec-state :eval-buf)
+                                            (buffer-live-p (plist-get exec-state :eval-buf))
+                                            (plist-get exec-state :eval-buf))
+                                       resolved-buf))
+                         (step (with-current-buffer step-buf
+                                 (prog1 (iter-next iterator cur-input)
+                                   (when bypass-p
+                                     (plist-put exec-state :eval-buf (current-buffer)))))))
                     (cond
                      ((eq step macher-agent-sandbox--yield-marker)
                       (macher-agent-sandbox--schedule-resume
@@ -2196,7 +2379,14 @@ cleans up temporary buffers, and aborts child subagents."
                                                 (null buf-prims)))
                                    caller-prims)))))
          (yield-p (macher-agent-sandbox--should-yield-p))
-         (exec-state (list :finished nil :aborted nil :timer nil :cpu-elapsed 0.0 :yield-p yield-p))
+         (bypass-p (and (buffer-live-p resolved-buf)
+                        (buffer-local-value 'macher-agent-sandbox-bypass resolved-buf)))
+         (exec-state (list :finished nil :aborted nil :timer nil :cpu-elapsed 0.0
+                           :yield-p yield-p :bypass-p bypass-p
+                           :has-sandbox-closures nil :eval-buf nil
+                           :ptc-primitives active-ptc-prims
+                           :ptc-tools active-ptc-tools
+                           :functions nil))
          (temp-buf-state (list :stack nil :all nil))
          (cancel-fn
           (lambda ()
@@ -2228,32 +2418,77 @@ cleans up temporary buffers, and aborts child subagents."
             (setq macher-agent-sandbox--globals (make-hash-table :test 'eq)
                   macher-agent-sandbox--primitives nil
                   macher-agent-sandbox--functions (make-hash-table :test 'eq))
-            (when (stringp ws-root)
-              (puthash 'default-directory
-                       (file-name-as-directory ws-root)
-                       macher-agent-sandbox--globals))
-            (macher-agent-sandbox--init prims))
-          (let* ((ast (macroexpand-all (read (format "(progn\n%s\n)" script))
-                                       macher-agent-sandbox--macroexpand-env))
-                 (iterator (with-current-buffer resolved-buf
-                             (macher-agent-sandbox--eval-iter ast nil)))
-                 (stop-iter-fn
-                  (lambda (reason)
-                    (unless (plist-get exec-state :finished)
-                      (plist-put exec-state :finished t)
-                      (macher-agent-sandbox--cleanup-temp-buffers temp-buf-state)
-                      (let ((err-payload (if (and (listp reason) (plist-get reason :error))
-                                             reason
-                                           (list :status 'error :error reason))))
-                        (if (buffer-live-p resolved-buf)
-                            (with-current-buffer resolved-buf
-                              (funcall safe-on-error err-payload))
-                          (funcall safe-on-error err-payload)))))))
-            (macher-agent-sandbox--ptc-resume-loop-start
-             iterator resolved-ctx resolved-buf active-ptc-prims
-             safe-on-success safe-on-error stop-iter-fn active-ptc-tools
-             temp-buf-state exec-state)
-            cancel-fn))
+            (plist-put exec-state :functions macher-agent-sandbox--functions)
+            (unless bypass-p
+              (when (stringp ws-root)
+                (puthash 'default-directory
+                         (file-name-as-directory ws-root)
+                         macher-agent-sandbox--globals))
+              (macher-agent-sandbox--init prims)))
+          (let* ((raw-ast (read (format "(progn\n%s\n)" script)))
+                 (has-ptc (and bypass-p
+                               (let ( (macher-agent-sandbox-active-ptc-primitives active-ptc-prims)
+                                      (macher-agent-sandbox-active-ptc-tools active-ptc-tools))
+                                 (with-current-buffer resolved-buf
+                                   (macher-agent-sandbox--contains-ptc-call-p raw-ast))))))
+            (if (and bypass-p (not has-ptc))
+                (let ((run-native
+                       (lambda ()
+                         (unless (plist-get exec-state :finished)
+                           (plist-put exec-state :timer nil)
+                           (if (not (buffer-live-p resolved-buf))
+                               (progn
+                                 (plist-put exec-state :finished t)
+                                 (funcall safe-on-error
+                                          (list :status 'error :error "Target buffer was killed during PTC execution")))
+                             (condition-case eval-err
+                                 (let* ((macher-agent-sandbox-active-ptc-execution t)
+                                        (macher-agent-sandbox-active-ptc-primitives active-ptc-prims)
+                                        (macher-agent-sandbox-active-ptc-tools active-ptc-tools)
+                                        (macher-agent-sandbox--bypass-active t)
+                                        (macher-agent-sandbox--exec-state exec-state)
+                                        (val (with-current-buffer resolved-buf
+                                               (macher-agent-sandbox--eval-native raw-ast nil))))
+                                   (unless (plist-get exec-state :finished)
+                                     (plist-put exec-state :finished t)
+                                     (if (buffer-live-p resolved-buf)
+                                         (with-current-buffer resolved-buf
+                                           (funcall safe-on-success val))
+                                       (funcall safe-on-success val))))
+                               (error
+                                (unless (plist-get exec-state :finished)
+                                  (plist-put exec-state :finished t)
+                                  (let ((payload (list :status 'error :error (error-message-string eval-err))))
+                                    (if (buffer-live-p resolved-buf)
+                                        (with-current-buffer resolved-buf
+                                          (funcall safe-on-error payload))
+                                      (funcall safe-on-error payload)))))))))))
+                  (if yield-p
+                      (plist-put exec-state :timer (run-at-time 0 nil run-native))
+                    (funcall run-native))
+                  cancel-fn)
+              (let* ((ast (macroexpand-all raw-ast
+                                           (unless bypass-p
+                                             macher-agent-sandbox--macroexpand-env)))
+                     (iterator (with-current-buffer resolved-buf
+                                 (macher-agent-sandbox--eval-iter ast nil)))
+                     (stop-iter-fn
+                      (lambda (reason)
+                        (unless (plist-get exec-state :finished)
+                          (plist-put exec-state :finished t)
+                          (macher-agent-sandbox--cleanup-temp-buffers temp-buf-state)
+                          (let ((err-payload (if (and (listp reason) (plist-get reason :error))
+                                                 reason
+                                               (list :status 'error :error reason))))
+                            (if (buffer-live-p resolved-buf)
+                                (with-current-buffer resolved-buf
+                                  (funcall safe-on-error err-payload))
+                              (funcall safe-on-error err-payload)))))))
+                (macher-agent-sandbox--ptc-resume-loop-start
+                 iterator resolved-ctx resolved-buf active-ptc-prims
+                 safe-on-success safe-on-error stop-iter-fn active-ptc-tools
+                 temp-buf-state exec-state)
+                cancel-fn))))
       (error
        (unless (plist-get exec-state :finished)
          (plist-put exec-state :finished t)
@@ -2277,16 +2512,22 @@ Evaluates inside TARGET-BUF using CONTEXT."
                            (bound-and-true-p macher-agent-sandbox-active-ptc-primitives)))
          (run-eval
           (lambda ()
-            (let ((macher-agent-sandbox-active-ptc-primitives
-                   (or (bound-and-true-p macher-agent-sandbox-active-ptc-primitives)
-                       caller-prims))
-                  (macher-agent-sandbox--primitives (make-hash-table :test 'eq))
-                  (macher-agent-sandbox--functions (make-hash-table :test 'eq))
-                  (macher-agent-sandbox--globals (make-hash-table :test 'eq)))
-              (macher-agent-sandbox--init extra-operations)
+            (let* ((bypass-p (bound-and-true-p macher-agent-sandbox-bypass))
+                   (macher-agent-sandbox-active-ptc-primitives
+                    (or (bound-and-true-p macher-agent-sandbox-active-ptc-primitives)
+                        caller-prims))
+                   (macher-agent-sandbox--bypass-active bypass-p)
+                   (macher-agent-sandbox--exec-state (list :bypass-p bypass-p :has-sandbox-closures nil))
+                   (macher-agent-sandbox--primitives (make-hash-table :test 'eq))
+                   (macher-agent-sandbox--functions (make-hash-table :test 'eq))
+                   (macher-agent-sandbox--globals (make-hash-table :test 'eq)))
+              (unless bypass-p
+                (macher-agent-sandbox--init extra-operations))
               (let* ((macher-agent-sandbox--temp-buffer-state (list :stack nil :all nil))
                      (iterator (macher-agent-sandbox--eval-iter
-                                (macroexpand-all expression macher-agent-sandbox--macroexpand-env)
+                                (macroexpand-all expression
+                                                 (unless bypass-p
+                                                   macher-agent-sandbox--macroexpand-env))
                                 nil))
                      (yield-val nil)
                      (next-yield nil))
@@ -2497,7 +2738,9 @@ When PTC-TOOLS-SET is non-nil, also update `:ptc-tools' on FSM info."
               (when (and (not already-present) (macher-agent-tool-valid-p ptc-tool))
                 (setq tools (append tools (list ptc-tool)))
                 (setf (macher-agent-transmission-state-tools state) tools))
-              (let ((compiled-ptc-block (macher-agent-sandbox--inject-ptc-prompt "" prims tools)))
+              (let* ((bypass-p (and (bufferp target-buf) (buffer-live-p target-buf)
+                                    (buffer-local-value 'macher-agent-sandbox-bypass target-buf)))
+                     (compiled-ptc-block (macher-agent-sandbox--inject-ptc-prompt "" prims tools bypass-p)))
                 (unless (string-empty-p compiled-ptc-block)
                   (push (string-trim compiled-ptc-block)
                         (macher-agent-transmission-state-directives state))))))))
@@ -2566,8 +2809,10 @@ All enabled tools in STATE become allow-listed PTC functions while only
                   (setq sb (plist-put sb :ptc-primitives allowed-names))
                   (setq sb (plist-put sb :ptc-tools allowed-tools))
                   (macher-agent-sandbox-set-state ctx sb bname))))
-            (push (macher-agent-sandbox--inject-ptc-only-prompt)
-                  (macher-agent-transmission-state-directives state)))))))
+            (let ((bypass-p (and (bufferp target-buf) (buffer-live-p target-buf)
+                                 (buffer-local-value 'macher-agent-sandbox-bypass target-buf))))
+              (push (macher-agent-sandbox--inject-ptc-only-prompt bypass-p)
+                    (macher-agent-transmission-state-directives state))))))))
   state)
 
 ;;;###autoload
