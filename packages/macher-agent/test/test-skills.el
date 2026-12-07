@@ -275,11 +275,18 @@ When ONLY-STAGED is non-nil, only return staged entries."
           (it "SKL-07: deduplicates tool blocks beyond limit and preserves deduplicated core tools on overflow"
               (with-temp-buffer
                 (let* ((orig-buf (current-buffer))
-                       (macher-agent-max-context-chars '((nil . 50)))
+                       (test-model (make-symbol "skl07-small-model"))
                        (macher-agent-max-duplicate-tools 2)
                        (other-tool (gptel-make-tool :name "other_tool" :description "Other"))
                        (dup-tool (gptel-make-tool :name "other-tool" :description "Other duplicate"))
                        (block "```tool (:name \"read_file\" :args (\"main.rs\"))\nfn main() {}\n```\n"))
+                  (put test-model :context-window 0.013)
+                  (setq-local gptel-model test-model)
+                  (expect (macher-agent-get-context-window-tokens orig-buf test-model) :to-equal 13)
+                  (expect (macher-agent-get-context-window-chars orig-buf test-model) :to-equal 52)
+                  (expect (macher-agent-get-context-window-tokens orig-buf (make-symbol "unset-model")) :to-be nil)
+                  (expect (macher-agent-get-context-window-chars orig-buf (make-symbol "unset-model"))
+                          :to-equal macher-agent-default-snip-chars)
                   ;; Insert 4 identical tool result blocks with gptel property
                   (insert "User initial request\n")
                   (dotimes (_ 4)

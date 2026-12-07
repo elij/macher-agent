@@ -12,6 +12,8 @@
 (eval-and-compile
   (require 'gv))
 (require 'gptel)
+
+(defvar gptel--request-alist)
 (require 'macher-agent-core)
 (require 'macher-agent-presets)
 
@@ -643,16 +645,31 @@ unconditionally; otherwise run it only when buffer state diverges."
     (macher-agent-reconcile-restored-buffer t)
     (setq-local macher-agent--is-restored-session t)))
 
-(defun macher-agent-get-max-context-chars (&optional buf model-override)
-  "Resolve max context characters based on MODEL-OVERRIDE or the model in BUF."
-  (let* ((target-buf (or buf (current-buffer)))
+(defun macher-agent-get-context-window-tokens (&optional buf model-override)
+  "Return context window in tokens for MODEL-OVERRIDE or BUF's `gptel-model'.
+Reads the `:context-window' property (in thousands of tokens) from the
+resolved model symbol, returning an integer token count or nil if unset."
+  (let* ((target-buf (or (and (bufferp buf) (buffer-live-p buf) buf)
+                         (current-buffer)))
          (model (or model-override
                     (when (buffer-live-p target-buf)
                       (buffer-local-value 'gptel-model target-buf))))
-         (model-sym (if (stringp model) (intern model) model)))
-    (or (alist-get model-sym macher-agent-max-context-chars)
-        (alist-get nil macher-agent-max-context-chars)
-        2000000)))
+         (model-sym (cond
+                     ((symbolp model) model)
+                     ((stringp model) (intern-soft model))
+                     (t nil)))
+         (ctx-win (and model-sym (get model-sym :context-window))))
+    (when (and (numberp ctx-win) (> ctx-win 0))
+      (max 1 (round (* ctx-win 1000.0))))))
+
+(defun macher-agent-get-context-window-chars (&optional buf model-override)
+  "Return derived snip character budget for MODEL-OVERRIDE or BUF.
+Converts `macher-agent-get-context-window-tokens' via
+`macher-agent-chars-per-token', falling back to
+`macher-agent-default-snip-chars' when `:context-window' is unset."
+  (if-let* ((tokens (macher-agent-get-context-window-tokens buf model-override)))
+      (* tokens macher-agent-chars-per-token)
+    macher-agent-default-snip-chars))
 
 ;;; Prompt Transformation and Inline Skill Extraction
 
@@ -1246,12 +1263,12 @@ Returns the effective `macher-agent-presets' list for ORIG-BUF in CONTEXT."
   state)
 
 (defun macher-agent-pipe--inject-dynamic-context-tools (state)
-  "Inject dynamic context tools into STATE when buffer exceeds `max-chars'."
+  "Inject dynamic context tools into STATE when buffer exceeds snip budget."
   (cl-check-type state macher-agent-transmission-state)
   (unless (macher-agent-transmission-state-disable-local-tools state)
     (let* ((target-buf (or (macher-agent-transmission-state-target-buffer state)
                            (current-buffer)))
-           (max-chars (macher-agent-get-max-context-chars
+           (max-chars (macher-agent-get-context-window-chars
                        target-buf (macher-agent-transmission-state-model state)))
            (buf-size (if (and target-buf (buffer-live-p target-buf))
                          (max (with-current-buffer target-buf (buffer-size))
@@ -2154,7 +2171,7 @@ Invokes ASYNC-FN when transformation finishes."
 
     (when (and active-fsm context)
       (macher-agent-set-fsm-info active-fsm
-                                  (plist-put (gptel-fsm-info active-fsm) :macher-agent-context context)))
+                                 (plist-put (gptel-fsm-info active-fsm) :macher-agent-context context)))
 
     (run-hook-with-args 'macher-agent-pre-prompt-compile-hook
                         active-fsm temp-buf orig-buf info)
@@ -2225,7 +2242,7 @@ Invokes ASYNC-FN when transformation finishes."
           (when (fboundp 'gptel-fsm-prompt)
             (with-no-warnings (setf (gptel-fsm-prompt active-fsm) redirect-text)))
           (macher-agent-set-fsm-info active-fsm
-                                      (plist-put (gptel-fsm-info active-fsm) :prompt redirect-text))))
+                                     (plist-put (gptel-fsm-info active-fsm) :prompt redirect-text))))
 
       (run-hook-with-args 'macher-agent-prepare-wire-prompt-hook
                           active-fsm temp-buf orig-buf state payload prompt-start-marker)
@@ -2524,6 +2541,11 @@ scope submission and error checks to that task ID."
 
 ;;; Tool Scope Enforcement and Buffer Setup
 
+(defvar macher-agent-extra-authorised-tools nil
+  "Dynamic list of extra `gptel-tool' structs authorised during dispatch.
+Plugins such as sandboxed executors may let-bind this around inner tool
+dispatch when declared FSM tools are collapsed to a gateway tool.")
+
 (defun macher-agent-enforce-tool-scope (tool &optional fsm &rest _args)
   "Enforce that TOOL is within the authorised scope of FSM."
   (let* ((canonical-name (macher-agent-canonical-tool-name tool))
@@ -2531,7 +2553,8 @@ scope submission and error checks to that task ID."
          (info (when fsm-obj (ignore-errors (gptel-fsm-info fsm-obj))))
          (fsm-tools (or (when info (plist-get info :tools))
                         (bound-and-true-p gptel-tools)))
-         (authorised-names (mapcar #'macher-agent-canonical-tool-name fsm-tools)))
+         (authorised-names (mapcar #'macher-agent-canonical-tool-name
+                                   (append fsm-tools macher-agent-extra-authorised-tools))))
     (unless (and canonical-name (member canonical-name authorised-names))
       (list
        :block (format "ERROR: Tool '%s' is not accessible in this context or is no longer available. Please select another tool or approach."
@@ -2884,6 +2907,40 @@ TARGET-BUF defaults to `current-buffer'."
           (gptel-abort buf)
         (wrong-number-of-arguments
          (funcall (symbol-function 'gptel-abort)))))))
+
+
+(defvar macher-agent--active-abort-handlers (make-hash-table :test 'eq)
+  "Map active `gptel-fsm' objects to (:key KEY :cancels LIST) abort slots.")
+
+(defun macher-agent-bridge-register-abort-handler (fsm cancel-fn)
+  "Register CANCEL-FN on FSM in `gptel--request-alist' for `gptel-abort'.
+Groups concurrent asynchronous tool runs on the same FSM under one entry
+so a single `gptel-abort' cancels all of them."
+  (when (and fsm (functionp cancel-fn) (boundp 'gptel--request-alist))
+    (let ((slot (gethash fsm macher-agent--active-abort-handlers)))
+      (if slot
+          (plist-put slot :cancels (cons cancel-fn (plist-get slot :cancels)))
+        (let* ((req-key (list 'macher-agent-tool-abort fsm))
+               (new-slot (list :key req-key :cancels (list cancel-fn)))
+               (abort-fn
+                (lambda ()
+                  (when-let* ((cur (gethash fsm macher-agent--active-abort-handlers)))
+                    (remhash fsm macher-agent--active-abort-handlers)
+                    (dolist (fn (plist-get cur :cancels))
+                      (ignore-errors (funcall fn)))))))
+          (puthash fsm new-slot macher-agent--active-abort-handlers)
+          (setf (alist-get req-key gptel--request-alist)
+                (cons fsm abort-fn)))))))
+
+(defun macher-agent-bridge-unregister-abort-handler (fsm cancel-fn)
+  "Unregister CANCEL-FN from FSM, clearing `gptel--request-alist' if empty."
+  (when (and fsm (boundp 'gptel--request-alist))
+    (when-let* ((slot (gethash fsm macher-agent--active-abort-handlers)))
+      (let ((remaining (delq cancel-fn (plist-get slot :cancels))))
+        (if remaining
+            (plist-put slot :cancels remaining)
+          (remhash fsm macher-agent--active-abort-handlers)
+          (setf (alist-get (plist-get slot :key) gptel--request-alist nil 'remove) nil))))))
 
 (provide 'macher-agent-gptel)
 ;;; macher-agent-gptel.el ends here

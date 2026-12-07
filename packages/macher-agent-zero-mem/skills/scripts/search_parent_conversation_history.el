@@ -8,8 +8,8 @@
        :args '((:name "query" :type "string" :description "The regular expression or keyword to search for in the parent buffer.")
                (:name "context_lines" :type "number" :description "Number of surrounding context lines to include (default 5)." :optional t))
        :include nil
-       :async nil
-       :function (lambda (query &optional context-lines)
+       :async t
+       :function (macher-agent-with-presentation-context (query &optional context-lines)
                    (let ((parent-buf (macher-agent-zero-mem-resolve-parent-buffer)))
                      (if (not (and parent-buf (buffer-live-p parent-buf)))
                          "ERROR: Parent conversation buffer not available."
