@@ -924,19 +924,44 @@ Adjusts wording when TOOLLESS is non-nil."
                (car (ignore-errors (gptel--parse-list backend (list msg))))))
         (list :role "user" :content msg))))
 
+(defun macher-agent-wire--prompt-prefix-regexp ()
+  "Return regexp matching a `gptel' user prompt prefix line in current buffer."
+  (let* ((raw (when (fboundp 'gptel-prompt-prefix-string)
+                (ignore-errors (gptel-prompt-prefix-string))))
+         (pfx (and (stringp raw)
+                   (replace-regexp-in-string "\\`[ \t\r\n]+" "" raw))))
+    (if (and pfx (not (string-empty-p pfx)))
+        (concat "^[ \t]*" (regexp-quote pfx))
+      "^[ \t]*\\(?:###\\|\\*\\*\\*\\)[ \t]+")))
+
 (defun macher-agent-wire--restore-response-props (buf beg end)
-  "Restore `gptel' `response' property on unpropertised text in BUF `[BEG, END)'."
+  "Restore `gptel' `response' property on unpropertised text in BUF `[BEG, END)'.
+Stops before any unpropertised user prompt heading so later prompts are
+never painted as assistant responses."
   (when (and (bufferp buf) (buffer-live-p buf))
     (with-current-buffer buf
       (with-silent-modifications
-        (let ((p (max (point-min) beg))
-              (lim (min (point-max) end)))
-          (while (< p lim)
+        (let* ((p (max (point-min) beg))
+               (lim (min (point-max) end))
+               (pfx-re (macher-agent-wire--prompt-prefix-regexp))
+               (stop nil))
+          (while (and (not stop) (< p lim))
             (let ((gp (get-text-property p 'gptel))
                   (nx (next-single-property-change p 'gptel buf lim)))
               (unless gp
-                (add-text-properties
-                 p nx '(gptel response rear-nonsticky (gptel))))
+                (let ((boundary
+                       (save-excursion
+                         (goto-char p)
+                         (when (re-search-forward pfx-re nx t)
+                           (match-beginning 0)))))
+                  (if boundary
+                      (progn
+                        (when (< p boundary)
+                          (add-text-properties
+                           p boundary '(gptel response rear-nonsticky (gptel))))
+                        (setq stop t))
+                    (add-text-properties
+                     p nx '(gptel response rear-nonsticky (gptel))))))
               (setq p nx))))))))
 
 (defun macher-agent-wire-sync-spans (orig-buf limit-pos effective-backend &optional id-tables-cell)
@@ -952,15 +977,25 @@ records parsed ID tables in ID-TABLES-CELL."
            (to-prune nil)
            (prev-orig-pos (with-current-buffer orig-buf (point-min)))
            (stop-after-limit nil))
-      (dolist (grp groups)
-        (let* ((tid (car grp))
-               (gspans (cdr grp))
-               (u-sp (cl-find 'user-prompt gspans :key (lambda (s) (plist-get s :kind))))
-               (t-sp (cl-find 'tool-step gspans :key (lambda (s) (plist-get s :kind))))
-               (f-sp (cl-find 'model-final gspans :key (lambda (s) (plist-get s :kind))))
-               (g-sp (cl-find 'gap gspans :key (lambda (s) (plist-get s :kind))))
-               (standalone-gap-p (and g-sp (not u-sp) (not t-sp) (not f-sp)))
-               (anchor-sp (or u-sp t-sp f-sp g-sp)))
+      (let ((tail groups))
+        (while tail
+          (let* ((grp (car tail))
+                 (next-turn-beg
+                  (cl-loop for ngrp in (cdr tail)
+                           for nsp = (car (cdr ngrp))
+                           when (and nsp
+                                     (macher-agent-wire--span-live-in-buf-p nsp orig-buf)
+                                     (not (macher-agent-wire--span-deleted-p nsp orig-buf)))
+                           return (marker-position (plist-get nsp :orig-beg))))
+                 (tid (car grp))
+                 (gspans (cdr grp))
+                 (u-sp (cl-find 'user-prompt gspans :key (lambda (s) (plist-get s :kind))))
+                 (t-sp (cl-find 'tool-step gspans :key (lambda (s) (plist-get s :kind))))
+                 (f-sp (cl-find 'model-final gspans :key (lambda (s) (plist-get s :kind))))
+                 (g-sp (cl-find 'gap gspans :key (lambda (s) (plist-get s :kind))))
+                 (standalone-gap-p (and g-sp (not u-sp) (not t-sp) (not f-sp)))
+                 (anchor-sp (or u-sp t-sp f-sp g-sp)))
+            (setq tail (cdr tail))
           (cond
            ((not (and anchor-sp (macher-agent-wire--span-live-in-buf-p anchor-sp orig-buf)))
             (setq to-prune (append to-prune gspans)))
@@ -995,8 +1030,14 @@ records parsed ID tables in ID-TABLES-CELL."
                              (> sp-beg limit-pos)))
                     (setq stop-after-limit t))
                    (t
-                    (let* ((sp-end-c (min limit-pos sp-end))
-                           (is-prompt-like (memq sp-kind '(user-prompt gap)))
+                    (let* ((is-prompt-like (memq sp-kind '(user-prompt gap)))
+                           (bounded-end (if (and (not is-prompt-like)
+                                                 next-turn-beg
+                                                 (> sp-end next-turn-beg)
+                                                 (>= next-turn-beg sp-beg))
+                                            next-turn-beg
+                                          sp-end))
+                           (sp-end-c (min limit-pos bounded-end))
                            (gap-tid (unless (or standalone-gap-p (eq sp-kind 'user-prompt))
                                       tid)))
                       (when (> sp-beg prev-orig-pos)
@@ -1020,7 +1061,7 @@ records parsed ID tables in ID-TABLES-CELL."
                                                    effective-backend is-prompt-like orig-buf id-tables-cell)))
                               (macher-agent-wire--update-shadow-span
                                wbuf sp reparsed cur-hash target-btype orig-buf)))))
-                      (setq prev-orig-pos (max prev-orig-pos sp-end-c))))))))))))
+                      (setq prev-orig-pos (max prev-orig-pos sp-end-c)))))))))))))
       (when (< prev-orig-pos limit-pos)
         (when-let* ((tail-gap (macher-agent-wire--parse-buffer-slice
                                orig-buf prev-orig-pos limit-pos effective-backend t orig-buf id-tables-cell)))
@@ -2017,7 +2058,7 @@ that strip prior-turn thoughts do not collapse ENTRY into an empty turn."
               (setf (gptel-fsm-info fsm) done-info))))))))
 
 (defun macher-agent-wire--finalize-done (fsm)
-  "Lock response end-marker and commit staged context edits on FSM `DONE'."
+  "Keep response end-marker locked and commit staged context edits on FSM `DONE'."
   (when (and fsm (fboundp 'gptel-fsm-state) (eq (gptel-fsm-state fsm) 'DONE))
     (when-let* ((info (ignore-errors (gptel-fsm-info fsm)))
                 ((macher-agent-plist-p info))
@@ -2027,11 +2068,86 @@ that strip prior-turn thoughts do not collapse ENTRY into an empty turn."
             (captured-tid (plist-get info :macher-agent-wire-captured-turn-id)))
         (with-current-buffer target-buf
           (when (and (markerp rend-m)
-                     (eq (marker-buffer rend-m) target-buf)
-                     (< (marker-position rend-m) (point-max)))
-            (set-marker-insertion-type rend-m t)))
+                     (eq (marker-buffer rend-m) target-buf))
+            (set-marker-insertion-type rend-m nil)))
         (when (buffer-local-value 'macher-agent-wire--pending-context-edits target-buf)
           (macher-agent-wire-apply-pending-context-edits target-buf captured-tid))))))
+
+(defun macher-agent-wire--unclosed-fence-closer (buf beg end _info)
+  "Return closing fence string if BUF `[BEG, END)' has an unclosed block.
+Checks Org reasoning tags or Markdown triple-backtick parity in `[BEG, END)'."
+  (with-current-buffer buf
+    (save-excursion
+      (if (derived-mode-p 'org-mode)
+          (let ((opens 0)
+                (closes 0)
+                (case-fold-search t))
+            (goto-char beg)
+            (while (re-search-forward "^[ \t]*#\\+begin_reasoning\\b" end t)
+              (setq opens (1+ opens)))
+            (goto-char beg)
+            (while (re-search-forward "^[ \t]*#\\+end_reasoning\\b" end t)
+              (setq closes (1+ closes)))
+            (when (> opens closes)
+              "\n#+end_reasoning"))
+        (let ((fences 0))
+          (goto-char beg)
+          (while (re-search-forward "^[ \t]*```" end t)
+            (setq fences (1+ fences)))
+          (when (cl-oddp fences)
+            "\n```"))))))
+
+(defun macher-agent-wire--sanitize-aborted-response (target-buf info)
+  "Sanitise partial streamed output in TARGET-BUF from FSM INFO on `ERRS'/`ABRT'.
+Closes any unclosed reasoning or code fence, marks the aborted turn
+region `gptel' `ignore' with `rear-nonsticky' so typing never inherits
+response properties or leaves dangling duplicate user prompts, and
+appends an unpropertised prompt separator when active."
+  (when (and (bufferp target-buf) (buffer-live-p target-buf)
+             (macher-agent-plist-p info))
+    (let ((start-m (plist-get info :position))
+          (track-m (plist-get info :tracking-marker))
+          (pmarkers (plist-get info :macher-agent-prompt-markers)))
+      (when (and (markerp start-m) (eq (marker-buffer start-m) target-buf)
+                 (markerp track-m) (eq (marker-buffer track-m) target-buf))
+        (with-current-buffer target-buf
+          (set-marker-insertion-type track-m nil)
+          (let* ((start-pos (max (point-min) (min (point-max) (marker-position start-m))))
+                 (end-pos (max start-pos (min (point-max) (marker-position track-m))))
+                 (pbeg-m (car-safe pmarkers))
+                 (pbeg-pos (when (and (markerp pbeg-m) (eq (marker-buffer pbeg-m) target-buf))
+                             (max (point-min) (min start-pos (marker-position pbeg-m)))))
+                 (mark-beg (if (and pbeg-pos (< pbeg-pos start-pos))
+                               pbeg-pos
+                             start-pos)))
+            (when (< start-pos end-pos)
+              (save-excursion
+                (when-let* ((closer (macher-agent-wire--unclosed-fence-closer
+                                     target-buf start-pos end-pos info)))
+                  (goto-char end-pos)
+                  (insert closer)
+                  (setq end-pos (point)))
+                (remove-text-properties mark-beg end-pos '(front-sticky nil))
+                (add-text-properties
+                 mark-beg end-pos
+                 '(gptel ignore macher-agent-aborted t rear-nonsticky (gptel macher-agent-aborted)))
+                (when (and (bound-and-true-p gptel-mode)
+                           (not (plist-get info :in-place)))
+                  (let* ((raw-sep (or (bound-and-true-p gptel-response-separator) "\n\n"))
+                         (sep (substring-no-properties (if (stringp raw-sep) raw-sep "\n\n")))
+                         (raw-pfx (when (fboundp 'gptel-prompt-prefix-string)
+                                    (ignore-errors (gptel-prompt-prefix-string))))
+                         (pfx (substring-no-properties (if (stringp raw-pfx) raw-pfx "")))
+                         (pfx-trim (replace-regexp-in-string "\\`[ \t\r\n]+" "" pfx))
+                         (tail-str (buffer-substring-no-properties end-pos (point-max)))
+                         (already-has-pfx
+                          (and (not (string-empty-p pfx-trim))
+                               (string-prefix-p pfx-trim (string-trim-left tail-str)))))
+                    (unless already-has-pfx
+                      (goto-char end-pos)
+                      (when (string-blank-p tail-str)
+                        (delete-region end-pos (point-max)))
+                      (insert sep pfx))))))))))))
 
 (defun macher-agent-wire--rollback-turn (fsm)
   "Roll back uncommitted shadow wire turn output on FSM `ERRS' or `ABRT'."
@@ -2042,6 +2158,7 @@ that strip prior-turn thoughts do not collapse ENTRY into an empty turn."
       (when (and (macher-agent-plist-p info)
                  (plist-get info :macher-agent-turn-started)
                  (not (plist-get info :macher-agent-wire-done-captured)))
+        (macher-agent-wire--sanitize-aborted-response target-buf info)
         (when-let* ((pmarkers (plist-get info :macher-agent-prompt-markers)))
           (when (markerp (car-safe pmarkers)) (set-marker (car pmarkers) nil))
           (when (markerp (cdr-safe pmarkers)) (set-marker (cdr pmarkers) nil)))

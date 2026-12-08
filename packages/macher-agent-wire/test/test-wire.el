@@ -2886,6 +2886,129 @@ Returns a plist with `:step-snapshot', `:turn1-contents', and `:fsm'."
         (when (buffer-live-p child-buf)
           (macher-agent-wire-clear-buffer child-buf)
           (kill-buffer child-buf)))))
+
+  ;; --------------------------------------------------------------------------
+  ;; WIR-10
+  ;; --------------------------------------------------------------------------
+  (it "WIR-10: sanitises partial responses on ABRT/ERRS, closes unclosed fences, keeps rend-m locked, and preserves clean continuation"
+    (macher-agent-test-with-git-workspace (_root ctx _owner-buf
+                                                 '(("app.el" . "(defun app () t)\n")))
+      (let* ((gptel--known-backends nil)
+             (orig-presets (copy-alist (default-value 'gptel--known-presets)))
+             (orig-tools (copy-tree (default-value 'gptel--known-tools)))
+             (gemini (gptel-make-gemini "WireGem10" :models '(gemini-3.1-pro-preview) :stream t))
+             (chat-buf (generate-new-buffer "*wir10-main*")))
+        (unwind-protect
+            (progn
+              (with-current-buffer chat-buf
+                (setq-local default-directory (macher-agent-context-project-root ctx))
+                (markdown-mode)
+                (gptel-mode 1)
+                (macher-agent-mode 1)
+                (setq-local gptel-backend gemini)
+                (setq-local gptel-model 'gemini-3.1-pro-preview)
+                (setq-local gptel-include-reasoning t)
+                (setq-local macher-agent-persistent-context ctx)
+                (setf (macher-agent-context-owner-buffer ctx) chat-buf)
+                (setq-local gptel--known-presets
+                            (cons (cons 'wir10-ro '(:description "Test read preset" :system "RO_MARKER"))
+                                  (copy-alist gptel--known-presets)))
+
+                ;; 1. Commit Turn 1 cleanly via DONE and verify rend-m stays insertion-type nil
+                (insert "### First question")
+                (goto-char (point-max))
+                (let ((fsm1 (gptel-make-fsm :table (copy-alist gptel-send--transitions)
+                                            :handlers (copy-alist gptel-send--handlers))))
+                  (cl-letf (((symbol-function 'gptel-curl-get-response) #'ignore))
+                    (gptel-request nil :stream t :transforms gptel-prompt-transform-functions :fsm fsm1)
+                    (let* ((inf (gptel-fsm-info fsm1))
+                           (cb (plist-get inf :callback)))
+                      (funcall cb "First answer." inf)
+                      (gptel--fsm-transition fsm1 'DONE))
+                    (let* ((wbuf (macher-agent-wire-buffer-for chat-buf nil))
+                           (spans (macher-agent-wire-collect-spans wbuf))
+                           (f1 (cl-find 'model-final spans :key (lambda (s) (plist-get s :kind))))
+                           (rend-m (plist-get f1 :orig-end)))
+                      (expect (marker-insertion-type rend-m) :to-be nil)
+                      ;; Response text carries rear-nonsticky (gptel) from post-response hook
+                      (expect (get-text-property (1- (marker-position rend-m)) 'rear-nonsticky)
+                              :to-equal '(gptel)))))
+
+                ;; 2. Simulate Turn 2 streaming an unclosed reasoning block then hitting ABRT
+                (goto-char (point-max))
+                (insert "Second question")
+                (let* ((wbuf (macher-agent-wire-buffer-for chat-buf nil))
+                       (wsize-before (with-current-buffer wbuf (buffer-size)))
+                       (fsm2 (gptel-make-fsm :table (copy-alist gptel-send--transitions)
+                                             :handlers (copy-alist gptel-send--handlers))))
+                  (cl-letf (((symbol-function 'gptel-curl-get-response) #'ignore))
+                    (gptel-request nil :stream t :transforms gptel-prompt-transform-functions :fsm fsm2)
+                    (let* ((inf (gptel-fsm-info fsm2))
+                           (cb (plist-get inf :callback)))
+                      (plist-put inf :reasoning-block 'in)
+                      (funcall cb '(reasoning . "Partial thought without closing fence") inf)
+                      (gptel--fsm-transition fsm2 'ABRT))
+                    ;; Shadow buffer rolled back cleanly
+                    (expect (with-current-buffer wbuf (buffer-size)) :to-equal wsize-before)
+                    ;; Main buffer closed the reasoning fence, marked aborted range ignore + rear-nonsticky,
+                    ;; and appended an unpropertised prompt prefix
+                    (let ((txt (buffer-string)))
+                      (expect txt :to-match "``` reasoning\nPartial thought without closing fence\n```")
+                      (expect txt :to-match "###[ \t]*\\'"))
+                    (save-excursion
+                      (goto-char (point-min))
+                      (search-forward "Partial thought")
+                      (expect (get-text-property (match-beginning 0) 'gptel) :to-equal 'ignore)
+                      (expect (get-text-property (match-beginning 0) 'front-sticky) :to-be nil)
+                      (expect (memq 'gptel (get-text-property (match-beginning 0) 'rear-nonsticky)) :to-be-truthy)
+                      (expect (get-text-property (match-beginning 0) 'macher-agent-aborted) :to-be t))
+                    ;; Trailing prompt prefix is unpropertised
+                    (expect (get-text-property (1- (point-max)) 'gptel) :to-be nil)))
+
+                ;; 3. Continuing with @wir10-ro extracts the preset and produces valid User -> Model -> User payload
+                (goto-char (point-max))
+                (insert "@wir10-ro continue after abort")
+                (let* ((fsm3 (gptel-request nil :dry-run t :stream t
+                                            :transforms gptel-prompt-transform-functions))
+                       (inf3 (gptel-fsm-info fsm3))
+                       (contents (plist-get (plist-get inf3 :data) :contents))
+                       (roles (mapcar (lambda (c) (plist-get c :role)) (append contents nil))))
+                  (expect (plist-get inf3 :inline-skills) :to-equal '(wir10-ro))
+                  (expect (plist-get inf3 :system) :to-match "RO_MARKER")
+                  (expect roles :to-equal '("user" "model" "user")))
+
+                ;; 4. ERRS before any streaming occurs must NOT insert a spurious prompt prefix
+                (let* ((len-before (point-max))
+                       (fsm4 (gptel-make-fsm :table (copy-alist gptel-send--transitions)
+                                             :handlers (copy-alist gptel-send--handlers))))
+                  (cl-letf (((symbol-function 'gptel-curl-get-response) #'ignore))
+                    (goto-char (point-max))
+                    (gptel-request nil :stream t :transforms gptel-prompt-transform-functions :fsm fsm4)
+                    (plist-put (gptel-fsm-info fsm4) :error "HTTP 400 Bad Request")
+                    (plist-put (gptel-fsm-info fsm4) :status "400")
+                    (gptel--fsm-transition fsm4 'ERRS)
+                    (expect (point-max) :to-equal len-before)))
+
+                ;; 5. Deleting trailing prompt/aborted text back to Turn 1's rend-m and typing must NOT
+                ;;    expand Turn 1's model-final span or paint gptel response on new user text
+                (let* ((wbuf (macher-agent-wire-buffer-for chat-buf nil))
+                       (spans (macher-agent-wire-collect-spans wbuf))
+                       (f1 (cl-find 'model-final spans :key (lambda (s) (plist-get s :kind))))
+                       (rend1 (marker-position (plist-get f1 :orig-end))))
+                  (delete-region rend1 (point-max))
+                  (goto-char (point-max))
+                  (insert "\n\n### @wir10-ro retry cleanly")
+                  (expect (marker-position (plist-get f1 :orig-end)) :to-equal rend1)
+                  (let* ((fsm5 (gptel-request nil :dry-run t :stream t
+                                              :transforms gptel-prompt-transform-functions))
+                         (inf5 (gptel-fsm-info fsm5)))
+                    (expect (plist-get inf5 :inline-skills) :to-equal '(wir10-ro))
+                    (expect (get-text-property (1- (point-max)) 'gptel) :to-be nil)))))
+          (when (buffer-live-p chat-buf)
+            (macher-agent-wire-clear-buffer chat-buf)
+            (kill-buffer chat-buf))
+          (set-default 'gptel--known-presets orig-presets)
+          (set-default 'gptel--known-tools orig-tools)))))
 )
 
 (provide 'test-wire)

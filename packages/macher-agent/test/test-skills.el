@@ -3855,6 +3855,37 @@ When ONLY-STAGED is non-nil, only return staged entries."
         (setq macher-agent-plugin-skill-directories orig-plugin-dirs)
         (when (file-directory-p tmp-dir)
           (delete-directory tmp-dir t)))))
+
+  (it "SKL-52: extract-inline-skills tolerates unclosed fences, skips ignored regions, and mark-response-rear-nonsticky prevents property leakage"
+    (let ((orig-buf (generate-new-buffer "*skl52-orig*"))
+          (temp-buf (generate-new-buffer "*skl52-temp*")))
+      (unwind-protect
+          (progn
+            (with-current-buffer orig-buf
+              (setq-local gptel--known-presets
+                          (list (cons 'skl52-ro '(:description "RO preset")))))
+            ;; 1. Unclosed ``` fence before @skl52-ro must not skip to point-max
+            (with-current-buffer temp-buf
+              (erase-buffer)
+              (insert "``` reasoning\nunclosed thought\n\n### @skl52-ro continue")
+              (let ((res (macher-agent-extract-inline-skills (point-min) orig-buf)))
+                (expect (car res) :to-equal '(skl52-ro))
+                (expect (cdr res) :to-be-truthy)))
+            ;; 2. @skl52-ro inside aborted ignored output must be skipped
+            (with-current-buffer temp-buf
+              (erase-buffer)
+              (insert (propertize "aborted @skl52-ro text" 'gptel 'ignore 'macher-agent-aborted t))
+              (let ((res (macher-agent-extract-inline-skills (point-min) orig-buf)))
+                (expect (car res) :to-equal nil)
+                (expect (cdr res) :to-be nil)))
+            ;; 3. macher-agent--mark-response-rear-nonsticky marks gptel spans rear-nonsticky
+            (with-current-buffer temp-buf
+              (erase-buffer)
+              (insert (propertize "reply" 'gptel 'response 'front-sticky '(gptel)))
+              (macher-agent--mark-response-rear-nonsticky (point-min) (point-max))
+              (expect (get-text-property (point-min) 'rear-nonsticky) :to-equal '(gptel))))
+        (when (buffer-live-p orig-buf) (kill-buffer orig-buf))
+        (when (buffer-live-p temp-buf) (kill-buffer temp-buf)))))
 )
 
 (provide 'test-skills)
