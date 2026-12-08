@@ -1,8 +1,8 @@
 ;;; macher-agent-vfs.el --- Virtual File System plugin for Macher Agent -*- lexical-binding: t; -*-
 
 ;; Author: Elijah Charles
-;; Version: 0.8.3.68
-;; Package-Requires: ((emacs "30.1") (gptel "0.9.9.6") (macher "0.5.2") (macher-agent "0.8.3.66") (macher-agent-sandbox "0.8.3.66"))
+;; Version: 0.8.3.69
+;; Package-Requires: ((emacs "30.1") (gptel "0.9.9.6") (macher "0.5.2") (macher-agent "0.8.3.66") (macher-agent-sandbox "0.8.3.71"))
 ;; Keywords: convenience, gptel, llm
 ;; URL: https://github.com/elij/macher-agent
 ;; SPDX-License-Identifier: GPL-3.0-or-later
@@ -3158,6 +3158,7 @@ When OK-IF-ALREADY-EXISTS is non-nil, overwrite an existing destination."
   (setq macher-agent-macher-entry-converter-function #'macher-agent-vfs-entry-to-macher-entry)
   (setq macher-agent-workspace-read-file-function #'macher-agent-vfs-workspace-read-file)
   (setq macher-agent-workspace-list-files-function #'macher-agent-vfs-workspace-list-files)
+  (setq macher-agent-sandbox-hydrate-pipeline-function #'macher-agent-vfs-call-with-strict-pipeline)
   (macher-agent-register-pipeline-step 'preset-composition #'macher-agent-vfs--wrap-composed-tools 5)
   (macher-agent-register-pipeline-step 'transmission #'macher-agent-vfs--prepare-transmission 25)
   (macher-agent-register-pipeline-step 'payload-merge #'macher-agent-vfs--merge-payload 10)
@@ -3181,6 +3182,8 @@ When OK-IF-ALREADY-EXISTS is non-nil, overwrite an existing destination."
     (setq macher-agent-workspace-read-file-function nil))
   (when (eq macher-agent-workspace-list-files-function #'macher-agent-vfs-workspace-list-files)
     (setq macher-agent-workspace-list-files-function nil))
+  (when (eq macher-agent-sandbox-hydrate-pipeline-function #'macher-agent-vfs-call-with-strict-pipeline)
+    (setq macher-agent-sandbox-hydrate-pipeline-function nil))
   (macher-agent-unregister-pipeline-step 'preset-composition #'macher-agent-vfs--wrap-composed-tools)
   (macher-agent-unregister-pipeline-step 'transmission #'macher-agent-vfs--prepare-transmission)
   (macher-agent-unregister-pipeline-step 'payload-merge #'macher-agent-vfs--merge-payload)

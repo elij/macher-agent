@@ -1,7 +1,7 @@
 ;;; macher-agent-sandbox.el --- Sandboxed PTC evaluator for Macher Agent -*- lexical-binding: t; -*-
 
 ;; Author: Elijah Charles
-;; Version: 0.8.3.70
+;; Version: 0.8.3.71
 ;; Package-Requires: ((emacs "30.1") (gptel "0.9.9.6") (macher-agent "0.8.3.69"))
 ;; Keywords: convenience, gptel, llm
 ;; URL: https://github.com/elij/macher-agent
@@ -20,6 +20,7 @@
 
 (require 'cl-lib)
 (require 'subr-x)
+(require 'ansi-color)
 (require 'seq)
 (require 'generator)
 (require 'byte-opt)
@@ -2878,6 +2879,322 @@ ON-SUCCESS and ON-ERROR are single-argument callbacks."
                 (funcall error-fn err)
               (funcall cleanup-fn)))
           nil)))))
+
+;;;; Sandboxed CLI Tool Builders
+
+(defvar macher-agent-sandbox-hydrate-pipeline-function nil
+  "Optional hydration pipeline function for sandboxed CLI tools.
+When non-nil, invoked as (FUNC CTX RESOLVE BODY-FN) where BODY-FN
+receives (SANDBOX-DIR DONE) and runs against a temporary hydrated
+workspace directory.  When nil, CLI tools run directly in the
+workspace root directory.")
+
+(defun macher-agent-sandbox--resolve-cli-context (&optional explicit)
+  "Resolve a valid `macher-agent-context' from EXPLICIT or active state."
+  (or (and (macher-agent-valid-context-p explicit) explicit)
+      (and (macher-agent-valid-context-p
+            (bound-and-true-p macher-agent-persistent-context))
+           (bound-and-true-p macher-agent-persistent-context))
+      (macher-agent-resolve-context (current-buffer))
+      (when (fboundp 'macher-agent-get-active-fsm)
+        (when-let* ((fsm (macher-agent-get-active-fsm)))
+          (macher-agent-resolve-context fsm)))
+      (macher-agent-resolve-context nil)))
+
+(defun macher-agent-sandbox--normalize-cli-args (raw)
+  "Normalise RAW CLI arguments into a list of strings or the symbol `invalid'."
+  (cond
+   ((null raw) nil)
+   ((stringp raw)
+    (if (string-empty-p raw) nil (list raw)))
+   ((vectorp raw)
+    (let ((lst (append raw nil)))
+      (if (cl-every #'stringp lst) lst 'invalid)))
+   ((listp raw)
+    (if (cl-every #'stringp raw) raw 'invalid))
+   (t 'invalid)))
+
+(defun macher-agent-sandbox--normalize-cli-cwd (ws-root raw-cwd)
+  "Normalise RAW-CWD relative to WS-ROOT.
+Accepts nil, \".\", workspace-relative paths, or absolute paths that
+resolve inside WS-ROOT.  Returns `(REL-CWD . nil)' on success or
+`(nil . ERROR-MESSAGE)' on rejection."
+  (let ((clean (if (and (stringp raw-cwd)
+                        (not (string-empty-p (string-trim raw-cwd))))
+                   (string-trim raw-cwd)
+                 "."))
+        (canon-ws (file-name-as-directory
+                   (file-truename (expand-file-name ws-root)))))
+    (cond
+     ((string= clean ".") (cons "." nil))
+     ((file-name-absolute-p clean)
+      (let* ((resolved (expand-file-name clean))
+             (canon (file-name-as-directory
+                     (if (file-exists-p resolved)
+                         (file-truename resolved)
+                       (let ((parent (file-name-directory
+                                      (directory-file-name resolved)))
+                             (leaf (file-name-nondirectory
+                                    (directory-file-name resolved))))
+                         (if (and parent (file-exists-p parent))
+                             (expand-file-name leaf (file-truename parent))
+                           resolved))))))
+        (cond
+         ((string= canon canon-ws) (cons "." nil))
+         ((string-prefix-p canon-ws canon)
+          (cons (directory-file-name (file-relative-name canon canon-ws)) nil))
+         (t (cons nil (format "cwd '%s' is outside the workspace root." clean))))))
+     ((string-match-p "\\(^\\|/\\)\\.\\.\\(/\\|$\\)" clean)
+      (cons nil (format "Invalid workspace-relative cwd '%s'." clean)))
+     (t (cons (directory-file-name clean) nil)))))
+
+(defun macher-agent-sandbox--truncate-cli-output (text max-chars)
+  "Truncate TEXT to MAX-CHARS preserving head and tail when exceeded."
+  (if (and (integerp max-chars) (> max-chars 0) (> (length text) max-chars))
+      (let ((half (/ max-chars 2)))
+        (format "%s\n\n[... TRUNCATED %d CHARS ...]\n\n%s"
+                (substring text 0 half)
+                (- (length text) max-chars)
+                (substring text (- (length text) half))))
+    text))
+
+(defun macher-agent-sandbox--spawn-cli-process
+    (work-dir argv env-list stdin-str timeout-secs strip-ansi max-chars
+              label format-fn done)
+  "Spawn ARGV directly in WORK-DIR without a shell and invoke DONE.
+Uses ENV-LIST, optional STDIN-STR, TIMEOUT-SECS, STRIP-ANSI, MAX-CHARS,
+display LABEL, and optional FORMAT-FN."
+  (let* ((default-directory work-dir)
+         (process-environment (append env-list process-environment))
+         (out-buf (generate-new-buffer (format " *macher-cli-%s*" (car argv))))
+         (resolved nil)
+         (timer nil)
+         (proc nil))
+    (condition-case err
+        (progn
+          (setq proc
+                (make-process
+                 :name (format "macher-cli-%s" (car argv))
+                 :buffer out-buf
+                 :noquery t
+                 :connection-type 'pipe
+                 :command argv
+                 :sentinel
+                 (lambda (p _event)
+                   (when (and (not resolved)
+                              (memq (process-status p) '(exit signal)))
+                     (setq resolved t)
+                     (when (timerp timer) (cancel-timer timer))
+                     (let* ((code (process-exit-status p))
+                            (raw-out (if (buffer-live-p out-buf)
+                                         (with-current-buffer out-buf
+                                           (buffer-string))
+                                       ""))
+                            (stripped (if strip-ansi
+                                          (ansi-color-filter-apply raw-out)
+                                        raw-out))
+                            (clean-out (string-trim-right
+                                        (replace-regexp-in-string "\r" "" stripped)
+                                        "\n"))
+                            (final-out (macher-agent-sandbox--truncate-cli-output
+                                        clean-out max-chars)))
+                       (when (buffer-live-p out-buf) (kill-buffer out-buf))
+                       (if (functionp format-fn)
+                           (funcall done (funcall format-fn code final-out label))
+                         (if (/= code 0)
+                             (funcall done
+                                      (format "ERROR: %s exited with code %d.\n%s"
+                                              label code
+                                              (if (string-empty-p final-out)
+                                                  "(no output)"
+                                                final-out)))
+                           (funcall done
+                                    (format "SUCCESS: %s\n%s"
+                                            label
+                                            (if (string-empty-p final-out)
+                                                "(no output)"
+                                              final-out))))))))))
+          (when (stringp stdin-str)
+            (process-send-string proc stdin-str))
+          (ignore-errors (process-send-eof proc))
+          (when (and (numberp timeout-secs) (> timeout-secs 0))
+            (setq timer
+                  (run-at-time
+                   timeout-secs nil
+                   (lambda ()
+                     (unless resolved
+                       (setq resolved t)
+                       (when (and proc (process-live-p proc))
+                         (kill-process proc))
+                       (when (buffer-live-p out-buf) (kill-buffer out-buf))
+                       (funcall done
+                                (format "ERROR: %s timed out after %s seconds."
+                                        label timeout-secs))))))))
+      (error
+       (unless resolved
+         (setq resolved t)
+         (when (timerp timer) (cancel-timer timer))
+         (when (buffer-live-p out-buf) (kill-buffer out-buf))
+         (funcall done (format "ERROR: Failed to start %s: %s"
+                               label (error-message-string err))))))))
+
+;;;###autoload
+(cl-defun macher-agent-sandbox-cli-args
+    (&key subcommand-desc subcommand-optional args-desc args-required
+          cwd-desc (stdin t) no-subcommand)
+  "Build a standard `gptel-make-tool' `:args' schema for allow-listed CLI tools.
+SUBCOMMAND-DESC documents the subcommand argument (omitted when
+NO-SUBCOMMAND is non-nil) and SUBCOMMAND-OPTIONAL marks it optional.
+ARGS-DESC documents the string array `args' (required when ARGS-REQUIRED
+is non-nil), CWD-DESC documents `cwd', and non-nil STDIN includes an
+optional `stdin' string argument."
+  (append
+   (unless no-subcommand
+     (list (append (list :name "subcommand"
+                         :type "string"
+                         :description (or subcommand-desc
+                                          "Allow-listed subcommand to run."))
+                   (when subcommand-optional (list :optional t)))))
+   (list (append (list :name "args"
+                       :type "array"
+                       :items '(:type "string")
+                       :description (or args-desc
+                                        "Optional array of string arguments passed to the command."))
+                 (unless args-required (list :optional t)))
+         (list :name "cwd"
+               :type "string"
+               :optional t
+               :description (or cwd-desc
+                                "Optional subdirectory to run in (workspace-relative or workspace-rooted path; defaults to '.').")))
+   (when stdin
+     (list (list :name "stdin"
+                 :type "string"
+                 :optional t
+                 :description "Optional string to feed to standard input.")))))
+
+;;;###autoload
+(cl-defun macher-agent-sandbox-make-cli-function
+    (&key command allowed-subcommands default-subcommand
+          (subcommand-mode :auto) base-args validate-fn
+          (vfs t) resolve-dir-fn before-run-fn env
+          (timeout 120) max-output-chars (strip-ansi t) format-fn)
+  "Build an async `gptel-make-tool' `:function' for an allow-listed CLI tool.
+COMMAND is the executable name invoked directly without a shell.
+ALLOWED-SUBCOMMANDS is the list of permitted subcommands; when
+SUBCOMMAND-MODE is nil (or `:auto' with nil ALLOWED-SUBCOMMANDS), the
+returned function accepts `(callback &optional args cwd stdin)' instead
+of `(callback &optional subcommand args cwd stdin)'.  Optional
+DEFAULT-SUBCOMMAND supplies a fallback when subcommand is omitted.
+BASE-ARGS is a list of strings (or function of SUBCOMMAND and ARGS)
+placed before SUBCOMMAND and ARGS.  VALIDATE-FN is called as
+`(funcall VALIDATE-FN subcommand arg-list)' and returns an error string
+or nil.  When VFS is non-nil and
+`macher-agent-sandbox-hydrate-pipeline-function' is bound, execution
+runs inside a hydrated VFS copy; otherwise it runs in the workspace
+root.  RESOLVE-DIR-FN maps `(base-dir rel-cwd subcommand)' to a working
+directory.  BEFORE-RUN-FN runs as `(ws-root base-dir work-dir subcommand
+arg-list)' prior to process launch.  ENV is a list of `KEY=VALUE'
+strings or a function `(ws-root base-dir)'.  TIMEOUT, MAX-OUTPUT-CHARS,
+STRIP-ANSI, and FORMAT-FN customise process timeout, truncation, ANSI
+filtering, and result formatting."
+  (cl-check-type command string)
+  (let ((use-subcommand (if (eq subcommand-mode :auto)
+                            (not (null allowed-subcommands))
+                          (and subcommand-mode t))))
+    (lambda (callback &rest call-args)
+      (let* ((sub-raw (when use-subcommand (nth 0 call-args)))
+             (args-raw (nth (if use-subcommand 1 0) call-args))
+             (cwd-raw (nth (if use-subcommand 2 1) call-args))
+             (stdin-raw (nth (if use-subcommand 3 2) call-args))
+             (ctx (macher-agent-sandbox--resolve-cli-context))
+             (clean-sub (when use-subcommand
+                          (let ((s (if (stringp sub-raw) (string-trim sub-raw) "")))
+                            (if (and (string-empty-p s) (stringp default-subcommand))
+                                default-subcommand
+                              s))))
+             (norm-args (macher-agent-sandbox--normalize-cli-args args-raw))
+             (label (if (and use-subcommand clean-sub (not (string-empty-p clean-sub)))
+                        (format "%s %s" command clean-sub)
+                      command))
+             (eff-max-chars (or max-output-chars
+                                (bound-and-true-p macher-agent-max-tool-output-chars)
+                                24000)))
+        (cond
+         ((not (macher-agent-valid-context-p ctx))
+          (funcall callback "ERROR: No valid macher-agent workspace context found."))
+         ((not (executable-find command))
+          (funcall callback (format "ERROR: '%s' executable not found in PATH." command)))
+         ((and use-subcommand (string-empty-p clean-sub))
+          (funcall callback
+                   (format "ERROR: %s requires a subcommand. Permitted: %s"
+                           command (string-join allowed-subcommands ", "))))
+         ((and use-subcommand allowed-subcommands
+               (not (member clean-sub allowed-subcommands)))
+          (funcall callback
+                   (format "ERROR: %s subcommand '%s' is not permitted. Permitted: %s"
+                           command clean-sub
+                           (string-join allowed-subcommands ", "))))
+         ((eq norm-args 'invalid)
+          (funcall callback "ERROR: `args' must be an array/list of strings."))
+         ((and stdin-raw (not (stringp stdin-raw)))
+          (funcall callback "ERROR: `stdin' must be a string."))
+         ((when-let* ((err-msg (and (functionp validate-fn)
+                                    (funcall validate-fn clean-sub norm-args))))
+            (funcall callback (format "ERROR: %s" err-msg))
+            t))
+         (t
+          (let* ((ws-root (or (macher-agent-context-project-root ctx)
+                              default-directory))
+                 (cwd-res (if (and (stringp ws-root) (file-directory-p ws-root))
+                              (macher-agent-sandbox--normalize-cli-cwd ws-root cwd-raw)
+                            (cons nil "Workspace root directory is missing or invalid."))))
+            (if (null (car cwd-res))
+                (funcall callback (format "ERROR: %s" (cdr cwd-res)))
+              (let* ((rel-cwd (car cwd-res))
+                     (extra-base (cond
+                                  ((functionp base-args)
+                                   (funcall base-args clean-sub norm-args))
+                                  ((listp base-args) base-args)
+                                  (t nil)))
+                     (argv (append (list command)
+                                   extra-base
+                                   (when use-subcommand (list clean-sub))
+                                   norm-args))
+                     (run-in-base
+                      (lambda (base-dir done)
+                        (let ((work-dir
+                               (if (functionp resolve-dir-fn)
+                                   (funcall resolve-dir-fn base-dir rel-cwd clean-sub)
+                                 (let ((cand (file-name-as-directory
+                                              (expand-file-name rel-cwd base-dir))))
+                                   (when (file-directory-p cand) cand)))))
+                          (if (not (and (stringp work-dir) (file-directory-p work-dir)))
+                              (funcall done
+                                       (format "ERROR: Subdirectory '%s' does not exist in workspace."
+                                               rel-cwd))
+                            (condition-case prep-err
+                                (progn
+                                  (when (functionp before-run-fn)
+                                    (funcall before-run-fn ws-root base-dir work-dir
+                                             clean-sub norm-args))
+                                  (let ((env-list
+                                         (cond
+                                          ((functionp env) (funcall env ws-root base-dir))
+                                          ((listp env) (or env '("NO_COLOR=1")))
+                                          (t '("NO_COLOR=1")))))
+                                    (macher-agent-sandbox--spawn-cli-process
+                                     work-dir argv env-list stdin-raw timeout
+                                     strip-ansi eff-max-chars label format-fn done)))
+                              (error
+                               (funcall done
+                                        (format "ERROR: %s preparation failed: %s"
+                                                label (error-message-string prep-err))))))))))
+                (if (and vfs (functionp macher-agent-sandbox-hydrate-pipeline-function))
+                    (funcall macher-agent-sandbox-hydrate-pipeline-function
+                             ctx callback run-in-base)
+                  (funcall run-in-base
+                           (file-name-as-directory (file-truename (expand-file-name ws-root)))
+                           callback)))))))))))
 
 ;;;; Lifecycle & Core Hook Handlers
 
