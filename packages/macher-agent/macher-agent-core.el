@@ -248,16 +248,18 @@ Expected plist keys include `:line', `:offset', `:dedup-line',
 (defvar macher-agent-search-backend-function #'macher-agent-search-glob
   "Function variable used to dispatch conversation history searches.")
 
-(defcustom macher-agent-max-context-chars '((nil . 2000000))
-  "Alist mapping gptel model symbols to maximum allowed context characters."
-  :type '(alist :key-type symbol :value-type integer)
-  :group 'macher-agent)
+(defconst macher-agent-chars-per-token 4
+  "Naive character-per-token multiplier for context-window snip limits.")
+
+(defconst macher-agent-default-snip-chars 2000000
+  "Fallback snip character budget when a model lacks `:context-window'.")
 
 (defcustom macher-agent-context-compaction-ratio 0.25
-  "Fraction of `max-chars' reclaimed on a quantised truncation epoch.
-When a conversation exceeds `max-chars', truncation advances the event
-horizon until remaining history is at or below `(* max-chars (- 1.0 ratio))'
-so subsequent turns retain an identical prefix until the next epoch."
+  "Fraction of the derived snip character budget reclaimed on an epoch.
+When a conversation exceeds its derived character limit, truncation
+advances the event horizon until remaining history is at or below
+`(* max-chars (- 1.0 ratio))' so subsequent turns retain an identical
+prefix until the next epoch."
   :type 'number
   :group 'macher-agent)
 

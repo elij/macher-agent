@@ -124,7 +124,7 @@ Agents interact through point-to-point Agent-to-Agent (A2A) payloads and callbac
 
 ### Zero-Mem benchmarks (100,000 tokens)
 
-Memory recall beyond the `macher-agent-max-context-chars` boundary operates through the `search_conversation_history` tool, to provide a continuous memory. Subagents are also able to access the memory of the originating context using `search_parent_conversation_history`.
+Memory recall beyond the model's `:context-window` snip boundary operates through the `search_conversation_history` tool, to provide a continuous memory. Subagents are also able to access the memory of the originating context using `search_parent_conversation_history`.
 
 1,000 Traces
 

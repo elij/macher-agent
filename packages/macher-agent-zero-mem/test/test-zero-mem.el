@@ -118,11 +118,13 @@
   (it "MEM-03: indexes target-buf in vector storage before deleting transmission buffer region"
     (let* ((target-buf (generate-new-buffer "*test-mem-03-target*"))
            (tx-buf (generate-new-buffer "*test-mem-03-tx*"))
-           (macher-agent-max-context-chars '((nil . 80))))
+           (test-model (make-symbol "mem03-model")))
+      (put test-model :context-window 0.02)
       (unwind-protect
           (progn
             ;; Populate target buffer with history
             (with-current-buffer target-buf
+              (setq-local gptel-model test-model)
               (insert "---\n")
               (insert "Turn 1: Initial user prompt about database migrations\n")
               (let ((pt (point)))
@@ -339,27 +341,34 @@
                       (expect cb-live :to-match "No matches found")
                       (expect cb-live :not :to-match "LIVE_HORIZON_CANARY_8842")))))
 
-              ;; Pinned horizon keeps search_conversation_history injected even under larger max-chars
-              (let* ((macher-agent-max-context-chars '((nil . 100000)))
+              ;; Pinned horizon keeps search_conversation_history injected even under larger window
+              (let* ((large-model (make-symbol "mem06-large-model"))
+                     (_ (put large-model :context-window 25))
                      (state (make-macher-agent-transmission-state
                              :target-buffer orig-buf
+                             :model large-model
                              :tools nil))
                      (out-state (macher-agent-zero-mem--pipe-inject-tool state))
                      (injected (car (macher-agent-transmission-state-tools out-state))))
                 (expect (macher-agent-tool-valid-p injected) :to-be-truthy)
                 (expect (gptel-tool-name injected) :to-equal "search_conversation_history"))
 
-              ;; Exercise search_parent_conversation_history :function (sync)
+              ;; Exercise search_parent_conversation_history :function (async)
+              (expect (gptel-tool-async parent-tool) :to-be t)
               (with-current-buffer child-buf
                 (macher-agent-push-routing "task-mem-06" (buffer-name orig-buf) t)
-                (let ((parent-res (funcall (gptel-tool-function parent-tool)
-                                           "telemetry beacon" 3)))
+                (let ((parent-res nil))
+                  (funcall (gptel-tool-function parent-tool)
+                           (lambda (r) (setq parent-res r))
+                           "telemetry beacon" 3)
                   (expect parent-res :to-match "Alpha telemetry beacon 9001")))
 
-              ;; Orphan buffer without parent returns error string
+              ;; Orphan buffer without parent returns error string via callback
               (with-current-buffer orphan-buf
-                (let ((err-res (funcall (gptel-tool-function parent-tool)
-                                        "telemetry beacon" 3)))
+                (let ((err-res nil))
+                  (funcall (gptel-tool-function parent-tool)
+                           (lambda (r) (setq err-res r))
+                           "telemetry beacon" 3)
                   (expect err-res :to-match "ERROR: Parent conversation buffer not available")))))
         (when (buffer-live-p orig-buf) (kill-buffer orig-buf))
         (when (buffer-live-p other-buf) (kill-buffer other-buf))
@@ -373,7 +382,10 @@
     (let* ((orig-buf (generate-new-buffer "*test-mem-07-orig*"))
            (shadow-buf (generate-new-buffer "*test-mem-07-shadow*"))
            (tx-buf (generate-new-buffer "*test-mem-07-tx*"))
-           (macher-agent-max-context-chars '((nil . 60))))
+           (test-model (make-symbol "mem07-model")))
+      (put test-model :context-window 0.015)
+      (with-current-buffer orig-buf
+        (setq-local gptel-model test-model))
       (unwind-protect
           (progn
             ;; Populate shadow source buffer with early and recent turns
@@ -445,6 +457,7 @@
               (unwind-protect
                   (progn
                     (with-current-buffer fallback-buf
+                      (setq-local gptel-model test-model)
                       (insert "Turn 1: Early context about Saturn rings and Cassini division\n")
                       (let ((pt (point)))
                         (insert "Turn 2: Detailed analysis of Saturn ring particles\n")
@@ -558,9 +571,11 @@
   ;; --------------------------------------------------------------------------
   (it "MEM-10: preserves live buffer text and injects historical_context when tx-buf equals target-buf"
     (let ((live-buf (generate-new-buffer "*test-mem-10-live*"))
-          (macher-agent-max-context-chars '((nil . 90))))
+          (test-model (make-symbol "mem10-model")))
+      (put test-model :context-window 0.022)
       (unwind-protect
           (with-current-buffer live-buf
+            (setq-local gptel-model test-model)
             (insert "Turn 1: Early discussion of Hyperion telemetry calibrator specs\n")
             (let ((pt (point)))
               (insert "Turn 2: Hyperion telemetry calibrator uses phase offset 19\n")
@@ -693,12 +708,14 @@
   (it "MEM-12: injects search_conversation_history once on context overflow alongside tool block deduplication"
     (with-temp-buffer
       (let* ((orig-buf (current-buffer))
-             (macher-agent-max-context-chars '((nil . 50)))
+             (test-model (make-symbol "mem12-model"))
              (macher-agent-max-duplicate-tools 2)
              (other-tool (gptel-make-tool :name "other_tool" :description "Other"))
              (block "```tool (:name \"read_file\" :args (\"main.rs\"))\nfn main() {}\n```\n"))
+        (put test-model :context-window 0.0125)
+        (setq-local gptel-model test-model)
         (macher-agent-zero-mem-install)
-        ;; Insert 4 identical tool result blocks with gptel property (exceeding max-chars 50)
+        ;; Insert 4 identical tool result blocks with gptel property (exceeding derived snip budget)
         (insert "User initial request\n")
         (dotimes (_ 4)
           (let ((start (point)))

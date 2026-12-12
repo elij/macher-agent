@@ -652,7 +652,104 @@
             (expect content :not :to-match "macher-agent-zero-mem")
             (expect content :not :to-match "macher-agent-vfs")
             (when (string= (file-name-nondirectory script) "ptc_execution.el")
-              (expect content :not :to-match "ptc-function"))))))))
+              (expect content :not :to-match "ptc-function")))))))
+  (it "SBX-CLI-01: enforces subcommand allow-list, default-subcommand, cwd bounds, and stdin via make-cli-function"
+    (let* ((tmp-ws (make-temp-file "sbx-cli-ws-" t))
+           (sub-dir (expand-file-name "sub" tmp-ws))
+           (ctx (macher-agent-make-context :project-root tmp-ws)))
+      (unwind-protect
+          (with-temp-buffer
+            (make-directory sub-dir t)
+            (setq-local macher-agent-persistent-context ctx)
+            (let* ((fn (macher-agent-sandbox-make-cli-function
+                        :command "sh"
+                        :allowed-subcommands '("-c")
+                        :vfs nil
+                        :validate-fn (lambda (_sub args)
+                                       (when (cl-some (lambda (a) (string-match-p "FORBIDDEN" a)) args)
+                                         "Forbidden token in args."))))
+                   (run-sync
+                    (lambda (&rest args)
+                      (let ((res nil) (t0 (float-time)))
+                        (apply fn (lambda (r) (setq res r)) args)
+                        (while (and (null res) (< (- (float-time) t0) 5))
+                          (sleep-for 0.02))
+                        res))))
+              ;; Disallowed subcommand rejected
+              (expect (funcall run-sync "-x" ["echo hi"])
+                      :to-match "subcommand '-x' is not permitted")
+              ;; Missing subcommand rejected
+              (expect (funcall run-sync "" ["echo hi"])
+                      :to-match "requires a subcommand")
+              ;; Custom validate-fn rejects bad args
+              (expect (funcall run-sync "-c" ["echo FORBIDDEN"])
+                      :to-match "Forbidden token")
+              ;; Path traversal cwd rejected
+              (expect (funcall run-sync "-c" ["pwd"] "../etc")
+                      :to-match "Invalid workspace-relative cwd")
+              ;; Outside-workspace absolute cwd rejected
+              (expect (funcall run-sync "-c" ["pwd"] "/etc")
+                      :to-match "outside the workspace root")
+              ;; Workspace-rooted absolute cwd accepted and normalised
+              (expect (funcall run-sync "-c" ["pwd"] sub-dir)
+                      :to-match (regexp-quote (file-truename sub-dir)))
+              ;; Stdin forwarded and closed with EOF
+              (expect (funcall run-sync "-c" ["cat"] "." "hello-from-stdin")
+                      :to-match "hello-from-stdin")
+              ;; Hydrated pipeline delegation when macher-agent-sandbox-hydrate-pipeline-function is set
+              (let* ((hydrated-used nil)
+                     (macher-agent-sandbox-hydrate-pipeline-function
+                      (lambda (_ctx resolve body-fn)
+                        (setq hydrated-used t)
+                        (funcall body-fn (file-name-as-directory (file-truename tmp-ws)) resolve)))
+                     (vfs-fn (macher-agent-sandbox-make-cli-function
+                              :command "sh"
+                              :allowed-subcommands '("-c")
+                              :default-subcommand "-c"
+                              :vfs t))
+                     (res nil)
+                     (t0 (float-time)))
+                (funcall vfs-fn (lambda (r) (setq res r)) nil ["echo ok-vfs"])
+                (while (and (null res) (< (- (float-time) t0) 5))
+                  (sleep-for 0.02))
+                (expect hydrated-used :to-be t)
+                (expect res :to-match "SUCCESS: sh -c")
+                (expect res :to-match "ok-vfs"))))
+        (when (file-directory-p tmp-ws)
+          (delete-directory tmp-ws t)))))
+
+  (it "SBX-CLI-02: dispatches make-cli-function tools directly inside PTC without ptc-function boilerplate"
+    (let* ((tmp-ws (make-temp-file "sbx-cli-ptc-" t))
+           (ctx (macher-agent-make-context :project-root tmp-ws))
+           (echo-tool (gptel-make-tool
+                       :name "cli_echo"
+                       :description "Test CLI tool."
+                       :category "execution"
+                       :args (macher-agent-sandbox-cli-args :no-subcommand t :args-required t)
+                       :async t
+                       :function (macher-agent-sandbox-make-cli-function
+                                  :command "printf"
+                                  :subcommand-mode nil
+                                  :vfs nil))))
+      (unwind-protect
+          (with-temp-buffer
+            (setq-local macher-agent-persistent-context ctx)
+            (let ((out nil) (err nil) (t0 (float-time)))
+              (macher-agent-sandbox-execute-ptc-script
+               "(cli-echo [\"%s:%s\" \"alpha\" \"beta\"])"
+               ctx (current-buffer)
+               (lambda (v) (setq out v))
+               (lambda (e) (setq err e))
+               '("cli_echo")
+               (list echo-tool))
+              (while (and (null out) (null err) (< (- (float-time) t0) 5))
+                (sleep-for 0.02))
+              (expect err :to-be nil)
+              (expect out :to-match "SUCCESS: printf")
+              (expect out :to-match "alpha:beta")))
+        (when (file-directory-p tmp-ws)
+          (delete-directory tmp-ws t)))))
+)
 
 (provide 'test-sandbox)
 ;;; test-sandbox.el ends here

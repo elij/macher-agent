@@ -312,6 +312,652 @@
           (macher-agent-test-wait-until (lambda () (or res-mixed err-mixed)) 5.0)
           (expect err-mixed :to-be nil)
           (expect res-mixed :to-equal 180)))))
+
+  ;; --------------------------------------------------------------------------
+  ;; PTC-09: Global macher-ptc-only strips tools and injects discovery directive
+  ;; --------------------------------------------------------------------------
+  (it "PTC-09: macher-ptc-only strips enabled and auto-injected tools leaving only ptc_execution"
+    (macher-agent-test-with-git-workspace (_root ctx owner-buf)
+      (let* ((read-tool (gptel-make-tool
+                         :name "ptc09_read"
+                         :description "Read a workspace item"
+                         :category "perception"
+                         :args '((:name "path" :type "string" :description "Target path"))
+                         :function (lambda (path) (format "READ:%s" path))))
+             (write-tool (gptel-make-tool
+                          :name "ptc09_write"
+                          :description "Write a workspace item"
+                          :category "execution"
+                          :args '((:name "path" :type "string" :description "Target path")
+                                  (:name "body" :type "string" :description "Content"))
+                          :function (lambda (path body) (format "WROTE:%s:%s" path body))))
+             (macher-ptc-only t))
+        (with-current-buffer owner-buf
+          (setq-local gptel-tools (list read-tool write-tool))
+          ;; Simulate active subagent route so auto-enable injects submit_task_result
+          (setq-local macher-agent-current-task-id "task-ptc09")
+          (let* ((tx-state (macher-agent--compile-transmission-payload owner-buf nil nil nil ctx))
+                 (tx-tools (macher-agent-transmission-state-tools tx-state))
+                 (tx-tool-names (mapcar #'macher-agent-canonical-tool-name tx-tools))
+                 (compiled (macher-agent-transmission-state-compiled-prompt tx-state))
+                 (sb-plugin (plist-get (macher-agent-transmission-state-plugins tx-state) :sandbox))
+                 (prims (plist-get sb-plugin :ptc-primitives))
+                 (ptc-tools (plist-get sb-plugin :ptc-tools)))
+            ;; Only ptc_execution is declared in transmission tools
+            (expect tx-tool-names :to-equal '("ptc_execution"))
+            ;; Buffer-local gptel-tools was NOT mutated/wiped
+            (expect (mapcar #'gptel-tool-name gptel-tools)
+                    :to-equal '("ptc09_read" "ptc09_write"))
+            ;; Allow list contains buffer tools AND auto-injected submit_task_result
+            (expect (member "ptc09_read" prims) :to-be-truthy)
+            (expect (member "ptc09_write" prims) :to-be-truthy)
+            (expect (member "submit_task_result" prims) :to-be-truthy)
+            (expect (member "ptc_execution" prims) :to-be nil)
+            (expect (length ptc-tools) :to-equal 3)
+            ;; Compiled directive mentions discovery functions and submit_task_result core directive
+            ;; but does NOT embed individual tool defun schemas
+            (expect compiled :to-match "PTC-ONLY EXECUTION MODE")
+            (expect compiled :to-match "list-ptc-tools")
+            (expect compiled :to-match "describe-ptc-tool")
+            (expect compiled :to-match "submit_task_result")
+            (expect compiled :not :to-match "defun ptc09-read")
+            (expect compiled :not :to-match "defun ptc09-write"))))))
+
+  ;; --------------------------------------------------------------------------
+  ;; PTC-10: Sandbox discovery and strict allow-list enforcement in PTC-only mode
+  ;; --------------------------------------------------------------------------
+  (it "PTC-10: discovers and executes only allow-listed tools under macher-ptc-only"
+    (macher-agent-test-with-git-workspace (_root ctx owner-buf)
+      (let* ((allowed-tool (gptel-make-tool
+                            :name "ptc10_echo"
+                            :description "Echo an input string"
+                            :category "execution"
+                            :args '((:name "text" :type "string" :description "Text to echo"))
+                            :function (lambda (text) (format "ECHO:%s" text))))
+             (blocked-tool (gptel-make-tool
+                            :name "ptc10_secret"
+                            :description "Secret forbidden tool"
+                            :category "execution"
+                            :args nil
+                            :function (lambda () "SECRET")))
+             (ptc-tool (macher-agent-resolve-tool "ptc_execution" nil nil ctx))
+             (fsm (gptel-make-fsm :info (list :tools (list ptc-tool)
+                                              :buffer owner-buf
+                                              :ptc-primitives '("ptc10_echo")
+                                              :ptc-tools (list allowed-tool))))
+             (macher-ptc-only t)
+             (macher-agent-active-fsm fsm)
+             (list-res nil)
+             (desc-res nil)
+             (exec-res nil)
+             (deny-err nil))
+        (unwind-protect
+            (progn
+              (puthash "ptc10_secret" blocked-tool macher-agent-tools-registry)
+              (with-current-buffer owner-buf
+                (setq-local gptel-tools (list allowed-tool))
+                (setq-local gptel-pre-tool-call-functions (list #'macher-agent-enforce-tool-scope))
+
+                ;; 1. list-ptc-tools shows only ptc10-echo, never ptc10-secret
+                (macher-agent-sandbox-execute-ptc-script
+                 "(list-ptc-tools)" ctx owner-buf
+                 (lambda (r) (setq list-res r)) #'ignore
+                 '("ptc10_echo") (list allowed-tool))
+                (expect list-res :to-match "ptc10-echo")
+                (expect list-res :not :to-match "ptc10-secret")
+
+                ;; 2. describe-ptc-tool describes allowed tool and rejects non-enabled tool
+                (macher-agent-sandbox-execute-ptc-script
+                 "(list (describe-ptc-tool \"ptc10-echo\") (describe-ptc-tool \"ptc10-secret\"))"
+                 ctx owner-buf
+                 (lambda (r) (setq desc-res r)) #'ignore
+                 '("ptc10_echo") (list allowed-tool))
+                (expect (car desc-res) :to-match "defun ptc10-echo")
+                (expect (car desc-res) :to-match "Text to echo")
+                (expect (cadr desc-res) :to-match "not enabled in this sandbox")
+
+                ;; 3. Calling allow-listed tool succeeds even with enforce-tool-scope active
+                (macher-agent-sandbox-execute-ptc-script
+                 "(ptc10-echo \"hello\")" ctx owner-buf
+                 (lambda (r) (setq exec-res r)) #'ignore
+                 '("ptc10_echo") (list allowed-tool))
+                (expect exec-res :to-equal "ECHO:hello")
+
+                ;; 4. Calling non-allow-listed tool fails inside sandbox
+                (macher-agent-sandbox-execute-ptc-script
+                 "(ptc10-secret)" ctx owner-buf
+                 (lambda (_r) (error "Should not succeed"))
+                 (lambda (e) (setq deny-err e))
+                 '("ptc10_echo") (list allowed-tool))
+                (expect (plist-get deny-err :status) :to-equal 'error)
+                (expect (plist-get deny-err :error) :to-match "Void or forbidden function")))
+          (remhash "ptc10_secret" macher-agent-tools-registry)))))
+
+  ;; --------------------------------------------------------------------------
+  ;; PTC-11: Subagent submit_task_result works inside ptc_execution in PTC-only mode
+  ;; --------------------------------------------------------------------------
+  (it "PTC-11: allows subagent submit_task_result inside ptc_execution under macher-ptc-only"
+    (macher-agent-test-with-git-workspace (_root ctx owner-buf)
+      (let* ((macher-ptc-only t)
+             (delivered nil)
+             (ptc-res nil)
+             (ptc-err nil))
+        (with-current-buffer owner-buf
+          (setq-local macher-agent-current-task-id "task-ptc11")
+          (setq-local gptel-tools nil)
+          ;; Compile transmission: auto-enables submit_task_result, then PTC-only moves it into sandbox
+          (let* ((tx-state (macher-agent--compile-transmission-payload owner-buf nil nil nil ctx))
+                 (sb (plist-get (macher-agent-transmission-state-plugins tx-state) :sandbox))
+                 (prims (plist-get sb :ptc-primitives))
+                 (ptc-tools (plist-get sb :ptc-tools)))
+            (expect (mapcar #'macher-agent-canonical-tool-name
+                            (macher-agent-transmission-state-tools tx-state))
+                    :to-equal '("ptc_execution"))
+            (cl-letf (((symbol-function 'macher-agent-deliver-staged-submission)
+                       (lambda (_buf &optional _force)
+                         (setq delivered macher-agent-task-result))))
+              (macher-agent-sandbox-execute-ptc-script
+               "(submit-task-result \"subagent-done\")"
+               ctx owner-buf
+               (lambda (r) (setq ptc-res r))
+               (lambda (e) (setq ptc-err e))
+               prims ptc-tools))
+            (expect ptc-err :to-be nil)
+            (expect ptc-res :to-match "SUCCESS")
+            (expect delivered :to-equal "subagent-done"))))))
+
+  ;; --------------------------------------------------------------------------
+  ;; PTC-12: Cooperative async yielding, CPU timeout, and once-only callbacks
+  ;; --------------------------------------------------------------------------
+  (it "PTC-12: yields cooperatively to Emacs timers, enforces CPU budget, and fires callbacks once"
+    (macher-agent-test-with-git-workspace (_root ctx owner-buf)
+      (with-current-buffer owner-buf
+        ;; 1. Deferred async execution yields to concurrent Emacs timers
+        (let ((macher-agent-sandbox--force-async-yield t)
+              (macher-agent-sandbox-time-slice-seconds 0.002)
+              (timer-ran nil)
+              (res nil)
+              (err nil))
+          (macher-agent-sandbox-execute-ptc-script
+           "(let ((i 0) (acc 0)) (while (< i 3000) (setq acc (+ acc i) i (1+ i))) acc)"
+           ctx owner-buf
+           (lambda (r) (setq res r))
+           (lambda (e) (setq err e)))
+          ;; Must NOT have completed synchronously before returning control
+          (expect res :to-be nil)
+          (run-at-time 0 nil (lambda () (setq timer-ran t)))
+          (macher-agent-test-wait-until (lambda () (or res err)) 5.0)
+          (expect err :to-be nil)
+          (expect res :to-equal 4498500)
+          (expect timer-ran :to-be t))
+
+        ;; 2. Infinite loop terminates cleanly on CPU budget with single error callback
+        (let ((macher-agent-sandbox--force-async-yield t)
+              (macher-agent-sandbox-time-slice-seconds 0.005)
+              (macher-agent-sandbox-max-cpu-seconds 0.05)
+              (err-count 0)
+              (last-err nil))
+          (macher-agent-sandbox-execute-ptc-script
+           "(while t nil)"
+           ctx owner-buf
+           #'ignore
+           (lambda (e) (setq err-count (1+ err-count) last-err e)))
+          (macher-agent-test-wait-until (lambda () (> err-count 0)) 5.0)
+          (sleep-for 0.03)
+          (expect err-count :to-equal 1)
+          (expect (plist-get last-err :error) :to-match "maximum CPU execution time"))
+
+        ;; 3. Missing tool fires on-error exactly once (no duplicate FSM callbacks)
+        (let ((err-count 0)
+              (last-err nil))
+          (macher-agent-sandbox-execute-ptc-script
+           "(ghost-missing-tool 123)"
+           ctx owner-buf
+           #'ignore
+           (lambda (e) (setq err-count (1+ err-count) last-err e))
+           '(ghost-missing-tool))
+          (expect err-count :to-equal 1)
+          (expect (plist-get last-err :error) :to-match "not accessible")))))
+
+  ;; --------------------------------------------------------------------------
+  ;; PTC-13: Callback-taking ptc-function tools dispatch via async gptel-tool-function
+  ;; --------------------------------------------------------------------------
+  (it "PTC-13: dispatches callback-taking ptc-function tools asynchronously with padded args"
+    (macher-agent-test-with-git-workspace (_root ctx owner-buf)
+      (let* ((seen-args nil)
+             (tool-sym 'macher-agent-ptc13-cb-tool)
+             (cb-tool (gptel-make-tool
+                       :name "ptc13_cb_tool"
+                       :description "Async tool whose ptc-function accepts callback"
+                       :category "execution"
+                       :async t
+                       :args '((:name "buf" :type "string")
+                               (:name "cmd" :type "string" :optional t)
+                               (:name "timeout" :type "number" :optional t))
+                       :function (lambda (callback buf cmd timeout)
+                                   (setq seen-args (list buf cmd timeout))
+                                   (run-at-time 0.01 nil
+                                                (lambda ()
+                                                  (funcall callback (format "ok:%s:%s:%s" buf cmd timeout))))))))
+        (put tool-sym 'ptc-function
+             (lambda (buf &optional cmd _context _root timeout callback)
+               (if (functionp callback)
+                   (funcall callback (format "direct:%s:%s:%s" buf cmd timeout))
+                 (error "Should not take blocking fallback without callback"))))
+        (unwind-protect
+            (with-current-buffer owner-buf
+              (let ((res nil)
+                    (err nil))
+                (macher-agent-sandbox-execute-ptc-script
+                 "(ptc13-cb-tool \"*eshell*\" \"ls\")"
+                 ctx owner-buf
+                 (lambda (r) (setq res r))
+                 (lambda (e) (setq err e))
+                 '("ptc13_cb_tool") (list cb-tool))
+                (macher-agent-test-wait-until (lambda () (or res err)) 5.0)
+                (expect err :to-be nil)
+                (expect seen-args :to-equal '("*eshell*" "ls" nil))
+                (expect res :to-equal "ok:*eshell*:ls:nil")))
+          (cl-remprop tool-sym 'ptc-function)))))
+
+  ;; --------------------------------------------------------------------------
+  ;; PTC-14: describe-ptc-tool honours array :items and integer schema types
+  ;; --------------------------------------------------------------------------
+  (it "PTC-14: formats integer arrays, scalar integers, and nested array item types accurately"
+    (macher-agent-test-with-git-workspace (_root ctx owner-buf)
+      (let* ((typed-tool
+              (gptel-make-tool
+               :name "ptc14_typed"
+               :description "Typed test tool."
+               :args '((:name "turn_ids" :type "array" :optional t :items (:type "integer")
+                              :description "Integer turn IDs")
+                       (:name "tags" :type "array" :optional t :items (:type "string")
+                              :description "String tags")
+                       (:name "limit" :type "integer" :optional t :description "Max items")
+                       (:name "items" :type "array" :optional t
+                              :items (:type "object"
+                                            :properties (:nums (:type "array" :items (:type "integer"))
+                                                               :count (:type "integer")))))
+               :function (lambda (&rest _args) "ok")))
+             (desc-res nil))
+        (with-current-buffer owner-buf
+          (macher-agent-sandbox-execute-ptc-script
+           "(describe-ptc-tool \"ptc14-typed\")"
+           ctx owner-buf
+           (lambda (r) (setq desc-res r)) #'ignore
+           '("ptc14_typed") (list typed-tool))
+          (expect desc-res :to-match "(or null (vector integer))")
+          (expect desc-res :to-match "(or null (vector string))")
+          (expect desc-res :to-match "(declare (type (function ((or null (vector integer)) (or null (vector string)) integer (vector ptc14-typed-items)) string)))")
+          (expect desc-res :to-match ":nums (or null (vector integer))")
+          (expect desc-res :to-match ":count integer")))))
+
+  ;; --------------------------------------------------------------------------
+  ;; PTC-15: gptel-abort cancels a cooperatively yielding PTC loop
+  ;; --------------------------------------------------------------------------
+  (it "PTC-15: gptel-abort cancels a yielding ptc_execution loop and transitions FSM to ABRT"
+    (macher-agent-test-with-git-workspace (_root ctx owner-buf)
+      (let* ((macher-agent-sandbox--force-async-yield t)
+             (macher-agent-sandbox-time-slice-seconds 0.001)
+             (aborted-cb nil)
+             (abrt-handler-ran nil)
+             (tool-cb-called nil)
+             (fsm (gptel-make-fsm
+                   :state 'TOOL
+                   :info (list :buffer owner-buf
+                               :callback (lambda (resp _info)
+                                           (when (eq resp 'abort)
+                                             (setq aborted-cb t))))
+                   :handlers (list (cons 'ABRT
+                                         (list (lambda (_f) (setq abrt-handler-ran t)))))))
+             (macher-agent-active-fsm fsm)
+             (ptc-fn (gptel-tool-function macher-agent-ptc-execution-tool)))
+        (unwind-protect
+            (with-current-buffer owner-buf
+              (funcall ptc-fn
+                       (lambda (_res) (setq tool-cb-called t))
+                       "(let ((i 0)) (while (< i 500000) (setq i (1+ i))) i)")
+              (expect (cl-find-if (lambda (e) (eq (cadr e) fsm)) gptel--request-alist)
+                      :not :to-be nil)
+              (gptel-abort owner-buf)
+              (expect aborted-cb :to-be t)
+              (expect abrt-handler-ran :to-be t)
+              (expect (gptel-fsm-state fsm) :to-be 'ABRT)
+              (expect (cl-find-if (lambda (e) (eq (cadr e) fsm)) gptel--request-alist)
+                      :to-be nil)
+              (expect (gethash fsm macher-agent--active-abort-handlers) :to-be nil)
+              (accept-process-output nil 0.05)
+              (expect tool-cb-called :to-be nil))
+          (setq gptel--request-alist
+                (cl-remove-if (lambda (e) (eq (cadr e) fsm)) gptel--request-alist))
+          (remhash fsm macher-agent--active-abort-handlers)))))
+
+  ;; --------------------------------------------------------------------------
+  ;; PTC-16: gptel-abort during an in-flight async child tool ignores late callback
+  ;; --------------------------------------------------------------------------
+  (it "PTC-16: gptel-abort cancels PTC awaiting an async tool and ignores late tool result"
+    (macher-agent-test-with-git-workspace (_root ctx owner-buf)
+      (let* ((saved-cb nil)
+             (tool-cb-called nil)
+             (slow-tool (gptel-make-tool
+                         :name "ptc16_slow_tool"
+                         :description "Slow async tool."
+                         :async t
+                         :args nil
+                         :function (lambda (cb) (setq saved-cb cb))))
+             (fsm (gptel-make-fsm
+                   :state 'TOOL
+                   :info (list :buffer owner-buf
+                               :ptc-primitives '("ptc16_slow_tool")
+                               :ptc-tools (list slow-tool)
+                               :callback #'ignore)
+                   :handlers (list (cons 'ABRT (list #'ignore)))))
+             (macher-agent-active-fsm fsm)
+             (ptc-fn (gptel-tool-function macher-agent-ptc-execution-tool)))
+        (unwind-protect
+            (with-current-buffer owner-buf
+              (funcall ptc-fn
+                       (lambda (_res) (setq tool-cb-called t))
+                       "(ptc16-slow-tool)")
+              (expect (functionp saved-cb) :to-be t)
+              (let ((buf-before-abort (buffer-string)))
+                (gptel-abort owner-buf)
+                (expect (gptel-fsm-state fsm) :to-be 'ABRT)
+                (expect (cl-find-if (lambda (e) (eq (cadr e) fsm)) gptel--request-alist)
+                        :to-be nil)
+                ;; Simulate late async child tool completion after abort
+                (funcall saved-cb "late-result-payload")
+                (accept-process-output nil 0.05)
+                (expect tool-cb-called :to-be nil)
+                (expect (buffer-string) :to-equal buf-before-abort)))
+          (setq gptel--request-alist
+                (cl-remove-if (lambda (e) (eq (cadr e) fsm)) gptel--request-alist))
+          (remhash fsm macher-agent--active-abort-handlers)))))
+
+  ;; --------------------------------------------------------------------------
+  ;; PTC-17: Normal completion unregisters; one gptel-abort stops parallel PTC calls
+  ;; --------------------------------------------------------------------------
+  (it "PTC-17: cleans up on normal completion and cancels parallel ptc_execution calls together"
+    (macher-agent-test-with-git-workspace (_root ctx owner-buf)
+      (let* ((fsm-ok (gptel-make-fsm
+                      :state 'TOOL
+                      :info (list :buffer owner-buf :callback #'ignore)
+                      :handlers (list (cons 'ABRT (list #'ignore)))))
+             (ok-result nil)
+             (ptc-fn (gptel-tool-function macher-agent-ptc-execution-tool)))
+        (with-current-buffer owner-buf
+          (let ((macher-agent-active-fsm fsm-ok))
+            (funcall ptc-fn (lambda (r) (setq ok-result r)) "(+ 20 22)")))
+        (expect ok-result :to-equal "42")
+        (expect (cl-find-if (lambda (e) (eq (cadr e) fsm-ok)) gptel--request-alist)
+                :to-be nil)
+        (expect (gethash fsm-ok macher-agent--active-abort-handlers) :to-be nil))
+      (let* ((saved-cbs nil)
+             (delivered-count 0)
+             (hold-tool (gptel-make-tool
+                         :name "ptc17_hold"
+                         :description "Hold async tool."
+                         :async t
+                         :args nil
+                         :function (lambda (cb) (push cb saved-cbs))))
+             (fsm-par (gptel-make-fsm
+                       :state 'TOOL
+                       :info (list :buffer owner-buf
+                                   :ptc-primitives '("ptc17_hold")
+                                   :ptc-tools (list hold-tool)
+                                   :callback #'ignore)
+                       :handlers (list (cons 'ABRT (list #'ignore)))))
+             (macher-agent-active-fsm fsm-par)
+             (ptc-fn (gptel-tool-function macher-agent-ptc-execution-tool)))
+        (unwind-protect
+            (with-current-buffer owner-buf
+              (funcall ptc-fn (lambda (_r) (setq delivered-count (1+ delivered-count))) "(ptc17-hold)")
+              (funcall ptc-fn (lambda (_r) (setq delivered-count (1+ delivered-count))) "(ptc17-hold)")
+              (expect (length saved-cbs) :to-equal 2)
+              (gptel-abort owner-buf)
+              (expect (gptel-fsm-state fsm-par) :to-be 'ABRT)
+              (dolist (cb saved-cbs) (funcall cb "late"))
+              (accept-process-output nil 0.05)
+              (expect delivered-count :to-equal 0)
+              (expect (gethash fsm-par macher-agent--active-abort-handlers) :to-be nil))
+          (setq gptel--request-alist
+                (cl-remove-if (lambda (e) (eq (cadr e) fsm-par)) gptel--request-alist))
+          (remhash fsm-par macher-agent--active-abort-handlers)))))
+
+  ;; --------------------------------------------------------------------------
+  ;; PTC-18: Buffer-local bypass executes full host Emacs Lisp without PTC tools
+  ;; --------------------------------------------------------------------------
+  (it "PTC-18: macher-agent-sandbox-bypass executes native host Emacs Lisp and discovery builtins"
+    (macher-agent-test-with-git-workspace (root ctx owner-buf)
+      (let* ((sample-tool (gptel-make-tool
+                           :name "ptc18_sample"
+                           :description "Sample tool for discovery."
+                           :args '((:name "x" :type "string" :description "Input."))
+                           :function (lambda (x) x)))
+             (res nil)
+             (err nil)
+             (disc-res nil)
+             (err-caught nil))
+        (with-current-buffer owner-buf
+          (setq-local macher-agent-sandbox-bypass t)
+          (setq-local ptc18-local-secret "buffer-secret-value")
+          (macher-agent-sandbox-execute-ptc-script
+           (format "(list (buffer-name (current-buffer))
+                          ptc18-local-secret
+                          (file-directory-p %S)
+                          (with-temp-buffer (insert \"native-tmp\") (buffer-string))
+                          (let ((default-directory %S)) default-directory))"
+                   root root)
+           ctx owner-buf
+           (lambda (r) (setq res r))
+           (lambda (e) (setq err e))
+           nil (list sample-tool))
+          (expect err :to-be nil)
+          (expect res :to-equal
+                  (list (buffer-name owner-buf)
+                        "buffer-secret-value"
+                        t
+                        "native-tmp"
+                        root))
+          ;; Discovery builtins remain callable inside bypassed scripts
+          (macher-agent-sandbox-execute-ptc-script
+           "(list (list-ptc-tools) (describe-ptc-tool \"ptc18-sample\"))"
+           ctx owner-buf
+           (lambda (r) (setq disc-res r))
+           (lambda (e) (setq err e))
+           '("ptc18_sample") (list sample-tool))
+          (expect err :to-be nil)
+          (expect (car disc-res) :to-match "ptc18-sample")
+          (expect (cadr disc-res) :to-match "Sample tool for discovery")
+          ;; Runtime errors report cleanly via on-error
+          (macher-agent-sandbox-execute-ptc-script
+           "(error \"bypass-boom\")"
+           ctx owner-buf
+           (lambda (_s) (setq res 'unexpected))
+           (lambda (e) (setq err-caught e))
+           nil nil)
+          (expect (plist-get err-caught :error) :to-match "bypass-boom")))))
+
+  ;; --------------------------------------------------------------------------
+  ;; PTC-19: Buffer-local bypass composes sync/async PTC tools with host Lisp
+  ;; --------------------------------------------------------------------------
+  (it "PTC-19: macher-agent-sandbox-bypass supports sync/async PTC tools, macros, closures, and yielding"
+    (macher-agent-test-with-git-workspace (root ctx owner-buf)
+      (let* ((sync-tool (gptel-make-tool
+                         :name "ptc19_sync_tag"
+                         :description "Tag text synchronously."
+                         :args '((:name "text" :type "string" :description "Text."))
+                         :function (lambda (text) (format "[%s]" text))))
+             (async-tool (gptel-make-tool
+                          :name "ptc19_async_fetch"
+                          :description "Fetch text asynchronously."
+                          :async t
+                          :args '((:name "key" :type "string" :description "Key."))
+                          :function (lambda (cb key)
+                                      (run-at-time 0.01 nil
+                                                   (lambda ()
+                                                     (funcall cb (upcase key)))))))
+             (tools (list sync-tool async-tool))
+             (prims '("ptc19_sync_tag" "ptc19_async_fetch")))
+        (with-current-buffer owner-buf
+          (setq-local macher-agent-sandbox-bypass t)
+          (let ((res nil) (err nil))
+            (macher-agent-sandbox-execute-ptc-script
+             (format "(let* ((a (ptc19-sync-tag \"alpha\"))
+                            (b (ptc19-async-fetch \"beta\"))
+                            (c (with-temp-buffer
+                                 (insert a \":\" b)
+                                 (buffer-string)))
+                            (d (with-temp-buffer
+                                 (insert (ptc19-async-fetch \"inner\"))
+                                 (buffer-string))))
+                        (list c d (file-directory-p %S) (buffer-name (current-buffer))))"
+                     root)
+             ctx owner-buf
+             (lambda (r) (setq res r))
+             (lambda (e) (setq err e))
+             prims tools)
+            (let ((deadline (+ (float-time) 2.0)))
+              (while (and (null res) (null err) (< (float-time) deadline))
+                (accept-process-output nil 0.02)))
+            (expect err :to-be nil)
+            (expect res :to-equal
+                    (list "[alpha]:BETA" "INNER" t (buffer-name owner-buf))))
+          ;; Higher-order closures, mapcar, and cl-loop calling PTC tools in bypass mode
+          (let ((res nil) (err nil))
+            (macher-agent-sandbox-execute-ptc-script
+             "(let ((f (lambda (x) (ptc19-sync-tag x))))
+                (list (mapcar f '(\"a\" \"b\"))
+                      (mapcar #'ptc19-sync-tag '(\"x\" \"y\"))
+                      (cl-loop for item in '(\"p\" \"q\")
+                               collect (ptc19-sync-tag item))))"
+             ctx owner-buf
+             (lambda (r) (setq res r))
+             (lambda (e) (setq err e))
+             prims tools)
+            (expect err :to-be nil)
+            (expect res :to-equal
+                    '(("[a]" "[b]") ("[x]" "[y]") ("[p]" "[q]"))))
+          ;; Cooperative async-yield path works for pure bypass scripts too
+          (let ((macher-agent-sandbox--force-async-yield t)
+                (res nil)
+                (err nil))
+            (macher-agent-sandbox-execute-ptc-script
+             "(with-temp-buffer (insert \"yielded-native\") (buffer-string))"
+             ctx owner-buf
+             (lambda (r) (setq res r))
+             (lambda (e) (setq err e))
+             prims tools)
+            (let ((deadline (+ (float-time) 2.0)))
+              (while (and (null res) (null err) (< (float-time) deadline))
+                (accept-process-output nil 0.02)))
+            (expect err :to-be nil)
+            (expect res :to-equal "yielded-native"))))))
+
+  ;; --------------------------------------------------------------------------
+  ;; PTC-20: Non-bypass isolation, pure functions, tools, and buffer-local scope
+  ;; --------------------------------------------------------------------------
+  (it "PTC-20: preserves non-bypass sandbox for pure code and tools and scopes bypass buffer-locally"
+    (macher-agent-test-with-git-workspace (_root ctx owner-buf)
+      (let* ((other-buf (generate-new-buffer " *ptc20-sandboxed *"))
+             (sync-tool (gptel-make-tool
+                         :name "ptc20_double"
+                         :description "Double a number."
+                         :args '((:name "n" :type "integer" :description "Number."))
+                         :function (lambda (n) (* 2 n)))))
+        (unwind-protect
+            (progn
+              ;; Enable bypass ONLY in owner-buf; other-buf stays sandboxed
+              (with-current-buffer owner-buf
+                (setq-local macher-agent-sandbox-bypass t))
+              (let ((res-bypass nil) (err-bypass nil)
+                    (res-pure nil) (err-pure nil)
+                    (res-tool nil) (err-tool nil)
+                    (res-blocked nil) (err-blocked nil))
+                ;; Bypassed buffer can call host functions
+                (macher-agent-sandbox-execute-ptc-script
+                 "(buffer-name (current-buffer))"
+                 ctx owner-buf
+                 (lambda (r) (setq res-bypass r))
+                 (lambda (e) (setq err-bypass e))
+                 nil nil)
+                (expect err-bypass :to-be nil)
+                (expect res-bypass :to-equal (buffer-name owner-buf))
+                ;; Non-bypassed buffer still executes pure functions normally
+                (macher-agent-sandbox-execute-ptc-script
+                 "(let* ((xs '( 1 2 3))
+                         (ys (mapcar (lambda (n) (* n 10)) xs)))
+                    (with-temp-buffer
+                      (insert (mapconcat #'number-to-string ys \",\"))
+                      (buffer-string)))"
+                 ctx other-buf
+                 (lambda (r) (setq res-pure r))
+                 (lambda (e) (setq err-pure e))
+                 nil nil)
+                (expect err-pure :to-be nil)
+                (expect res-pure :to-equal "10,20,30")
+                ;; Non-bypassed buffer still executes allowed PTC tools normally
+                (macher-agent-sandbox-execute-ptc-script
+                 "(+ (ptc20-double 7) (ptc20-double 14))"
+                 ctx other-buf
+                 (lambda (r) (setq res-tool r))
+                 (lambda (e) (setq err-tool e))
+                 '("ptc20_double") (list sync-tool))
+                (expect err-tool :to-be nil)
+                (expect res-tool :to-equal 42)
+                ;; Non-bypassed buffer still blocks unauthorized host functions
+                (macher-agent-sandbox-execute-ptc-script
+                 "(buffer-name (current-buffer))"
+                 ctx other-buf
+                 (lambda (r) (setq res-blocked r))
+                 (lambda (e) (setq err-blocked e))
+                 nil nil)
+                (expect res-blocked :to-be nil)
+                (expect (plist-get err-blocked :error) :to-match "Void or forbidden function")))
+          (when (buffer-live-p other-buf)
+            (kill-buffer other-buf))))))
+
+  ;; --------------------------------------------------------------------------
+  ;; PTC-21: Prompt directive reflects buffer-local macher-agent-sandbox-bypass
+  ;; --------------------------------------------------------------------------
+  (it "PTC-21: injects bypass guidance into PTC prompts only when bypass is enabled on target buffer"
+    (macher-agent-test-with-git-workspace (_root ctx owner-buf)
+      (let* ((sample-tool (gptel-make-tool
+                           :name "ptc21_tool"
+                           :description "Sample tool."
+                           :args nil
+                           :function (lambda () "ok")))
+             (macher-agent-sandbox-ptc-only t))
+        (with-current-buffer owner-buf
+          (setq-local macher-agent-sandbox-bypass nil)
+          (let* ((st-off (make-macher-agent-transmission-state
+                          :context ctx
+                          :target-buffer owner-buf
+                          :tools (list sample-tool)))
+                 (_ (macher-agent-sandbox-apply-ptc-only-to-transmission st-off))
+                 (dir-off (string-join (macher-agent-transmission-state-directives st-off) "\n")))
+            (expect dir-off :to-match "PTC-ONLY EXECUTION MODE")
+            (expect dir-off :not :to-match "Sandbox bypass is active"))
+          (setq-local macher-agent-sandbox-bypass t)
+          (let* ((st-on (make-macher-agent-transmission-state
+                         :context ctx
+                         :target-buffer owner-buf
+                         :tools (list sample-tool)))
+                 (_ (macher-agent-sandbox-apply-ptc-only-to-transmission st-on))
+                 (dir-on (string-join (macher-agent-transmission-state-directives st-on) "\n")))
+            (expect dir-on :to-match "PTC-ONLY EXECUTION MODE")
+            (expect dir-on :to-match "Sandbox bypass is active"))
+          ;; Standard non-PTC-only mode also reflects bypass
+          (let* ((macher-agent-sandbox-ptc-only nil)
+                 (macher-agent-sandbox-active-ptc-primitives '("ptc21_tool"))
+                 (st-std (make-macher-agent-transmission-state
+                           :context ctx
+                           :target-buffer owner-buf
+                           :tools (list sample-tool)))
+                 (_ (macher-agent-sandbox-append-ptc-to-transmission st-std))
+                 (dir-std (string-join (macher-agent-transmission-state-directives st-std) "\n")))
+            (expect dir-std :to-match "PROGRAMMATIC TOOL CALLING")
+            (expect dir-std :to-match "Sandbox bypass is active"))))))
 )
 
 (provide 'test-ptc)

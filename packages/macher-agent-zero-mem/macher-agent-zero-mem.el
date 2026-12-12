@@ -1,8 +1,8 @@
 ;;; macher-agent-zero-mem.el --- Zero-token memory for Macher Agent -*- lexical-binding: t; -*-
 
 ;; Author: Elijah Charles
-;; Version: 0.8.3.66
-;; Package-Requires: ((emacs "30.1") (gptel "0.9.9.6") (macher-agent "0.8.3.66"))
+;; Version: 0.8.3.67
+;; Package-Requires: ((emacs "30.1") (gptel "0.9.9.6") (macher-agent "0.8.3.68"))
 ;; Keywords: convenience, gptel, llm
 ;; URL: https://github.com/elij/macher-agent
 ;; SPDX-License-Identifier: GPL-3.0-or-later
@@ -632,7 +632,7 @@ Optional MAX-CHARS-OVERRIDE supplies the active model's character budget."
                   (ignore-errors
                     (plist-get (macher-agent-extract-fsm-info fsm) :model))))))
            (max-chars (or max-chars-override
-                          (macher-agent-get-max-context-chars orig-buf active-model)))
+                          (macher-agent-get-context-window-chars orig-buf active-model)))
            (external-bounds
             (when (functionp macher-agent-horizon-bounds-function)
               (funcall macher-agent-horizon-bounds-function orig-buf max-chars))))
@@ -1106,7 +1106,7 @@ Checks the configured character budget and any active event horizon."
            (ctx (or (macher-agent-transmission-state-context state)
                     (and target-buf (buffer-live-p target-buf)
                          (macher-agent-resolve-context target-buf))))
-           (max-chars (macher-agent-get-max-context-chars
+           (max-chars (macher-agent-get-context-window-chars
                        target-buf (macher-agent-transmission-state-model state)))
            (buf-size (if (and target-buf (buffer-live-p target-buf))
                          (max (with-current-buffer target-buf (buffer-size))
@@ -1201,7 +1201,7 @@ Optional SHADOW-LINE supplies the precomputed line number at SHADOW-OFFSET."
          (state-target-buf (macher-agent-transmission-state-target-buffer state))
          (ref-buf (or state-target-buf tx-buf))
          (ctx (macher-agent-transmission-state-context state))
-         (max-chars (macher-agent-get-max-context-chars
+         (max-chars (macher-agent-get-context-window-chars
                      ref-buf (macher-agent-transmission-state-model state)))
          (external-bounds
           (when (and (buffer-live-p ref-buf)
@@ -1463,10 +1463,14 @@ Return trimmed non-empty string or nil."
 
 ;;;; Plugin Lifecycle Management
 
-(defun macher-agent-zero-mem--on-wire-invalidated (orig-buf &optional _reason)
-  "Quietly clear Zero-Mem cache and horizon for ORIG-BUF on wire invalidation."
+(defun macher-agent-zero-mem--on-wire-invalidated (orig-buf &optional reason)
+  "Clear Zero-Mem cache and horizon for ORIG-BUF on wire invalidation.
+When REASON is `context-edited', rebuild the graph immediately from the
+updated wire buffer so pruned content disappears from the live index."
   (when (and (bufferp orig-buf) (buffer-live-p orig-buf))
-    (macher-agent-zero-mem-clear orig-buf t)))
+    (macher-agent-zero-mem-clear orig-buf t)
+    (when (eq reason 'context-edited)
+      (macher-agent-zero-mem--get-graph orig-buf))))
 
 ;;;###autoload
 (defun macher-agent-zero-mem-install ()
