@@ -6,7 +6,7 @@
 (setq macher-agent-read-buffer-in-workspace-tool
       (gptel-make-tool
        :name "read_buffer_in_workspace"
-       :description "Read the contents of a scoped buffer with optional line slicing and bounded waiting.
+       :description "Read a non-file-backed Emacs buffer explicitly in scope (for example `*scratch*' or `*eshell*') with optional line slicing and bounded waiting. Do NOT use for workspace files on disk; use `read_file_in_workspace' instead.
 
 - Supports positive 1-based `offset` as well as negative `offset` (counting backwards from the end of the buffer, for example `-80` reads the last 80 lines).
 - When both `offset` and `limit` are omitted on a buffer longer than 200 lines, automatically returns the last 200 lines with a header reporting total line count to avoid over-reading large scrollback buffers.

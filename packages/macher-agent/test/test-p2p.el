@@ -31,9 +31,9 @@
         (unwind-protect
             (progn
               ;; 1. Orchestrator delegates task to receiver
-              (puthash task-id (lambda (res) (setq orch-final-result res)) macher-agent-pending-callbacks)
+              (macher-agent-register-task-callback task-id (lambda (res) (setq orch-final-result res)))
               (with-current-buffer rec-buf
-                (setq-local macher-agent-is-ephemeral t)
+                (macher-agent-unit-set-lifecycle rec-buf 'task orch-buf)
                 (macher-agent-push-routing task-id (buffer-name orch-buf) t))
 
               (let ((saved-stack (with-current-buffer rec-buf macher-agent-routing-stack)))
@@ -43,20 +43,23 @@
                    (lambda (msg) (setq wake-received msg))
                    rec-ctx))
 
-                ;; Verify wake callback is registered
+                ;; Verify wake callback is registered and unit is waiting-msg
                 (expect (macher-agent-get-wake-callback (buffer-name rec-buf)) :not :to-be nil)
+                (expect (macher-agent-unit-state-of rec-buf) :to-equal 'waiting-msg)
 
-                ;; 3. Sender calls send-peer-message targeting receiver
+                ;; 3. Sender calls send-peer-message targeting receiver (non-recursive deferred wake)
                 (with-current-buffer sender-buf
                   (macher-agent-send-peer-message (buffer-name rec-buf) "Hello Receiver from Sender" sender-ctx))
 
-                ;; Receiver wakes
+                ;; Must NOT run synchronously on sender stack; wakes on next timer tick
+                (expect wake-received :to-be nil)
+                (macher-agent-test-wait-until (lambda () wake-received) 2.0)
                 (expect wake-received :to-match "Hello Receiver from Sender")
 
-                ;; send-peer-message does NOT overwrite receiver's routing stack or ephemeral state
+                ;; send-peer-message does NOT overwrite receiver's routing stack or task lifecycle
                 (with-current-buffer rec-buf
                   (expect macher-agent-routing-stack :to-equal saved-stack)
-                  (expect macher-agent-is-ephemeral :to-be t)
+                  (expect (macher-agent-unit-lifecycle-of rec-buf) :to-equal 'task)
                   ;; 4. Receiver calls submit_task_result
                   (macher-agent-submit-task-result "Receiver finished after wake" nil rec-ctx))
 
@@ -84,9 +87,9 @@
         (unwind-protect
             (progn
               ;; 1. Orchestrator delegates task to receiver
-              (puthash task-id (lambda (res) (setq orch-final-result res)) macher-agent-pending-callbacks)
+              (macher-agent-register-task-callback task-id (lambda (res) (setq orch-final-result res)))
               (with-current-buffer rec-buf
-                (setq-local macher-agent-is-ephemeral t)
+                (macher-agent-unit-set-lifecycle rec-buf 'task orch-buf)
                 (macher-agent-push-routing task-id (buffer-name orch-buf) t))
 
               ;; 2. Before receiver calls wait-for-peer-message, sender dispatches message
@@ -182,7 +185,29 @@
                 (macher-agent-send-peer-message (buffer-name rec-buf) "Check shared file" sender-ctx))
               (expect synced-pair :to-equal (list sender-ctx rec-ctx)))
           (when (buffer-live-p rec-buf) (kill-buffer rec-buf))
-          (when (buffer-live-p sender-buf) (kill-buffer sender-buf)))))))
+          (when (buffer-live-p sender-buf) (kill-buffer sender-buf))))))
+
+  ;; --------------------------------------------------------------------------
+  ;; P2P-06
+  ;; --------------------------------------------------------------------------
+  (it "P2P-06: wait_for_message times out cleanly and restores running state when no peer message arrives"
+    (macher-agent-test-with-git-workspace (_root orch-ctx orch-buf)
+      (let* ((rec-buf (macher-agent-add-subagent "*p2p-06-timeout*" nil orch-buf nil orch-ctx))
+             (rec-ctx (with-current-buffer rec-buf macher-agent-persistent-context))
+             (macher-agent-wait-message-timeout 0.05)
+             (wait-result nil))
+        (unwind-protect
+            (progn
+              (with-current-buffer rec-buf
+                (macher-agent-wait-for-peer-message
+                 (lambda (msg) (setq wait-result msg))
+                 rec-ctx))
+              (expect (macher-agent-unit-state-of rec-buf) :to-equal 'waiting-msg)
+              (macher-agent-test-wait-until (lambda () wait-result) 2.0)
+              (expect wait-result :to-match "Timed out")
+              (expect (macher-agent-unit-state-of rec-buf) :to-equal 'running)
+              (expect (macher-agent-get-wake-callback (buffer-name rec-buf)) :to-be nil))
+          (when (buffer-live-p rec-buf) (kill-buffer rec-buf)))))))
 
 (provide 'test-p2p)
 ;;; test-p2p.el ends here

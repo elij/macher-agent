@@ -2,7 +2,7 @@
 
 EMACS ?= emacs
 
-EL_FILES := macher-agent-macher.el macher-agent-vfs.el
+EL_FILES := macher-agent-macher.el macher-agent-locks.el macher-agent-vfs.el
 
 define SETUP_DEPS
 (progn \

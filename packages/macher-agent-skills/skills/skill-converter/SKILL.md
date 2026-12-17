@@ -63,7 +63,7 @@ For tools interacting with Emacs buffers directly without running shell commands
 
 3. **Execution Model:**
    - Claude skills often just augment a general conversation.
-   - macher-agent skills are explicitly loaded as presets or spawned as distinct sub-agents (e.g., `macher-agent-plan` spawning `macher-agent-worker` via `spawn_subagent`).
+   - macher-agent skills are explicitly loaded as presets or spawned as distinct sub-agents (e.g., `plan` or `swarm` delegating JIT worker skills via `delegate_tasks_to_subagents`).
 
 ## Conversion Workflow
 

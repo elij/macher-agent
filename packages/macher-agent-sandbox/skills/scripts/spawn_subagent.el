@@ -23,6 +23,4 @@
                       (macher-agent-context-project-root resolved-ctx)))
               (buf (macher-agent-add-subagent name presets (current-buffer) root resolved-ctx)))
          (when (and (bufferp buf) (buffer-live-p buf))
-           (with-current-buffer buf
-             (setq-local macher-agent-is-ephemeral nil))
            (buffer-name buf)))))

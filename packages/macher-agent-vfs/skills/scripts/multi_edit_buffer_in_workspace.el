@@ -3,7 +3,7 @@
 (setq macher-agent-multi-edit-buffer-in-workspace-tool
       (gptel-make-tool
        :name "multi_edit_buffer_in_workspace"
-       :description "Apply 1-to-many replacements to one scoped buffer in your workspace sequentially."
+       :description "Apply sequential text replacements in VFS to an explicitly scoped non-file-backed Emacs buffer (for example `*scratch*'). Do NOT use for workspace files on disk; use `edit_file_in_workspace' or `multi_edit_file_in_workspace' instead."
        :category "execution"
        :args '((:name "buffer_name" :type "string" :description "The name of the target buffer")
                (:name "edits" :type "array" :description "Array of edit operations"

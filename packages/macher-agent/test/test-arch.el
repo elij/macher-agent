@@ -331,7 +331,7 @@
               (expect content :not :to-match "macher-agent-zero-mem")
               (when (string= (file-name-nondirectory script) "read_media_in_workspace.el")
                 (expect content :not :to-match "ptc-function")))))
-      ;; Sibling macher-agent-skills package must stay isolated from private/sandbox/vfs/zero-mem symbols
+      ;; Leaf macher-agent-skills package may use public sandbox/vfs APIs but zero private leaks
       (when (file-exists-p skills-file)
         (with-temp-buffer
           (insert-file-contents skills-file)
@@ -340,9 +340,9 @@
             (expect content :not :to-match "\\bgptel--")
             (expect content :not :to-match "macher-agent-wire")
             (expect content :not :to-match "macher-agent-zero-mem")
-            (expect content :not :to-match "macher-agent-sandbox")
-            (expect content :not :to-match "macher-agent-vfs")
-            (expect content :not :to-match "macher-agent-macher"))))
+            (expect content :not :to-match "macher-agent-sandbox--")
+            (expect content :not :to-match "macher-agent-vfs--")
+            (expect content :not :to-match "macher-agent-macher--"))))
       (when (file-directory-p skills-scripts-dir)
         (dolist (script (directory-files skills-scripts-dir t "\\.el\\'"))
           (with-temp-buffer
@@ -350,11 +350,10 @@
             (let ((content (buffer-string)))
               (expect content :not :to-match "\\bmacher-agent--")
               (expect content :not :to-match "\\bmacher-agent-skills--")
-              (expect content :not :to-match "ptc-function")
-              (expect content :not :to-match "macher-agent-zero-mem")
-              (expect content :not :to-match "macher-agent-sandbox")
-              (expect content :not :to-match "macher-agent-vfs")
-              (expect content :not :to-match "macher-agent-macher"))))))))
+              (expect content :not :to-match "\\bmacher-agent-sandbox--")
+              (expect content :not :to-match "\\bmacher-agent-vfs--")
+              (expect content :not :to-match "\\bmacher-agent-macher--")
+              (expect content :not :to-match "macher-agent-zero-mem"))))))))
 
   ;; --------------------------------------------------------------------------
   ;; ARCH-06
@@ -403,9 +402,8 @@
                   (macher-agent-skills
                    :dir "macher-agent-skills"
                    :main "macher-agent-skills.el"
-                   :required-deps (emacs gptel macher-agent)
+                   :required-deps (emacs gptel macher-agent macher-agent-sandbox macher-agent-vfs)
                    :forbidden-deps (macher macher-agent-wire macher-agent-zero-mem
-                                           macher-agent-sandbox macher-agent-vfs
                                            macher-agent-macher))))
                (all-pkgs (mapcar #'car pkg-specs))
                (pkg-graph (make-hash-table :test 'eq)))

@@ -17,8 +17,14 @@
        (let* ((fsm (macher-agent-get-active-fsm))
               (ctx (or (when context (macher-agent-resolve-context context))
                        (and fsm (macher-agent-gptel-context-from-fsm fsm))
-                       (macher-agent-resolve-context (current-buffer)))))
+                       (macher-agent-resolve-context (current-buffer))))
+              (actor-id (or (when (macher-agent-valid-context-p ctx)
+                              (when-let* ((ob (macher-agent-context-owner-buffer ctx)))
+                                (when (buffer-live-p ob) (buffer-name ob))))
+                            (buffer-name (current-buffer)))))
          (lambda (resolve-fn)
+           (unless (fboundp 'macher-agent-locks-watch-path)
+             (error "Macher-Agent VFS locks (`macher-agent-locks') is not loaded"))
            (let* ((effective-root (when (macher-agent-valid-context-p ctx)
                                     (macher-agent-context-project-root ctx)))
                   (norm-path (when (and (macher-agent-valid-context-p ctx)
@@ -26,22 +32,18 @@
                                (ignore-errors
                                  (funcall (symbol-function 'macher-agent-vfs-normalize-path-key)
                                           path ctx))))
+                  (keys (delete-dups
+                         (delq nil
+                               (list path
+                                     norm-path
+                                     (when effective-root
+                                       (expand-file-name path effective-root))))))
                   (cb-fn (lambda (result)
                            (when (functionp resolve-fn)
                              (funcall resolve-fn
                                       (format "SYSTEM: Semaphore unlocked! Target resource was modified.\n\n=== NEW CONTENT ===\n%s"
                                               result))))))
-             (unless (hash-table-p macher-agent-pending-callbacks)
-               (setq macher-agent-pending-callbacks (make-hash-table :test 'equal)))
-             (unless (hash-table-p macher-agent-vfs-callbacks)
-               (setq macher-agent-vfs-callbacks (make-hash-table :test 'equal)))
              (when (macher-agent-valid-context-p ctx)
                (setf (macher-agent-session-state (macher-agent-context-session ctx)) :waiting))
-             (dolist (key (delete-dups
-                           (delq nil
-                                 (list path
-                                       norm-path
-                                       (when effective-root
-                                         (expand-file-name path effective-root))))))
-               (puthash key cb-fn macher-agent-pending-callbacks)
-               (puthash key cb-fn macher-agent-vfs-callbacks)))))))
+             (funcall (symbol-function 'macher-agent-locks-watch-path)
+                      keys actor-id cb-fn))))))

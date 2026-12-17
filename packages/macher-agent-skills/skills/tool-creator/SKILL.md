@@ -58,7 +58,7 @@ Rules for valid workspace tool scripts:
 
 ### 1. Sandbox CLI tool (runs against VFS-hydrated files)
 
-Use `macher-agent-vfs-run-in-sandbox` when a tool runs external build, lint, or test commands over workspace files, because it syncs uncommitted VFS edits into a temporary directory before executing:
+Use `macher-agent-sandbox-make-cli-function` (for allow-listed subcommand CLIs) or `macher-agent-sandbox-run-cli` when a tool runs external build, lint, or test commands over workspace files. Both sync uncommitted VFS edits into a temporary directory before executing, enforce cancel scopes, and automatically hand off to background push after 10 seconds without polling:
 
 ```elisp
 ;;; my_check.el --- Run my check inside the VFS -*- lexical-binding: t; -*-
@@ -67,7 +67,7 @@ Use `macher-agent-vfs-run-in-sandbox` when a tool runs external build, lint, or 
 (require 'subr-x)
 (require 'gptel)
 (require 'macher-agent-core)
-(require 'macher-agent-vfs)
+(require 'macher-agent-sandbox)
 
 (setq macher-agent-my-check-tool
       (gptel-make-tool
@@ -96,22 +96,19 @@ Use `macher-agent-vfs-run-in-sandbox` when a tool runs external build, lint, or 
               (clean-target (if (and (stringp raw-target)
                                      (not (string-empty-p (string-trim raw-target))))
                                 (string-trim raw-target)
-                              "."))
-              (run-fn (if (fboundp 'macher-agent-vfs-run-in-sandbox)
-                          #'macher-agent-vfs-run-in-sandbox
-                        #'macher-agent-run-in-vfs-sandbox)))
+                              ".")))
          (lambda (resolve)
            (if (or (file-name-absolute-p clean-target)
                    (string-match-p "\\(^\\|/\\)\\.\\.\\(/\\|$\\)" clean-target))
                (funcall resolve (format "ERROR: Invalid relative target '%s'." clean-target))
-             (let ((cmd (format "my-cli check %s </dev/null 2>&1"
-                                (shell-quote-argument clean-target))))
-               (funcall
-                run-fn ctx cmd resolve
-                (lambda (code output)
-                  (if (/= code 0)
-                      (format "ERROR: check failed (exit %d).\n%s" code output)
-                    (format "SUCCESS: check passed.\n%s" output))))))))))
+             (macher-agent-sandbox-run-cli
+              (list "my-cli" "check" clean-target)
+              resolve
+              :context ctx
+              :format-fn (lambda (code output)
+                           (if (/= code 0)
+                               (format "ERROR: check failed (exit %d).\n%s" code output)
+                             (format "SUCCESS: check passed.\n%s" output)))))))))
 ```
 
 ### 2. Direct process or Emacs-context tool

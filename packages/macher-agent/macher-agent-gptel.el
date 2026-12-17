@@ -89,14 +89,59 @@
   :type 'integer
   :group 'macher-agent)
 
-(defun macher-agent--task-submitted-p (info)
-  "Return non-nil when FSM INFO buffer holds a staged `submit_task_result'."
+(defun macher-agent-turn-request-stop (buf reason &optional fsm)
+  "Record stop REASON (`:submit' or `:replace-all') on BUF for `TRET->DONE'.
+When REASON is `:submit', transitions BUF's unit to `deactivating'.
+Uses optional FSM or BUF's `macher-agent-active-fsm'."
+  (cl-assert (memq reason '(:submit :replace-all)) nil
+             "Invalid turn stop reason: %S" reason)
+  (when (and (bufferp buf) (buffer-live-p buf))
+    (let ((u (macher-agent-unit-ensure buf)))
+      (cl-pushnew reason (macher-agent-unit-stop-reasons u) :test #'eq)
+      (when (eq reason :submit)
+        (macher-agent-unit-set-state buf 'deactivating))
+      (when-let* ((active (or fsm
+                              (buffer-local-value 'macher-agent-active-fsm buf)
+                              (macher-agent-get-active-fsm))))
+        (macher-agent-install-tret-done-edge active))
+      u)))
+
+(defun macher-agent-turn-clear-stop (buf reason)
+  "Remove stop REASON from BUF's unit stop reasons."
+  (when (and (bufferp buf) (buffer-live-p buf))
+    (let ((u (macher-agent-unit-ensure buf)))
+      (setf (macher-agent-unit-stop-reasons u)
+            (delq reason (macher-agent-unit-stop-reasons u))))))
+
+(defun macher-agent--tret-should-stop-p (info)
+  "Unified `TRET -> DONE' stop arbiter for FSM INFO (`TurnLifecycle.tla').
+Stops on `:submit' (or staged submission), or on `:replace-all' when no
+active delegated sub-agent task awaits `submit_task_result'.  When a
+sub-agent triggers `:replace-all' without `:submit', clears `:replace-all'
+and continues the turn so the sub-agent can still submit its result."
   (when-let* ((buf (and (macher-agent-plist-p info) (plist-get info :buffer)))
-              ((buffer-live-p buf))
-              ((buffer-local-value 'macher-agent-staged-submission buf)))
-    (plist-put info :tool-use nil)
-    (plist-put info :tool-result nil)
-    t))
+              ((buffer-live-p buf)))
+    (let* ((u (macher-agent-unit-ensure buf))
+           (reasons (macher-agent-unit-stop-reasons u))
+           (staged (buffer-local-value 'macher-agent-staged-submission buf))
+           (has-active-task
+            (with-current-buffer buf
+              (or (bound-and-true-p macher-agent-routing-stack)
+                  (bound-and-true-p macher-agent-current-task-id)))))
+      (cond
+       ((or staged (memq :submit reasons))
+        (plist-put info :tool-use nil)
+        (plist-put info :tool-result nil)
+        t)
+       ((and (memq :replace-all reasons) (not has-active-task))
+        (plist-put info :tool-use nil)
+        (plist-put info :tool-result nil)
+        t)
+       ((memq :replace-all reasons)
+        (setf (macher-agent-unit-stop-reasons u)
+              (delq :replace-all (macher-agent-unit-stop-reasons u)))
+        nil)
+       (t nil)))))
 
 (defun macher-agent--sanitize-tool-result-entries (tool-results info)
   "Ensure each `(TOOL ARGS RESULT)' in TOOL-RESULTS holds a `gptel-tool'.
@@ -151,20 +196,20 @@ Correlates nil tool slots against `:tool-use' in FSM INFO."
             (setf (gptel-fsm-info fsm) info)))))))
 
 (defun macher-agent-install-tret-done-edge (fsm)
-  "Ensure transition table for FSM routes `TRET' to `DONE' on staged submit."
+  "Ensure transition table for FSM routes `TRET' to `DONE' via unified arbiter."
   (when (and fsm (fboundp 'gptel-fsm-table))
     (let* ((orig-table (gptel-fsm-table fsm))
            (tret-cell (assq 'TRET orig-table)))
       (when tret-cell
         (let ((tret-edges (copy-alist (cdr tret-cell))))
-          (unless (assq #'macher-agent--task-submitted-p tret-edges)
+          (unless (assq #'macher-agent--tret-should-stop-p tret-edges)
             (let* ((err-edge (cl-find-if (lambda (e) (eq (cdr e) 'ERRS)) tret-edges))
                    (rest-edges (if err-edge (remove err-edge tret-edges) tret-edges))
                    (new-edges (if err-edge
                                   (cons err-edge
-                                        (cons (cons #'macher-agent--task-submitted-p 'DONE)
+                                        (cons (cons #'macher-agent--tret-should-stop-p 'DONE)
                                               rest-edges))
-                                (cons (cons #'macher-agent--task-submitted-p 'DONE)
+                                (cons (cons #'macher-agent--tret-should-stop-p 'DONE)
                                       rest-edges)))
                    (new-table (copy-alist orig-table)))
               (setf (alist-get 'TRET new-table) new-edges)
@@ -217,7 +262,11 @@ slots in `:tools' and `tool-result' entries."
     (when (and target-buf (buffer-live-p target-buf))
       (with-current-buffer target-buf
         (setq-local macher-agent-active-fsm actual-fsm)
-        (setq-local macher-agent-turn-submission-delivered nil))
+        (setq-local macher-agent-turn-submission-delivered nil)
+        (unless (and (macher-agent-plist-p info) (plist-get info :dry-run))
+          (let ((u (macher-agent-unit-ensure target-buf)))
+            (setf (macher-agent-unit-stop-reasons u) nil)
+            (macher-agent-unit-set-state target-buf 'running))))
       (let* ((ctx (macher-agent-resolve-context target-buf))
              (inf (gptel-fsm-info actual-fsm)))
         (setq inf (plist-put inf :origin-buffer target-buf))
@@ -233,6 +282,8 @@ slots in `:tools' and `tool-result' entries."
               (setq inf (plist-put inf :prompt raw-prompt))
               (when ctx (setf (macher-agent-context-prompt ctx) raw-prompt)))))
 
+        (when (and target-buf (buffer-live-p target-buf))
+          (macher-agent-cancel-scope-bind-fsm target-buf actual-fsm))
         (macher-agent-set-fsm-info actual-fsm inf)
         (setf (gptel-fsm-info actual-fsm) inf)))
 
@@ -788,7 +839,8 @@ ORIG-BUF is optionally used when resolving command prefixes in fallback mode."
   "Extract inline skill tags from PROMPT-START using ORIG-BUF context."
   (let ((matched-skills nil)
         (inline-preset-used nil)
-        (known (with-current-buffer orig-buf (bound-and-true-p gptel--known-presets)))
+        (known (when (and (bufferp orig-buf) (buffer-live-p orig-buf))
+                 (with-current-buffer orig-buf (bound-and-true-p gptel--known-presets))))
         (first-non-ws (macher-agent--skip-prompt-prefix prompt-start))
         (stop nil))
     (save-excursion
@@ -818,14 +870,16 @@ ORIG-BUF is optionally used when resolving command prefixes in fallback mode."
             (let* ((match-start (match-beginning 0))
                    (sym-name (match-string-no-properties 1))
                    (sym (intern sym-name))
-                   (skill-spec (with-current-buffer orig-buf
-                                 (macher-agent-lookup-skill-spec sym nil orig-buf)))
+                   (skill-spec (when (and (bufferp orig-buf) (buffer-live-p orig-buf))
+                                 (with-current-buffer orig-buf
+                                   (macher-agent-lookup-skill-spec sym nil orig-buf))))
                    (sym-is-cmd (and skill-spec (plist-get skill-spec :is-command)))
                    (is-cmd (and sym-is-cmd (= match-start first-non-ws)))
                    (is-valid
                     (if sym-is-cmd
                         is-cmd
-                      (with-current-buffer orig-buf
+                      (when (and (bufferp orig-buf) (buffer-live-p orig-buf))
+                        (with-current-buffer orig-buf
                         (or (assoc sym known)
                             (and (fboundp 'gptel-get-preset)
                                  (ignore-errors (gptel-get-preset sym)))
@@ -837,7 +891,7 @@ ORIG-BUF is optionally used when resolving command prefixes in fallback mode."
                             (when (fboundp 'gptel-get-tool)
                               (or (ignore-errors (gptel-get-tool sym-name))
                                   (ignore-errors (gptel-get-tool (replace-regexp-in-string "-" "_" sym-name)))
-                                  (ignore-errors (gptel-get-tool (replace-regexp-in-string "_" "-" sym-name))))))))))
+                                  (ignore-errors (gptel-get-tool (replace-regexp-in-string "_" "-" sym-name)))))))))))
               (when is-valid
                 (setq inline-preset-used t)
                 (push sym matched-skills)
@@ -2182,7 +2236,14 @@ Invokes ASYNC-FN when transformation finishes."
     (run-hook-with-args 'macher-agent-pre-prompt-compile-hook
                         active-fsm temp-buf orig-buf info)
 
-    (let* ((had-stale-server-params
+    (let* ((cur-info (if (and active-fsm (fboundp 'gptel-fsm-info))
+                         (ignore-errors (gptel-fsm-info active-fsm))
+                       info))
+           (unit (when (buffer-live-p orig-buf)
+                   (macher-agent-unit-ensure orig-buf)))
+           (is-wire-push (and (macher-agent-plist-p cur-info)
+                              (plist-get cur-info :macher-agent-wire-push-turn)))
+           (had-stale-server-params
             (when (buffer-live-p orig-buf)
               (or (buffer-local-value 'macher-agent-disable-local-tools orig-buf)
                   (macher-agent--stale-server-tool-request-params-p
@@ -2191,9 +2252,16 @@ Invokes ASYNC-FN when transformation finishes."
            (buffer-presets (macher-agent--reconcile-diverged-presets orig-buf context))
            (known (when (buffer-live-p orig-buf)
                     (buffer-local-value 'gptel--known-presets orig-buf)))
-           (extraction (macher-agent-extract-inline-skills (marker-position prompt-start-marker) orig-buf))
-           (inline-skills (car extraction))
-           (inline-preset-used (cdr extraction))
+           (extraction (if is-wire-push
+                           (cons nil nil)
+                         (macher-agent-extract-inline-skills
+                          (marker-position prompt-start-marker) orig-buf)))
+           (extracted-inline (car extraction))
+           (callback-inline (macher-agent-unit-in-flight-inline-skills unit))
+           (inline-skills (if is-wire-push
+                              callback-inline
+                            (delete-dups (append extracted-inline callback-inline nil))))
+           (inline-preset-used (if extracted-inline (cdr extraction) nil))
            (transmission-skills (macher-agent--transformer-resolve-skills
                                  buffer-presets inline-skills known context orig-buf))
            (redirected-skill (macher-agent--transformer-detect-redirect
@@ -2290,26 +2358,64 @@ Invokes ASYNC-FN when transformation finishes."
           (null sub-id)
           (equal sub-id expected-task-id)))))
 
+(defun macher-agent--collect-reasoning-block-ranges (beg end)
+  "Return sorted `(START . END)' reasoning block intervals within BEG..END."
+  (let ((ranges nil)
+        (case-fold-search t))
+    (save-excursion
+      (goto-char beg)
+      (while (< (point) end)
+        (cond
+         ((looking-at "^[ \t]*```[ \t]*reasoning\\b")
+          (let ((rbeg (match-beginning 0)))
+            (forward-line 1)
+            (if (re-search-forward "^[ \t]*```[ \t]*$" end t)
+                (progn
+                  (forward-line 1)
+                  (push (cons rbeg (min end (point))) ranges))
+              (push (cons rbeg end) ranges)
+              (goto-char end))))
+         ((looking-at "^[ \t]*#\\+begin_reasoning\\b")
+          (let ((rbeg (match-beginning 0)))
+            (forward-line 1)
+            (if (re-search-forward "^[ \t]*#\\+end_reasoning\\b" end t)
+                (progn
+                  (forward-line 1)
+                  (push (cons rbeg (min end (point))) ranges))
+              (push (cons rbeg end) ranges)
+              (goto-char end))))
+         (t
+          (forward-line 1)))))
+    (nreverse ranges)))
+
 (defun macher-agent-extract-turn-response-text (&optional beg end)
-  "Extract assistant response text between BEG and END, skipping ignored blocks."
+  "Extract assistant response text between BEG and END, skipping ignored blocks.
+Also excludes fenced Markdown and Org reasoning blocks even when
+`gptel-include-reasoning' paints their body with `'response'."
   (let* ((has-bounds (and (integer-or-marker-p beg)
                           (integer-or-marker-p end)
                           (< beg end)))
          (b (if has-bounds (max (point-min) (min (point-max) beg)) (point-min)))
          (e (if has-bounds (max (point-min) (min (point-max) end)) (point-max)))
+         (skip-ranges (macher-agent--collect-reasoning-block-ranges b e))
          (response-parts nil)
          (non-ignored-parts nil)
          (pos b))
     (while (< pos e)
-      (let* ((prop (get-char-property pos 'gptel))
-             (next (min e (next-single-property-change pos 'gptel nil e)))
-             (chunk (buffer-substring-no-properties pos next)))
-        (when (eq prop 'response)
-          (push chunk response-parts))
-        (unless (or (eq prop 'ignore)
-                    (and (consp prop) (eq (car prop) 'reasoning)))
-          (push chunk non-ignored-parts))
-        (setq pos next)))
+      (while (and skip-ranges (<= (cdar skip-ranges) pos))
+        (setq skip-ranges (cdr skip-ranges)))
+      (if (and skip-ranges (>= pos (caar skip-ranges)))
+          (setq pos (min e (cdar skip-ranges)))
+        (let* ((limit (if skip-ranges (min e (caar skip-ranges)) e))
+               (prop (get-char-property pos 'gptel))
+               (next (min limit (next-single-property-change pos 'gptel nil limit)))
+               (chunk (buffer-substring-no-properties pos next)))
+          (when (eq prop 'response)
+            (push chunk response-parts))
+          (unless (or (eq prop 'ignore)
+                      (and (consp prop) (eq (car prop) 'reasoning)))
+            (push chunk non-ignored-parts))
+          (setq pos next))))
     (string-trim
      (if response-parts
          (apply #'concat (nreverse response-parts))
@@ -2323,6 +2429,8 @@ scope submission and error checks to that task ID."
   (cl-check-type on-error function)
   (let ((hook-fn nil)
         (recovery-attempted nil)
+        (had-routing (or (bound-and-true-p macher-agent-routing-stack)
+                         (bound-and-true-p macher-agent-current-task-id)))
         (expected-task-id
          (or expected-task-id
              (plist-get (car-safe (bound-and-true-p macher-agent-routing-stack)) :task-id)
@@ -2332,6 +2440,7 @@ scope submission and error checks to that task ID."
      (lambda (beg end)
        (let* ((res (string-trim (buffer-substring-no-properties (point-min) (point-max))))
               (fsm (macher-agent-get-active-fsm))
+              (fsm-state (and fsm (fboundp 'gptel-fsm-state) (ignore-errors (gptel-fsm-state fsm))))
               (info (and fsm (fboundp 'gptel-fsm-info) (ignore-errors (gptel-fsm-info fsm))))
               (err-data (and info (plist-get info :error)))
               (tool-calls (and info (plist-get info :tool-use)))
@@ -2345,7 +2454,10 @@ scope submission and error checks to that task ID."
                                (bound-and-true-p macher-agent-current-task-id)))
               (staged (bound-and-true-p macher-agent-staged-submission))
               (delivered (bound-and-true-p macher-agent-turn-submission-delivered))
-              (finished (bound-and-true-p macher-agent-task-finished))
+              (unit (macher-agent-unit-ensure (current-buffer)))
+              (unit-state (macher-agent-unit-state unit))
+              (finished (memq unit-state '(idle disposed)))
+              (parking (macher-agent-unit-has-async-pending-p unit))
               (staged-matches
                (macher-agent--submission-matches-expected-p staged expected-task-id))
               (delivered-matches
@@ -2358,20 +2470,30 @@ scope submission and error checks to that task ID."
                     top-task-id
                     (not (equal expected-task-id top-task-id))))
               (expected-frame-gone
-               (and expected-task-id
+               (and had-routing
+                    expected-task-id
                     (not (equal expected-task-id
                                 (bound-and-true-p macher-agent-current-task-id)))
                     (not (cl-some (lambda (frame)
                                     (equal (plist-get frame :task-id) expected-task-id))
                                   routing-stack)))))
          (cond
-          ((and err-data (not other-task-on-top))
+          ((and (eq fsm-state 'ABRT) (not other-task-on-top))
            (setq-local macher-agent-submit-recovery-pending nil)
            (setq-local macher-agent-staged-submission nil)
            (remove-hook 'gptel-post-response-functions hook-fn t)
-           (let ((err-msg (if (stringp err-data) err-data
+           (funcall on-error "Aborted."))
+          ((and (or err-data (eq fsm-state 'ERRS)) (not other-task-on-top))
+           (setq-local macher-agent-submit-recovery-pending nil)
+           (setq-local macher-agent-staged-submission nil)
+           (remove-hook 'gptel-post-response-functions hook-fn t)
+           (let ((err-msg (cond
+                           ((stringp err-data) err-data)
+                           ((macher-agent-plist-p err-data)
                             (or (plist-get err-data :message)
-                                (format "%s" err-data)))))
+                                (format "%s" err-data)))
+                           (err-data (format "%s" err-data))
+                           (t "Provider error."))))
              (funcall on-error err-msg)))
           (expected-frame-gone
            (unless other-task-on-top
@@ -2384,6 +2506,9 @@ scope submission and error checks to that task ID."
            (remove-hook 'gptel-post-response-functions hook-fn t))
           ((or other-submission-active other-task-on-top)
            nil)
+          ;; Unit is parking awaiting detached CLI or child batch; keep hook for push wake!
+          ((and parking (not tool-calls))
+           nil)
           ((string-empty-p res)
            (setq-local macher-agent-submit-recovery-pending nil)
            (remove-hook 'gptel-post-response-functions hook-fn t)
@@ -2391,10 +2516,8 @@ scope submission and error checks to that task ID."
           ((and (not has-routing)
                 (not tool-calls))
            (setq-local macher-agent-submit-recovery-pending nil)
-           (setq-local macher-agent-task-finished t)
-           (when-let* ((ctx (bound-and-true-p macher-agent-persistent-context))
-                       ((macher-agent-context-p ctx)))
-             (setf (macher-agent-session-state (macher-agent-context-session ctx)) :finished))
+           (setq-local macher-agent-turn-submission-delivered t)
+           (macher-agent-unit-set-state (current-buffer) 'idle)
            (remove-hook 'gptel-post-response-functions hook-fn t)
            (when (functionp on-success)
              (funcall on-success res)))
@@ -2705,6 +2828,8 @@ aborted turns so newly typed user text never inherits `gptel' state."
   (unless (bound-and-true-p macher-agent-is-workspace)
     (setq-local macher-agent-is-workspace t)
     (setq-local macher-agent-active-fsm nil)
+    (macher-agent-unit-set-lifecycle (current-buffer) 'session)
+    (macher-agent-unit-set-state (current-buffer) 'idle)
     (let* ((expanded (file-truename (expand-file-name workspace-root)))
            (existing (bound-and-true-p macher-agent-persistent-context))
            (workspace (or (and existing (macher-agent-context-workspace existing))
@@ -2836,22 +2961,28 @@ aborted turns so newly typed user text never inherits `gptel' state."
 (defun macher-agent-gptel-trigger-flush (fsm &rest _args)
   "Broadcast task completion for FSM using the associated agent context."
   (when (and fsm (fboundp 'gptel-fsm-state) (memq (gptel-fsm-state fsm) '(DONE ERRS ABRT)))
-    (when-let* ((info (ignore-errors (gptel-fsm-info fsm)))
-                (target-buf (plist-get info :buffer)))
-      (let* ((raw-ctx (or (plist-get info :macher-agent-context)
-                          (macher-agent-resolve-context target-buf)))
-             (agent-ctx (when (macher-agent-valid-context-p raw-ctx) raw-ctx)))
-        (if (buffer-live-p target-buf)
-            (with-current-buffer target-buf
-              (when (memq (gptel-fsm-state fsm) '(ERRS ABRT))
-                (setq-local macher-agent-staged-submission nil))
-              (when (eq macher-agent-active-fsm fsm)
-                (setq-local macher-agent-active-fsm nil))
-              (run-hook-with-args 'macher-agent-buffer-flush-hook target-buf)
-              (when agent-ctx
-                (macher-agent-run-task-flush-hook agent-ctx)))
-          (when agent-ctx
-            (macher-agent-run-task-flush-hook agent-ctx)))))))
+    (let ((fsm-state (gptel-fsm-state fsm)))
+      (when-let* ((info (ignore-errors (gptel-fsm-info fsm)))
+                  (target-buf (plist-get info :buffer)))
+        (let* ((raw-ctx (or (plist-get info :macher-agent-context)
+                            (macher-agent-resolve-context target-buf)))
+               (agent-ctx (when (macher-agent-valid-context-p raw-ctx) raw-ctx)))
+          (if (buffer-live-p target-buf)
+              (with-current-buffer target-buf
+                (when (memq fsm-state '(ERRS ABRT))
+                  (setq-local macher-agent-staged-submission nil))
+                (when (eq fsm-state 'ABRT)
+                  (macher-agent-cancel-scope-abort-buffer target-buf))
+                (when (eq macher-agent-active-fsm fsm)
+                  (setq-local macher-agent-active-fsm nil)
+                  (when (memq fsm-state '(DONE ERRS))
+                    (macher-agent-cancel-scope-bind-fsm target-buf nil)))
+                (run-hook-with-args 'macher-agent-buffer-flush-hook target-buf fsm-state)
+                (when (and agent-ctx
+                           (not (eq (macher-agent-unit-state-of target-buf) 'parked)))
+                  (macher-agent-run-task-flush-hook agent-ctx)))
+            (when agent-ctx
+              (macher-agent-run-task-flush-hook agent-ctx))))))))
 
 (defun macher-agent-get-active-fsm (&optional current-fsm)
   "Correlate UI operations using validated CURRENT-FSM."
@@ -2936,38 +3067,391 @@ TARGET-BUF defaults to `current-buffer'."
          (funcall (symbol-function 'gptel-abort)))))))
 
 
-(defvar macher-agent--active-abort-handlers (make-hash-table :test 'eq)
-  "Map active `gptel-fsm' objects to (:key KEY :cancels LIST) abort slots.")
+;;; Hierarchical Cancellation Scopes & Sync-Then-Async Handoff
 
-(defun macher-agent-bridge-register-abort-handler (fsm cancel-fn)
-  "Register CANCEL-FN on FSM in `gptel--request-alist' for `gptel-abort'.
-Groups concurrent asynchronous tool runs on the same FSM under one entry
-so a single `gptel-abort' cancels all of them."
-  (when (and fsm (functionp cancel-fn) (boundp 'gptel--request-alist))
-    (let ((slot (gethash fsm macher-agent--active-abort-handlers)))
-      (if slot
-          (plist-put slot :cancels (cons cancel-fn (plist-get slot :cancels)))
-        (let* ((req-key (list 'macher-agent-tool-abort fsm))
-               (new-slot (list :key req-key :cancels (list cancel-fn)))
-               (abort-fn
-                (lambda ()
-                  (when-let* ((cur (gethash fsm macher-agent--active-abort-handlers)))
-                    (remhash fsm macher-agent--active-abort-handlers)
-                    (dolist (fn (plist-get cur :cancels))
-                      (ignore-errors (funcall fn)))))))
-          (puthash fsm new-slot macher-agent--active-abort-handlers)
-          (setf (alist-get req-key gptel--request-alist)
-                (cons fsm abort-fn)))))))
+(cl-defstruct (macher-agent-cancel-scope
+               (:constructor macher-agent-make-cancel-scope))
+  "Hierarchical cancellation scope for active turns, PTC runs, and detached work."
+  (buffer nil)
+  (parent nil)
+  (aborted nil :type boolean)
+  (cleanups nil)
+  (children nil)
+  (request-key nil)
+  (fsm nil)
+  (label nil))
 
-(defun macher-agent-bridge-unregister-abort-handler (fsm cancel-fn)
-  "Unregister CANCEL-FN from FSM, clearing `gptel--request-alist' if empty."
-  (when (and fsm (boundp 'gptel--request-alist))
-    (when-let* ((slot (gethash fsm macher-agent--active-abort-handlers)))
-      (let ((remaining (delq cancel-fn (plist-get slot :cancels))))
-        (if remaining
-            (plist-put slot :cancels remaining)
-          (remhash fsm macher-agent--active-abort-handlers)
-          (setf (alist-get (plist-get slot :key) gptel--request-alist nil 'remove) nil))))))
+(defun macher-agent-update-parked-header-status (target-buf)
+  "Sync TARGET-BUF's header-line status to reflect active detached async work.
+Replaces `gptel' `Ready' status on the same tick before redisplay when
+TARGET-BUF parks awaiting background sub-agents or detached CLIs."
+  (when (and (bufferp target-buf) (buffer-live-p target-buf))
+    (with-current-buffer target-buf
+      (when (bound-and-true-p gptel-mode)
+        (let* ((u (macher-agent-unit-ensure target-buf))
+               (labels nil))
+          (when (macher-agent-unit-active-batch u)
+            (push "delegate_tasks_to_subagents" labels))
+          (dolist (scope (macher-agent-unit-detached-clis u))
+            (let ((lbl (and (macher-agent-cancel-scope-p scope)
+                            (macher-agent-cancel-scope-label scope))))
+              (push (if (and (stringp lbl) (not (string-empty-p lbl)))
+                        lbl
+                      "cli")
+                    labels)))
+          (when (and (null labels) (macher-agent-unit-pending-push u))
+            (dolist (item (macher-agent-unit-pending-push u))
+              (let ((lbl (plist-get item :label)))
+                (when (and (stringp lbl) (not (string-empty-p lbl)))
+                  (push lbl labels)))))
+          (setq labels (delete-dups (nreverse labels)))
+          (when labels
+            (macher-agent-notify-tool-status
+             target-buf (string-join labels ", "))))))))
+
+(defvar-local macher-agent-unit-cancel-scope nil
+  "Active root `macher-agent-cancel-scope' owned by this buffer.")
+(put 'macher-agent-unit-cancel-scope 'permanent-local t)
+
+(defvar macher-agent-active-cancel-scope nil
+  "Dynamically bound `macher-agent-cancel-scope' for nested async operations.")
+
+(defun macher-agent-cancel-scope--root (scope)
+  "Return the root ancestor of cancel SCOPE."
+  (let ((cur scope))
+    (while (and (macher-agent-cancel-scope-p cur)
+                (macher-agent-cancel-scope-parent cur))
+      (setq cur (macher-agent-cancel-scope-parent cur)))
+    cur))
+
+(defun macher-agent-cancel-scope--has-resources-p (scope)
+  "Return non-nil when SCOPE or any descendant holds active cleanup thunks."
+  (and (macher-agent-cancel-scope-p scope)
+       (not (macher-agent-cancel-scope-aborted scope))
+       (or (not (null (macher-agent-cancel-scope-cleanups scope)))
+           (cl-some #'macher-agent-cancel-scope--has-resources-p
+                    (macher-agent-cancel-scope-children scope)))))
+
+(defun macher-agent-cancel-scope--sync-request-alist (root-scope)
+  "Synchronise ROOT-SCOPE registration in `gptel--request-alist'."
+  (when (and (macher-agent-cancel-scope-p root-scope)
+             (null (macher-agent-cancel-scope-parent root-scope))
+             (boundp 'gptel--request-alist))
+    (let* ((buf (macher-agent-cancel-scope-buffer root-scope))
+           (req-key (macher-agent-cancel-scope-request-key root-scope))
+           (has-res (and (bufferp buf)
+                         (buffer-live-p buf)
+                         (macher-agent-cancel-scope--has-resources-p root-scope))))
+      (if has-res
+          (let* ((key (or req-key (list 'macher-agent-cancel-scope buf)))
+                 (live-fsm (or (let ((f (macher-agent-cancel-scope-fsm root-scope)))
+                                 (when (and f (recordp f)) f))
+                               (buffer-local-value 'macher-agent-active-fsm buf)
+                               (gptel-make-fsm :state 'TOOL
+                                               :info (list :buffer buf)
+                                               :handlers (list (cons 'ABRT (list #'ignore))))))
+                 (abort-fn (lambda ()
+                             (macher-agent-cancel-scope-abort root-scope))))
+            (setf (macher-agent-cancel-scope-request-key root-scope) key)
+            (setf (alist-get key gptel--request-alist)
+                  (cons live-fsm abort-fn)))
+        (when req-key
+          (setf (alist-get req-key gptel--request-alist nil 'remove) nil)
+          (setf (macher-agent-cancel-scope-request-key root-scope) nil))))))
+
+(defun macher-agent-cancel-scope-ensure (&optional buf fsm)
+  "Return or create the live root `macher-agent-cancel-scope' on BUF.
+When FSM is non-nil, associate FSM with the root scope."
+  (let ((target-buf (or (and (bufferp buf) (buffer-live-p buf) buf)
+                        (current-buffer))))
+    (with-current-buffer target-buf
+      (let ((cur macher-agent-unit-cancel-scope))
+        (if (and (macher-agent-cancel-scope-p cur)
+                 (not (macher-agent-cancel-scope-aborted cur)))
+            (progn
+              (when fsm
+                (setf (macher-agent-cancel-scope-fsm cur) fsm)
+                (macher-agent-cancel-scope--sync-request-alist cur))
+              cur)
+          (let ((fresh (macher-agent-make-cancel-scope
+                        :buffer target-buf
+                        :fsm (or fsm (bound-and-true-p macher-agent-active-fsm)))))
+            (setq-local macher-agent-unit-cancel-scope fresh)
+            fresh))))))
+
+(defun macher-agent-cancel-scope-current (&optional buf)
+  "Return dynamically active cancel scope or BUF's root unit cancel scope."
+  (if (macher-agent-cancel-scope-p macher-agent-active-cancel-scope)
+      macher-agent-active-cancel-scope
+    (macher-agent-cancel-scope-ensure buf)))
+
+(defun macher-agent-cancel-scope-aborted-p (scope)
+  "Return non-nil when cancel SCOPE has been aborted."
+  (and (macher-agent-cancel-scope-p scope)
+       (macher-agent-cancel-scope-aborted scope)))
+
+(defun macher-agent-cancel-scope-active-p (&optional buf)
+  "Return non-nil when BUF's root cancel scope holds live resources."
+  (let ((target-buf (or (and (bufferp buf) (buffer-live-p buf) buf)
+                        (current-buffer))))
+    (when (buffer-live-p target-buf)
+      (macher-agent-cancel-scope--has-resources-p
+       (buffer-local-value 'macher-agent-unit-cancel-scope target-buf)))))
+
+(defun macher-agent-cancel-scope-make-child (parent)
+  "Create a child `macher-agent-cancel-scope' linked to PARENT."
+  (cl-check-type parent macher-agent-cancel-scope)
+  (let* ((aborted-p (macher-agent-cancel-scope-aborted parent))
+         (child (macher-agent-make-cancel-scope
+                 :buffer (macher-agent-cancel-scope-buffer parent)
+                 :parent (unless aborted-p parent)
+                 :aborted aborted-p)))
+    (unless aborted-p
+      (push child (macher-agent-cancel-scope-children parent)))
+    child))
+
+(defun macher-agent-cancel-scope-register (scope cleanup-fn)
+  "Register zero-arg CLEANUP-FN on SCOPE.
+If SCOPE is already aborted, invoke CLEANUP-FN immediately and return nil."
+  (when (and (macher-agent-cancel-scope-p scope) (functionp cleanup-fn))
+    (if (macher-agent-cancel-scope-aborted scope)
+        (progn
+          (ignore-errors (funcall cleanup-fn))
+          nil)
+      (push cleanup-fn (macher-agent-cancel-scope-cleanups scope))
+      (macher-agent-cancel-scope--sync-request-alist
+       (macher-agent-cancel-scope--root scope))
+      cleanup-fn)))
+
+(defun macher-agent-cancel-scope-unregister (scope cleanup-fn)
+  "Unregister CLEANUP-FN from SCOPE and update `gptel--request-alist'."
+  (when (and (macher-agent-cancel-scope-p scope) cleanup-fn)
+    (setf (macher-agent-cancel-scope-cleanups scope)
+          (delq cleanup-fn (macher-agent-cancel-scope-cleanups scope)))
+    (macher-agent-cancel-scope--sync-request-alist
+     (macher-agent-cancel-scope--root scope))))
+
+(defun macher-agent-cancel-scope-detach (scope)
+  "Detach a completed non-aborted child SCOPE from its parent cleanly."
+  (when (macher-agent-cancel-scope-p scope)
+    (when-let* ((parent (macher-agent-cancel-scope-parent scope)))
+      (setf (macher-agent-cancel-scope-children parent)
+            (delq scope (macher-agent-cancel-scope-children parent)))
+      (setf (macher-agent-cancel-scope-parent scope) nil)
+      (macher-agent-cancel-scope--sync-request-alist
+       (macher-agent-cancel-scope--root parent)))))
+
+(defun macher-agent-cancel-scope-reparent (scope new-parent)
+  "Atomically move child SCOPE to NEW-PARENT (used on async handoff).
+If NEW-PARENT is already aborted, abort SCOPE immediately."
+  (when (and (macher-agent-cancel-scope-p scope)
+             (macher-agent-cancel-scope-p new-parent)
+             (not (eq scope new-parent)))
+    (let ((old-parent (macher-agent-cancel-scope-parent scope)))
+      (when old-parent
+        (setf (macher-agent-cancel-scope-children old-parent)
+              (delq scope (macher-agent-cancel-scope-children old-parent))))
+      (if (macher-agent-cancel-scope-aborted new-parent)
+          (progn
+            (setf (macher-agent-cancel-scope-parent scope) nil)
+            (macher-agent-cancel-scope-abort scope))
+        (setf (macher-agent-cancel-scope-parent scope) new-parent
+              (macher-agent-cancel-scope-buffer scope)
+              (macher-agent-cancel-scope-buffer new-parent))
+        (unless (memq scope (macher-agent-cancel-scope-children new-parent))
+          (push scope (macher-agent-cancel-scope-children new-parent)))
+        (macher-agent-cancel-scope--sync-request-alist
+         (macher-agent-cancel-scope--root new-parent)))
+      (when old-parent
+        (macher-agent-cancel-scope--sync-request-alist
+         (macher-agent-cancel-scope--root old-parent))))))
+
+(defun macher-agent-cancel-scope-bind-fsm (buf fsm)
+  "Associate FSM (or nil when parked) with BUF's root cancel scope."
+  (when (and (bufferp buf) (buffer-live-p buf))
+    (when-let* ((scope (buffer-local-value 'macher-agent-unit-cancel-scope buf)))
+      (when (and (macher-agent-cancel-scope-p scope)
+                 (not (macher-agent-cancel-scope-aborted scope)))
+        (setf (macher-agent-cancel-scope-fsm scope) fsm)
+        (macher-agent-cancel-scope--sync-request-alist scope)))))
+
+(defun macher-agent-cancel-scope-abort (scope)
+  "Idempotently abort SCOPE, all descendant scopes, and all cleanup thunks."
+  (when (and (macher-agent-cancel-scope-p scope)
+             (not (macher-agent-cancel-scope-aborted scope)))
+    (setf (macher-agent-cancel-scope-aborted scope) t)
+    (let ((parent (macher-agent-cancel-scope-parent scope))
+          (buf (macher-agent-cancel-scope-buffer scope))
+          (req-key (macher-agent-cancel-scope-request-key scope))
+          (children (copy-sequence (macher-agent-cancel-scope-children scope)))
+          (cleanups (copy-sequence (macher-agent-cancel-scope-cleanups scope))))
+      (setf (macher-agent-cancel-scope-parent scope) nil
+            (macher-agent-cancel-scope-request-key scope) nil
+            (macher-agent-cancel-scope-children scope) nil
+            (macher-agent-cancel-scope-cleanups scope) nil)
+      (when (and req-key (boundp 'gptel--request-alist))
+        (setf (alist-get req-key gptel--request-alist nil 'remove) nil))
+      (when (and (null parent) (bufferp buf) (buffer-live-p buf)
+                 (eq (buffer-local-value 'macher-agent-unit-cancel-scope buf) scope))
+        (with-current-buffer buf
+          (setq-local macher-agent-unit-cancel-scope nil)))
+      (when parent
+        (setf (macher-agent-cancel-scope-children parent)
+              (delq scope (macher-agent-cancel-scope-children parent)))
+        (macher-agent-cancel-scope--sync-request-alist
+         (macher-agent-cancel-scope--root parent)))
+      (dolist (child children)
+        (macher-agent-cancel-scope-abort child))
+      (dolist (fn cleanups)
+        (ignore-errors (funcall fn))))))
+
+(defun macher-agent-cancel-scope-abort-buffer (&optional buf)
+  "Abort any active root cancel scope on BUF."
+  (let ((target-buf (or (and (bufferp buf) (buffer-live-p buf) buf)
+                        (current-buffer))))
+    (when (buffer-live-p target-buf)
+      (when-let* ((scope (buffer-local-value 'macher-agent-unit-cancel-scope target-buf)))
+        (macher-agent-cancel-scope-abort scope)))))
+
+(defun macher-agent--on-kill-buffer-cancel-scope ()
+  "Abort any live cancel scope owned by the buffer being killed."
+  (when macher-agent-unit-cancel-scope
+    (macher-agent-cancel-scope-abort macher-agent-unit-cancel-scope)))
+
+(defcustom macher-agent-async-handoff-timeout 10.0
+  "Seconds before an async tool hands off to background completion push.
+Calls finishing within this threshold return their full result inline.
+Calls still running after this threshold resolve immediately with an
+async handoff notice and push their final result via a deferred wire-only
+continuation turn on completion.  Set to nil or 0 to disable handoff."
+  :type '(choice (const :tag "Disable handoff" nil) number)
+  :group 'macher-agent)
+
+(cl-defun macher-agent-async-handoff
+    (&key buffer label timeout callback start-fn on-handoff on-push
+          (kind :cli) (handoff :auto))
+  "Execute async work START-FN with a sync-then-async handoff window.
+BUFFER is the owning agent buffer, LABEL describes the operation, and
+CALLBACK receives either the inline result or the handoff notice when
+TIMEOUT elapses.  START-FN is invoked with `(FINISH-FN)' inside a child
+`macher-agent-cancel-scope'.  On handoff, the work scope is reparented
+to BUFFER's root scope so PTC completion does not abort it while
+`gptel-abort' or `kill-buffer' does, and ON-HANDOFF is called with
+`(WORK-SCOPE)'.  When detached work completes, ON-PUSH (or
+`macher-agent-enqueue-push-function') is invoked with
+`(BUFFER LABEL RESULT KIND)'.  HANDOFF controls whether handoff is
+enabled (`:auto', t, or nil)."
+  (cl-check-type callback function)
+  (cl-check-type start-fn function)
+  (let* ((target-buf (or (and (bufferp buffer) (buffer-live-p buffer) buffer)
+                         (current-buffer)))
+         (unit (and (buffer-live-p target-buf) (macher-agent-unit-ensure target-buf)))
+         (captured-inline-skills
+          (when (buffer-live-p target-buf)
+            (let* ((af (or (buffer-local-value 'macher-agent-active-fsm target-buf)
+                           (macher-agent-get-active-fsm)))
+                   (af-info (and af (fboundp 'gptel-fsm-info)
+                                 (ignore-errors (gptel-fsm-info af)))))
+              (copy-sequence (and (macher-agent-plist-p af-info)
+                                  (plist-get af-info :inline-skills))))))
+         (unit-scope (macher-agent-cancel-scope-ensure target-buf))
+         (parent-scope (if (macher-agent-cancel-scope-p macher-agent-active-cancel-scope)
+                           macher-agent-active-cancel-scope
+                         unit-scope))
+         (work-scope (macher-agent-cancel-scope-make-child parent-scope))
+         (_ (setf (macher-agent-cancel-scope-label work-scope) label))
+         (eff-timeout (if (numberp timeout) timeout macher-agent-async-handoff-timeout))
+         (push-fn (or on-push macher-agent-enqueue-push-function))
+         (enable-handoff
+          (and handoff
+               (numberp eff-timeout)
+               (> eff-timeout 0)
+               (functionp push-fn)
+               (or (eq handoff t)
+                   (and (buffer-live-p target-buf)
+                        (or (buffer-local-value 'macher-agent-active-fsm target-buf)
+                            (macher-agent-cancel-scope-p macher-agent-active-cancel-scope))))))
+         (settled nil)
+         (handed-off nil)
+         (handoff-timer nil)
+         (abort-cleanup nil))
+    (when (and unit (eq kind :cli) (eq (macher-agent-unit-state unit) 'running))
+      (macher-agent-unit-set-state target-buf 'sync-cli))
+    (setq abort-cleanup
+          (lambda ()
+            (setq settled t)
+            (when (timerp handoff-timer)
+              (cancel-timer handoff-timer)
+              (setq handoff-timer nil))
+            (when (and unit (eq kind :cli))
+              (setf (macher-agent-unit-detached-clis unit)
+                    (delq work-scope (macher-agent-unit-detached-clis unit)))
+              (when (and (buffer-live-p target-buf)
+                         (eq (macher-agent-unit-state unit) 'sync-cli))
+                (macher-agent-unit-set-state target-buf 'running)))))
+    (macher-agent-cancel-scope-register work-scope abort-cleanup)
+    (let ((finish-fn
+           (lambda (result)
+             (unless (or settled (macher-agent-cancel-scope-aborted-p work-scope))
+               (setq settled t)
+               (when (timerp handoff-timer)
+                 (cancel-timer handoff-timer)
+                 (setq handoff-timer nil))
+               (when (and unit (eq kind :cli))
+                 (setf (macher-agent-unit-detached-clis unit)
+                       (delq work-scope (macher-agent-unit-detached-clis unit)))
+                 (when (and (not handed-off)
+                            (buffer-live-p target-buf)
+                            (eq (macher-agent-unit-state unit) 'sync-cli))
+                   (macher-agent-unit-set-state target-buf 'running))
+                 (when (and handed-off
+                            (buffer-live-p target-buf)
+                            (eq (macher-agent-unit-state unit) 'parked))
+                   (macher-agent-update-parked-header-status target-buf)))
+               (macher-agent-cancel-scope-unregister work-scope abort-cleanup)
+               (macher-agent-cancel-scope-detach work-scope)
+               (if handed-off
+                   (when (and (buffer-live-p target-buf) (functionp push-fn))
+                     (condition-case nil
+                         (funcall push-fn target-buf label result kind captured-inline-skills)
+                       (wrong-number-of-arguments
+                        (funcall push-fn target-buf label result kind))))
+                 (if (buffer-live-p target-buf)
+                     (with-current-buffer target-buf
+                       (funcall callback result))
+                   (funcall callback result)))))))
+      (when enable-handoff
+        (setq handoff-timer
+              (run-at-time
+               eff-timeout nil
+               (lambda ()
+                 (setq handoff-timer nil)
+                 (unless (or settled handed-off
+                             (macher-agent-cancel-scope-aborted-p work-scope))
+                   (setq handed-off t)
+                   (macher-agent-cancel-scope-reparent work-scope unit-scope)
+                   (when (and unit (eq kind :cli))
+                     (cl-pushnew work-scope (macher-agent-unit-detached-clis unit) :test #'eq)
+                     (when (and (buffer-live-p target-buf)
+                                (eq (macher-agent-unit-state unit) 'sync-cli))
+                       (macher-agent-unit-set-state target-buf 'running)))
+                   (when (functionp on-handoff)
+                     (funcall on-handoff work-scope))
+                   (let ((notice
+                          (format
+                           "[ASYNC HANDOFF] %s is still running in the background (exceeded %.1fs sync window).\nIts edits and results are NOT ready or merged yet. Do NOT poll, re-run it, run tests/checks on its work, inspect its target files, or make empty tool calls.\nSTOP calling tools now unless you have completely unrelated independent work — reply briefly in plain text and end your turn; the full output will be pushed to you automatically as soon as it finishes."
+                           (or label "Background operation")
+                           (float eff-timeout))))
+                     (if (buffer-live-p target-buf)
+                         (with-current-buffer target-buf
+                           (funcall callback notice))
+                       (funcall callback notice))))))))
+      (let ((macher-agent-active-cancel-scope work-scope))
+        (condition-case err
+            (funcall start-fn finish-fn)
+          (error
+           (funcall finish-fn (format "ERROR: %s" (error-message-string err))))))
+      work-scope)))
 
 (provide 'macher-agent-gptel)
 ;;; macher-agent-gptel.el ends here

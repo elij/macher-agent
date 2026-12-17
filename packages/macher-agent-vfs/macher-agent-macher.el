@@ -1,6 +1,7 @@
 ;;; macher-agent-macher.el --- Bridge to Macher Core -*- lexical-binding: t; -*-
 
 ;; Author: Elijah Charles
+;; Version: 0.8.3.69
 ;; Package-Requires: ((emacs "30.1") (macher "0.5.2") (macher-agent "0.8.3.66"))
 ;; Keywords: convenience, gptel, llm
 ;; URL: https://github.com/elij/macher-agent

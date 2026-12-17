@@ -422,18 +422,18 @@
                 (expect (macher-agent-sandbox--ptc-primitive-p 'use-skill) :to-be nil)
                 (expect (macher-agent-sandbox--ptc-primitive-p 'spawn_subagent) :to-be t))
 
-              ;; 6. execute_subagents docstring advertises (list string) return type
-              (let* ((exec-tool (macher-agent-resolve-tool "execute_subagents" nil nil ctx))
-                     (doc (macher-agent-sandbox--format-tool-lisp-docstring exec-tool)))
+              ;; 6. delegate_tasks_to_subagents docstring advertises (list string) return type
+              (let* ((del-tool (macher-agent-resolve-tool "delegate_tasks_to_subagents" nil nil ctx))
+                     (doc (macher-agent-sandbox--format-tool-lisp-docstring del-tool)))
                 (expect doc :to-match "(list string)")
                 (expect doc :to-match "(list \"\")")))
           (dolist (sym '(sbx-tx-parent sbx-tx-child sbx-tx-excl-child sbx-tx-redir sbx-tx-toolless))
             (cl-remprop sym 'macher-agent-preset-meta))))))
 
   ;; --------------------------------------------------------------------------
-  ;; Pure ptc_execution.el & 5 orchestration tool scripts loading & execution
+  ;; Pure ptc_execution.el & 4 orchestration tool scripts loading & execution
   ;; --------------------------------------------------------------------------
-  (it "SBX-TOOLS-01: loads pure ptc_execution.el (no ptc-function) and all 5 orchestration tools from sandbox skills dir"
+  (it "SBX-TOOLS-01: loads pure ptc_execution.el (no ptc-function) and all 4 orchestration tools from sandbox skills dir"
     (macher-agent-test-with-git-workspace (root ctx owner-buf)
       (clrhash macher-agent-tools-registry)
       (cl-remprop 'macher-agent-ptc-execution-tool 'ptc-function)
@@ -749,6 +749,72 @@
               (expect out :to-match "alpha:beta")))
         (when (file-directory-p tmp-ws)
           (delete-directory tmp-ws t)))))
+
+  (it "SBX-CLI-03: hands off slow hydrated CLI to unit scope, survives PTC exit, pushes result, and aborts while parked"
+    (let* ((tmp-ws (make-temp-file "sbx-cli-handoff-" t))
+           (ctx (macher-agent-make-context :project-root tmp-ws))
+           (owner-buf (generate-new-buffer "*sbx-cli-03*")))
+      (unwind-protect
+          (with-current-buffer owner-buf
+            (setq-local macher-agent-persistent-context ctx)
+            (setf (macher-agent-context-owner-buffer ctx) owner-buf)
+            (let* ((pushed nil)
+                   (macher-agent-enqueue-push-function
+                    (lambda (buf label result kind)
+                      (push (list buf label result kind) pushed)))
+                   (macher-agent-async-handoff-timeout 0.05)
+                   (macher-agent-sandbox-hydrate-pipeline-function
+                    (lambda (_ctx resolve body-fn)
+                      (funcall body-fn (file-name-as-directory (file-truename tmp-ws)) resolve)))
+                   (slow-cli (gptel-make-tool
+                              :name "slow_cli"
+                              :description "Slow CLI tool."
+                              :category "execution"
+                              :args (macher-agent-sandbox-cli-args :no-subcommand t)
+                              :async t
+                              :function (macher-agent-sandbox-make-cli-function
+                                         :command "sh"
+                                         :subcommand-mode nil
+                                         :vfs t)))
+                   (ptc-out nil)
+                   (ptc-err nil))
+              ;; 1. Slow CLI exceeds 0.05s handoff inside PTC: returns ASYNC HANDOFF, PTC finishes cleanly,
+              ;;    detached CLI survives PTC exit and pushes full output on completion!
+              (macher-agent-sandbox-execute-ptc-script
+               "(slow-cli [\"-c\" \"sleep 0.25 && echo detached-done\"])"
+               ctx owner-buf
+               (lambda (v) (setq ptc-out v))
+               (lambda (e) (setq ptc-err e))
+               '("slow_cli") (list slow-cli))
+              (macher-agent-test-wait-until (lambda () (or ptc-out ptc-err)) 5.0)
+              (expect ptc-err :to-be nil)
+              (expect ptc-out :to-match "\\[ASYNC HANDOFF\\]")
+              ;; Unit cancel scope remains active while parked after PTC exited
+              (expect (macher-agent-cancel-scope-active-p owner-buf) :to-be t)
+              ;; Detached CLI finishes and pushes full result
+              (macher-agent-test-wait-until (lambda () pushed) 5.0)
+              (expect (length pushed) :to-equal 1)
+              (expect (nth 2 (car pushed)) :to-match "detached-done")
+              (expect (nth 3 (car pushed)) :to-equal :cli)
+              (expect (macher-agent-cancel-scope-active-p owner-buf) :to-be nil)
+
+              ;; 2. gptel-abort while parked kills a long-running detached CLI with zero zombie push
+              (setq pushed nil ptc-out nil ptc-err nil)
+              (macher-agent-sandbox-execute-ptc-script
+               "(slow-cli [\"-c\" \"sleep 10 && echo should-never-push\"])"
+               ctx owner-buf
+               (lambda (v) (setq ptc-out v))
+               (lambda (e) (setq ptc-err e))
+               '("slow_cli") (list slow-cli))
+              (macher-agent-test-wait-until (lambda () (or ptc-out ptc-err)) 5.0)
+              (expect ptc-out :to-match "\\[ASYNC HANDOFF\\]")
+              (expect (macher-agent-cancel-scope-active-p owner-buf) :to-be t)
+              (gptel-abort owner-buf)
+              (accept-process-output nil 0.1)
+              (expect (macher-agent-cancel-scope-active-p owner-buf) :to-be nil)
+              (expect pushed :to-be nil)))
+        (when (buffer-live-p owner-buf) (kill-buffer owner-buf))
+        (when (file-directory-p tmp-ws) (delete-directory tmp-ws t)))))
 )
 
 (provide 'test-sandbox)

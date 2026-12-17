@@ -63,54 +63,50 @@
           (kill-buffer buf)))))
 
   ;; --------------------------------------------------------------------------
-  ;; MEM-02: Preserving archived trace nodes when earlier history is truncated
+  ;; MEM-02: Pruned/replaced turns are removed everywhere (never archived);
+  ;;         pre-horizon live turns remain searchable; kill-buffer evicts storage
   ;; --------------------------------------------------------------------------
-  (it "MEM-02: preserves archived trace nodes when earlier buffer history is truncated or omitted"
+  (it "MEM-02: removes pruned and replace_all turns everywhere without archiving and evicts cache on kill-buffer"
     (let ((buf (generate-new-buffer "*test-mem-02*")))
       (unwind-protect
           (with-current-buffer buf
-            (insert "User: Refactor auth module\n")
+            (insert "User: Refactor auth module ALPHA_PRUNE_99\n")
             (insert "Assistant: Checking auth tokens\n")
-            (insert "Assistant: Auth updated\n")
-            ;; 1. Build initial graph
-            (let ((g-initial (macher-agent-zero-mem--get-graph buf)))
-              (expect (macher-agent-zero-mem-graph-p g-initial) :to-be t)
+            (let ((horizon-pt (point)))
+              (insert "User: Post horizon topic BETA_LIVE_88\n")
+              (insert "Assistant: Auth updated\n")
+              ;; 1. With an event horizon active, pre-horizon turn is searchable, post-horizon is excluded
+              (setq-local macher-agent-zero-mem--event-horizon
+                          (list :line (line-number-at-pos horizon-pt)
+                                :offset horizon-pt
+                                :tick (buffer-chars-modified-tick buf)))
+              (let ((g-initial (macher-agent-zero-mem--get-graph buf)))
+                (expect (macher-agent-zero-mem-graph-p g-initial) :to-be t)
+                (expect (macher-agent-zero-mem-search buf "ALPHA_PRUNE_99")
+                        :to-match "ALPHA_PRUNE_99")
+                (expect (macher-agent-zero-mem-search buf "BETA_LIVE_88")
+                        :to-match "No matches found")
 
-              ;; 2. Simulate truncation of earlier turn
-              (goto-char (point-min))
-              (forward-line 1)
-              (delete-region (point-min) (point))
-              (goto-char (point-min))
-              (insert "[... SYSTEM ALERT: macher-agent truncated 1 lines of early history to conserve tokens. If you need this context, use the `search_conversation_history` tool ...]\n\n")
-
-              ;; 3. Re-indexing detects drift and preserves archived trace nodes
-              (let ((g-truncated (macher-agent-zero-mem--get-graph buf)))
-                (expect (macher-agent-zero-mem-graph-p g-truncated) :to-be t)
-                (expect (eq g-initial g-truncated) :to-be nil)
-
-                ;; Refactor auth trace is archived and searchable even though deleted from live buffer
-                (let ((retrieved-auth (macher-agent-zero-mem-retrieve "Refactor auth" g-truncated)))
-                  (expect (length retrieved-auth) :to-be-greater-than 0)
-                  (expect (cl-some (lambda (tr)
-                                     (string-match-p "Refactor auth module"
-                                                     (macher-agent-zero-mem-trace-text tr)))
-                                   retrieved-auth)
-                          :to-be-truthy))
-
-                ;; Live turns remain searchable
-                (let ((retrieved-live (macher-agent-zero-mem-retrieve "Auth updated" g-truncated)))
-                  (expect (length retrieved-live) :to-be-greater-than 0)
-                  (expect (cl-some (lambda (tr)
-                                     (string-match-p "Auth updated"
-                                                     (macher-agent-zero-mem-trace-text tr)))
-                                   retrieved-live)
-                          :to-be-truthy))
-
-                ;; Recall via macher-agent-zero-mem-search finds the archived turn
-                (let ((search-res (macher-agent-zero-mem-search buf "Refactor auth")))
-                  (expect search-res :to-match "Refactor auth module")))))
-        (when (buffer-live-p buf)
-          (kill-buffer buf)))))
+                ;; 2. Removing/pruning the earlier turn removes it EVERYWHERE (no deleted-turn archive!)
+                (goto-char (point-min))
+                (forward-line 2)
+                (delete-region (point-min) (point))
+                (setq-local macher-agent-zero-mem--event-horizon nil)
+                (let ((g-pruned (macher-agent-zero-mem--get-graph buf)))
+                  (expect (macher-agent-zero-mem-graph-p g-pruned) :to-be t)
+                  (expect (eq g-initial g-pruned) :to-be nil)
+                  (expect (macher-agent-zero-mem-retrieve "ALPHA_PRUNE_99" g-pruned) :to-be nil)
+                  (expect (macher-agent-zero-mem-search buf "ALPHA_PRUNE_99")
+                          :to-match "No matches found")
+                  ;; Surviving content remains indexed
+                  (expect (macher-agent-zero-mem-retrieve "BETA_LIVE_88" g-pruned)
+                          :not :to-be nil)))))
+        (let ((bname (and (buffer-live-p buf) (buffer-name buf))))
+          (when (buffer-live-p buf)
+            (kill-buffer buf))
+          ;; 3. kill-buffer-hook evicted buf from global vector storage
+          (when bname
+            (expect (gethash bname macher-agent-zero-mem-vector-storage) :to-be nil))))))
 
   ;; --------------------------------------------------------------------------
   ;; MEM-03: Truncate-buffer pipeline indexes target-buf before deletion

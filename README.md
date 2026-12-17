@@ -1,312 +1,150 @@
-<h1 align="center">macher-agent</h1>
+# macher-agent
 
 https://github.com/user-attachments/assets/35908782-ee2b-4243-8b93-ad8381cfee5c
 
-The `macher-agent` package provides an Emacs-native agent harness. It integrates with `gptel` and `macher` to enable autonomous, multi-agent workflows directly within Emacs buffers.
-
-The architecture operates entirely inside native Emacs buffers rather than external terminal interfaces. Tools and subagents operate as sentinels within dedicated buffers. Subagents coordinate through direct Emacs Lisp callbacks for point-to-point communication. Programmatic tool calling runs within a secure Emacs Lisp sandbox, allowing agents to chain operations and transform data in a single turn.
-
-## Subagent approach
-
-The harness is optimised to execute large numbers of concurrent agents inside a single Emacs session. Each subagent operates on an isolated Virtual File System (VFS) context cloned from its parent. Agents operate non-destructive file modifications and sandboxed Elisp execution that generate a unified diff.
-
-## Integration with gptel
-
-The package integrates with `gptel` across several core boundaries:
-
-- Functions registered in `gptel-prompt-transform-functions` synchronise the Virtual File System, dynamically resolve inline skill mentions (such as `@skill-name`), compile hidden prompt directives, and prune duplicate tool call history prior to transmission.
-- Finite-state machine handlers (`gptel-fsm-handlers`) capture user prompts, inject base64-encoded visual media, protect callback closures, and trigger task completion flushes when execution reaches terminal states.
-- The pre-tool execution hook `gptel-pre-tool-call-functions` enforces strict tool scoping, blocking invocations of tools not permitted in the active skill configuration.
-- Settings such as `gptel-model`, `gptel-backend`, `gptel-system-prompt`, and `gptel-tools` are scoped buffer-locally to allow each agent buffer to maintain an independent identity.
-- Extends `gptel` to persist true-to-source `INIT` to `WAIT` request payloads across user prompts within an active Emacs session (not persisted across restarts) when `macher-agent-wire` is installed and `macher-agent-wire-buffer-mode` is non-nil (default `t`). User-buffer display verbosity follows `gptel`'s `gptel-include-tool-results` (`nil`, `call`, `auto`, or `t`) and `gptel-include-reasoning` (`nil`, `ignore`, `t`, or buffer name) settings independently of wire replay.
-
-## Integration with macher
-
-The package extends `macher` to provide workspace-level isolation and Virtual File System capabilities:
-
-- `macher` context persists until invalidated (clear, merge, or fail-fast out-of-band modification).
-- `macher` tools are wrapped to inject a persistent context.
-- File modifications and buffer edits stage directly in the Virtual File System context. Diffs are generated separately for buffer changes and file modifications, presenting unified diffs for user review before committing changes.
-- Active workspaces and persistent contexts register in `macher-agent-active-workspaces` by project root. Subagents receive isolated child contexts that merge back into the orchestrator context upon task submission.
-- The tool `search_in_workspace` runs `ripgrep` (`rg`) over a synchronised VFS sandbox copy so searches include uncommitted Virtual File System changes without blocking Emacs.
-
-## Plug-in model and pipeline registry
-
-The architecture uses an extensible plug-in model built on ordered pipeline reducers and lifecycle hooks. Custom packages and user configurations extend core behaviour by registering steps into named pipelines with explicit priority depths.
-
-### Pipeline architecture
-
-Pipelines process state property lists sequentially through registered step functions. Steps execute in ascending priority order, where lower integer values execute earlier in the pipeline sequence.
-
-Core pipeline registries include:
-
-- `context-resolution`: Resolves the active `macher-context` from inputs, buffers, payloads, state machines, or workspace directories.
-- `preset-composition`: Merges skill definitions, allowed tools, model parameters, and programmatic tool calling primitives into unified payloads.
-- `transmission`: Hydrates model settings, compiles hidden directives, injects memory tools, and prepares the network payload for `gptel-send`.
-- `artifact-compose`: Packages completed subagent outputs, diffs, and context modifications when a task finishes.
-- `payload-merge`: Merges subagent Virtual File System diffs into the parent orchestrator context.
-
-### Registering pipeline steps
-
-Use `macher-agent-register-pipeline-step` to attach custom logic to a pipeline. The function accepts the pipeline symbol, the step function, and an integer priority.
-
-```elisp
-;; Define a custom transmission step that injects a project header directive
-(defun my-custom-transmission-header-step (state)
-  "Inject a workspace banner into the transmission directives."
-  (let ((banner (format "PROJECT ENVIRONMENT: %s" (macher-agent-root default-directory))))
-    (push banner (macher-agent-transmission-state-directives state)))
-  state)
-
-;; Register the step in the transmission pipeline at priority 65
-(macher-agent-register-pipeline-step
- 'transmission
- #'my-custom-transmission-header-step
- 65)
-
-;; Define a custom context resolution step for custom buffer types
-(defun my-custom-buffer-context-step (state)
-  "Resolve context from specialised buffer-local properties."
-  (if (and (plist-get state :resolved) (null (plist-get state :input)))
-      state
-    (let ((input (plist-get state :input)))
-      (if (and (bufferp input) (buffer-local-value 'my-custom-context-var input))
-          (plist-put state :resolved (buffer-local-value 'my-custom-context-var input))
-        state))))
-
-;; Register the custom context resolver at priority 12
-(macher-agent-register-pipeline-step
- 'context-resolution
- #'my-custom-buffer-context-step
- 12)
-```
-
-### Lifecycle hooks
-
-The framework provides event hooks to monitor task flushes and workspace changes:
-
-- `macher-agent-task-flush-hook`: Runs when a task completes and flushes context data.
-- `macher-agent-vfs-flush-hook`: Runs after the Virtual File System processes file and buffer modifications.
-- `macher-agent-context-mutated-hook`: Runs whenever the Virtual File System context is modified.
-
-```elisp
-;; Example: Hook into task flushes to log completed interactions
-(defun my-task-flush-logger (context)
-  "Log task flush events for CONTEXT."
-  (let ((root (and context (macher-agent-context-project-root context))))
-    (message "Task completed for workspace: %s" root)))
-
-(add-hook 'macher-agent-task-flush-hook #'my-task-flush-logger)
-
-;; Example: Listen for Virtual File System mutations
-(defun my-vfs-mutation-listener (path _context)
-  "React to changes staged at PATH."
-  (message "Workspace path modified in VFS: %s" path))
-
-(add-hook 'macher-agent-context-mutated-hook #'my-vfs-mutation-listener)
-```
-
-## Agent-to-agent communication
-
-Agents interact through point-to-point Agent-to-Agent (A2A) payloads and callback closures.
-
-| Tool | Description | Communication type | Virtual File System synchronisation |
-| --- | --- | --- | --- |
-| `delegate_tasks_to_subagents` | Dispatches tasks synchronously to worker agents and aggregates responses | Direct message dispatch | Merges child diffs upon task submission |
-| `execute_subagents` | Dispatches fire-and-forget background tasks in parallel | Asynchronous dispatch | Staged in child context |
-| `submit_task_result` | Submits completed task output back to the originating caller | Artefact update | Merges Virtual File System diffs |
-| `spawn_subagent` | Creates a named subagent buffer configured with specific skill presets | Lifecycle initialisation | Clones parent context |
-| `send_message` | Sends an asynchronous message to a resident specialist bot buffer | Direct point-to-point message | Transmits instructions directly |
-| `wait_for_message` | Suspends a resident specialist bot until an incoming message arrives | Event suspension | Merges VFS from sender |
-| `wait_for_vfs_semaphore` | Suspends execution until a Virtual File System resource is created or modified | Change notification listener | Synchronises targeted resource path |
-
-## Examples
-
-### Zero-Mem benchmarks (100,000 tokens)
-
-Memory recall beyond the model's `:context-window` snip boundary operates through the `search_conversation_history` tool, to provide a continuous memory. Subagents are also able to access the memory of the originating context using `search_parent_conversation_history`.
-
-1,000 Traces
-
-|Engine         |Time      |GC Cycles|GC Time   |
-|---------------|----------|---------|----------|
-|Float PPR      |0.050142 s|2        |0.034173 s|
-|Fixed-Point PPR|0.028505 s|1        |0.016375 s|
-|Glob           |0.000026 s|0        |0 s       |
-
-5,000 Traces
-
-|Engine         |Time      |GC Cycles|GC Time   |
-|---------------|----------|---------|----------|
-|Float PPR      |0.277900 s|11       |0.200374 s|
-|Fixed-Point PPR|0.142280 s|5        |0.092353 s|
-|Glob           |0.000062 s|0        |0 s       |
-
-10,000 Traces
-
-|Engine         |Time      |GC Cycles|GC Time   |
-|---------------|----------|---------|----------|
-|Float PPR      |0.589837 s|20       |0.429688 s|
-|Fixed-Point PPR|0.293908 s|9        |0.197646 s|
-|Glob           |0.000115 s|0        |0 s       |
-
-### Programmatic tool calling (PTC) for token efficiency
-
-Programmatic tool calling in Emacs Lisp allows complex operations that would otherwise require multiple conversational turns to execute within a single request. The execution runs inside a yielding Emacs Lisp sandbox.
-
-<img alt="PTC" src="https://github.com/user-attachments/assets/299b08c8-0d22-46e9-acee-fc2b631c5d30" />
-
-The tools `list-directory-in-workspace`, `spawn-subagent`, and `delegate-tasks-to-subagents` are exposed as callable primitives:
-
-```elisp
-(let*
-    ((listing (list-directory-in-workspace "" "" ""))
-     (lines (split-string listing "\n"))
-     (file-lines
-      (cl-loop
-       for line in lines when (string-prefix-p "file: " line) collect (substring line 6)))
-     (agent-count (length file-lines))
-     (agent-names (cl-loop for i from 0 below agent-count collect (format "agent-%d" i)))
-     (tasks
-      (cl-loop
-       for path in file-lines for name in agent-names
-       collect (list :buffer_name name
-                     :instructions (format "Read the first paragraph of the file at '%s' and provide a concise summary." path)
-                     :presets (list "macher-agent-worker")))))
-  (if (zerop agent-count)
-      "No files found"
-    (progn
-      (mapcar (lambda (name) (spawn-subagent name (list "macher-agent-worker"))) agent-names)
-      (delegate-tasks-to-subagents tasks))))
-```
-
-### Multi-agent Virtual File System
-
-Each subagent operates on a discrete Virtual File System context within the workspace, featuring automatic conflict detection and merge resolution.
-
-<img alt="VFS" src="https://github.com/user-attachments/assets/123a9010-e39c-4e59-967c-a032a71a52cc" />
+`macher-agent` turns `gptel` and `macher` into a multi-agent workspace inside Emacs. It adds parallel subagents, higher prompt-cache (KV) hit rates across turns, safe staged edits with diff review, long-term conversation memory, Markdown skills, and scheduled/hook triggers — all inside standard Emacs buffers.
 
 ## Installation
 
-### Prerequisites
+Prerequisites: Emacs 30.1+, [`gptel`](https://github.com/karthink/gptel) 0.9.9.6+, and `git` (plus [`macher`](https://github.com/kmontag/macher) 0.5.2+, `rsync`, and optionally `rg` when using the workspace VFS and bundled skills).
 
-Ensure the following utilities and packages are available:
-
-- Emacs 30.1 or higher
-- `gptel` and `macher`
-- Git
-- Rsync
-
-### Package configuration
-
-Install and configure the `macher-agent` monorepo packages using `use-package`:
+Run once interactively (for example in `*scratch*`) to install or update all six packages from `main`:
 
 ```elisp
-(use-package macher-agent
-  :vc (:url "https://github.com/elij/macher-agent"
-       :lisp-dir "packages/macher-agent")
-  :after (gptel macher)
-  :config
-  (macher-agent-install)
-  (add-hook 'gptel-mode-hook
-            (lambda ()
-              (if gptel-mode
-                  (macher-agent-mode 1)
-                (macher-agent-mode -1)))))
-
-(use-package macher-agent-wire
-  :vc (:url "https://github.com/elij/macher-agent"
-       :lisp-dir "packages/macher-agent-wire")
-  :after macher-agent
-  :config
-  (macher-agent-wire-install))
-
-(use-package macher-agent-zero-mem
-  :vc (:url "https://github.com/elij/macher-agent"
-       :lisp-dir "packages/macher-agent-zero-mem")
-  :after macher-agent
-  :config
-  (macher-agent-zero-mem-install))
-
-(use-package macher-agent-sandbox
-  :vc (:url "https://github.com/elij/macher-agent"
-       :lisp-dir "packages/macher-agent-sandbox")
-  :after macher-agent
-  :config
-  (macher-agent-sandbox-install))
-
-(use-package macher-agent-vfs
-  :vc (:url "https://github.com/elij/macher-agent"
-       :lisp-dir "packages/macher-agent-vfs")
-  :after (macher-agent macher-agent-sandbox)
-  :config
-  (macher-agent-vfs-install)
-  (macher-agent-initialize-skills))
-
-(use-package macher-agent-skills
-  :vc (:url "https://github.com/elij/macher-agent"
-       :lisp-dir "packages/macher-agent-skills")
-  :after macher-agent
-  :config
-  (macher-agent-skills-install)
-  (macher-agent-initialize-skills))
+(let ((url "https://github.com/elij/macher-agent.git")
+      (branch "main")
+      (pkgs '("macher-agent"
+              "macher-agent-wire"
+              "macher-agent-zero-mem"
+              "macher-agent-sandbox"
+              "macher-agent-vfs"
+              "macher-agent-skills")))
+  (cl-letf (((symbol-function 'yes-or-no-p)
+             (lambda (prompt)
+               (if (string-prefix-p "Overwrite previous checkout for package " prompt)
+                   t
+                 (y-or-n-p prompt)))))
+    (dolist (pkg pkgs)
+      (package-vc-install
+       (cons (intern pkg)
+             (list :url url
+                   :lisp-dir (format "packages/%s" pkg)
+                   :branch branch))))))
 ```
 
-**NB**: Ensure `(macher-install)` and `(macher-enable)` are executed before macher-agent.
+Then enable it in your init file (after `(macher-install)` and `(macher-enable)`):
 
-## Getting started
+```elisp
+(require 'macher-agent)
+(require 'macher-agent-wire)
+(require 'macher-agent-zero-mem)
+(require 'macher-agent-sandbox)
+(require 'macher-agent-vfs)
+(require 'macher-agent-skills)
 
-1. Initialise a Git repository in your project directory:
+(setq gptel-include-tool-results nil          ; hide tool noise in chat while preserving KV cache hits
+      macher-agent-sandbox-ptc-only t         ; optional: batch multi-step tool calls in one turn
+      macher-agent-vfs-elisp-shims-mode t)    ; optional: file tools as Elisp shims (requires ptc-only t)
 
-```bash
-git init
+(macher-agent-install)
+(macher-agent-initialize-skills)
+
+(add-hook 'gptel-mode-hook
+          (lambda ()
+            (if gptel-mode
+                (macher-agent-mode 1)
+              (macher-agent-mode -1))))
 ```
 
-2. Open or create a file within the project, then start an interactive chat buffer using standard `gptel` or `macher-discuss`.
-3. Interact with the language model directly. The model can inspect files, stage changes in the Virtual File System, evaluate scripts using programmatic tool calling, and dispatch subagents.
+All packages beyond `macher-agent` are optional. See [Installation and Configuration](https://github.com/elij/macher-agent/wiki/Installation-and-Configuration) for selective installs, `use-package` setup, non-Git directory options, and all settings.
 
-## Documentation and wiki
+## Quickstart
 
-For detailed guides, architectural diagrams, and cookbook patterns, refer to the [project wiki](https://github.com/elij/macher-agent/wiki).
+1. Open a `gptel` chat inside a Git project and invoke a bundled workflow:
 
-## References and inspiration
-
-This project draws architectural patterns, memory management concepts, and evaluation methodologies from the following research publications and reference materials:
-
-```bibtex
-@misc{zhang2026ratchet,
-      title={Ratchet: How Reliable Must an LLM Judge Be to Retire a Skill?}, 
-      author={Xing Zhang and Yanwei Cui and Guanghui Wang and Ziyuan Li and Wei Qiu and Bing Zhu and Peiyang He},
-      year={2026},
-      eprint={2605.22148},
-      archivePrefix={arXiv},
-      primaryClass={cs.AI},
-      url={https://arxiv.org/abs/2605.22148}
-}
-
-@misc{tavakoli2025beyondmilliontokens,
-      title={Beyond a Million Tokens: Benchmarking and Enhancing Long-Term Memory in LLMs}, 
-      author={Mohammad Tavakoli and Alireza Salemi and Carrie Ye and Mohamed Abdalla and Hamed Zamani and J. Ross Mitchell},
-      year={2025},
-      eprint={2510.27246},
-      archivePrefix={arXiv},
-      primaryClass={cs.CL},
-      url={https://arxiv.org/abs/2510.27246}
-}
-
-@misc{li2026aiagentbook,
-      title={Deep Understanding of AI Agents: Design Principles and Engineering Practice},
-      author={Bojie Li},
-      year={2026},
-      howpublished={\url{https://github.com/bojieli/ai-agent-book}},
-      url={https://github.com/bojieli/ai-agent-book}
-}
-
-@misc{google2025a2aspec,
-      title={Agent-to-Agent (A2A) Protocol Specification},
-      author={{Google LLC and Linux Foundation}},
-      year={2025},
-      howpublished={\url{https://github.com/google/a2a}},
-      url={https://github.com/google/a2a}
-}
+```markdown
+@plan Add unit tests for auth.el and verify they pass
 ```
+
+```markdown
+@swarm Refactor the parser across lexer.rs and ast.rs and verify with cargo test
+```
+
+Long-running subagents and checks run in the background without blocking Emacs — the header-line shows when a turn is waiting, and the reply streams into your chat automatically when they finish.
+
+2. Review staged workspace edits and apply them to disk from inside the opened diff buffer:
+
+```elisp
+M-x macher-agent-vfs-diff-review
+;; Switch into the opened diff buffer, then:
+M-x macher-agent-vfs-apply-patch
+```
+
+3. Compact a long conversation into a saveable summary (undoable with `C-/`) or branch it into a new chat buffer:
+
+```markdown
+@compact
+```
+
+```elisp
+M-x macher-agent-branch-chat
+```
+
+## Skills and automation
+
+Add reusable agent personas and one-shot commands as Markdown files (`skills/<name>/SKILL.md` or `commands/<name>.md`) in `macher-agent-skill-directories`:
+
+```markdown
+---
+name: "reviewer"
+description: "Focused read-only code reviewer."
+allowed-tools:
+  - read_file_in_workspace
+  - search_in_workspace
+---
+Review the requested files for correctness bugs, edge cases, and missing tests.
+```
+
+Bundled workflows include `@plan`, `@swarm`, `@compact`, `context-manager` (mid-session pruning), `@ratchet-router`, `@skill-creator`, and `@tool-creator`.
+
+You can also wake any chat buffer automatically on schedules or Emacs hooks:
+
+```elisp
+(macher-agent-schedule-trigger 'morning-review "*agent*" "Review open TODOs" "09:00" :repeat 86400)
+(macher-agent-attach-hook-trigger 'compilation-finish-functions "*agent*"
+                                  (lambda (_buf status) (format "Build finished: %s" status)))
+```
+
+## Everyday commands
+
+| Command | Purpose |
+| --- | --- |
+| `M-x macher-agent-vfs-diff-review` | Review staged file and buffer diffs |
+| `M-x macher-agent-vfs-apply-patch` | Apply the reviewed patch to disk (from inside the diff buffer) |
+| `M-x macher-agent-clear-context` | Discard staged edits and reset to disk |
+| `M-x macher-agent-vfs-add-buffer-to-scope` | Allow agents to read and edit an open Emacs buffer |
+| `M-x macher-agent-use-skill` | Switch the current buffer's active skill |
+| `M-x macher-agent-initialize-skills` | Reload skills, commands, and custom tool scripts |
+| `M-x macher-agent-branch-chat` | Clone the current chat, staged edits, and history into a new buffer |
+| `M-x macher-agent-list-triggers` | List active scheduled and hook triggers |
+
+## Capabilities and further reading
+
+- **Higher KV cache hit rates across turns**: Default `gptel` re-parses your chat buffer on each request, which shifts the serialised transcript and breaks provider prompt caching. `macher-agent` keeps multi-turn prompt prefixes stable for better cache hits and lower latency/cost, while letting you hide tool clutter in chat, prune noisy tool outputs mid-session without altering your visible buffer, or compact the whole session cleanly with `@compact`.
+- **Long-term memory past the context window**: Automatically recalls relevant earlier turns once a long conversation rolls beyond the model's context limit, and lets subagents look up context from their parent chat.
+- **Safe staged edits & project checks**: Agents stage file and authorised Emacs buffer edits in memory and can run project build, test, and search tools (`cargo`, `make`, `uv`, `deno`, `rg`, etc.) against those staged changes before anything touches disk.
+- **Multi-agent workflows & faster tool use**: Run parallel subagents, coordinated swarms with verification, agent-to-agent messaging, fire-and-forget background workers, and single-turn scripted tool batches without freezing Emacs.
+
+| Wiki page | Contents |
+| --- | --- |
+| [Installation and Configuration](https://github.com/elij/macher-agent/wiki/Installation-and-Configuration) | Optional package matrix, `use-package` setup, all settings, model `:context-window`, and Claude Code mapping |
+| [VFS, Context, and Memory](https://github.com/elij/macher-agent/wiki/VFS-Context-and-Memory) | Staged diffs and conflicts, buffer scoping, KV-cache history, mid-session pruning, `@compact`, and long-term recall |
+| [Skills and Custom Tools](https://github.com/elij/macher-agent/wiki/Skills-and-Custom-Tools) | Authoring `SKILL.md` and custom CLI tools, bundled skills, dynamic skill switching, and remote-tool skills |
+| [Subagents and Orchestration](https://github.com/elij/macher-agent/wiki/Subagents-and-Orchestration) | Delegation patterns, `@swarm`, fire-and-forget workers, peer messaging, persistent bots, and handoffs |
+| [PTC and Advanced Workflows](https://github.com/elij/macher-agent/wiki/PTC-and-Advanced-Workflows) | Scripted multi-step tool use, Elisp file shims, recursive swarms, graph workflows, and LLM-as-a-judge evals |
+| [Triggers, UI, and Lifecycle](https://github.com/elij/macher-agent/wiki/Triggers-UI-and-Lifecycle) | Scheduled and hook triggers, agent-scheduled follow-ups, subagent pop-ups, inline LaTeX, and branching |
+| [Architecture and Extending](https://github.com/elij/macher-agent/wiki/Architecture-and-Extending) | `gptel`/`macher` integration, pipeline extensions, lifecycle hooks, and harness issue logging |
+
+## References
+
+For research inspirations (Ratchet, Beyond a Million Tokens / Zero-Mem, AI Agent Book, A2A Protocol) and memory benchmarks, see [References and Benchmarks](https://github.com/elij/macher-agent/wiki/References-and-Benchmarks) in the Wiki.

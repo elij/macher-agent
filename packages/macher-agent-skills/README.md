@@ -1,8 +1,8 @@
 # macher-agent-skills
 
-Default skills for `macher-agent`. 
+Default skills for `macher-agent`.
 
-Povides basic subagents, Emacs Lisp tools, and prompts required for common agentic tasks, such as planning, executing code, and reading or modifying workspace buffers. It is designed as a standalone pack that registers itself with the core agent engine.
+Provides orchestration presets, Emacs Lisp tools, and prompts required for common agentic workflows, such as planning, Ratchet routing, message-passing swarms, and JIT skill creation. It is designed as a standalone pack that registers itself with the core agent engine.
 
 ### Installation
 
@@ -16,17 +16,20 @@ If you are using `use-package`, your configuration will look like this:
   :demand t)
 ```
 
-Once loaded, the package will automatically locate its internal directory and register the default skills into the core agent's user interface and orchestration registry.
+Once loaded, the package automatically locates its internal directory and registers the default skills into the core agent's user interface and orchestration registry.
 
 ### Structure
 
-Skills are defined using simple Markdown files. If you explore the source code of this package, you will see folders for different agents (like the planner or the worker). Inside each folder is a `SKILL.md` file containing the frontmatter (defining allowed tools) and the system prompt body.
+Skills are defined using Markdown files with YAML frontmatter (defining `allowed-tools` and optional model overrides) and a system prompt body.
 
-* `macher-agent-plan/`: The simple orchestration skill used to break down user requests.
-* `macher-agent-worker/`: The default general subagent skill used to execute code and modify buffers.
-* `macher-agent-router/`: Implementation of [Ratchet](https://arxiv.org/abs/2605.22148) and generally more reliable than typical planner/work topologies.
-* `macher-agent-synthesiser/`: Paired with `macher-agent-router`.
+* `plan/`: Project planning and JIT worker orchestration via `skill-creator`.
+* `ratchet-router/`: Implementation of [Ratchet](https://arxiv.org/abs/2605.22148) for vertical-slice routing and progressive context accumulation.
+* `ratchet-synthesiser/`: Paired metacognitive preset recommender and evolver for `ratchet-router`.
+* `swarm/`: Zero-VFS message-passing swarm coordinator delegating JIT worker skills to `skill-creator` with optional fail-fast escalation.
+* `swarm-verifier/`: Language-agnostic peer verifier composable with domain presets (such as `rust`).
+* `swarm-monitor/`: LLM watchdog backed by `swarm_watch` and `swarm_nudge` tools in `skills/scripts/`.
+* `skill-creator/`, `skill-converter/`, `tool-creator/`: Meta-skills for authoring and converting skills and Emacs Lisp tools.
 
-### Building Your Own
+### Building your own
 
-This package serves as a perfect template for building your own custom skill packs. You can create a new repository containing just a folder of `SKILL.md` files and a single Elisp file that calls `(macher-agent-api-register-skills-in-directory ...)` to integrate your own agents.
+This package serves as a template for building custom skill packs. Create a repository containing a `skills/` directory of `SKILL.md` files and a single Elisp file calling `(macher-agent-register-skill-directory ...)` to integrate your agents.
