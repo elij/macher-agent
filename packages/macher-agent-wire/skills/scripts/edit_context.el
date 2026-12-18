@@ -3,7 +3,7 @@
 (setq macher-agent-edit-context-tool
       (gptel-make-tool
        :name "edit_context"
-       :description "Prune, compact, or replace completed turns in the current conversation context (reflected in the wire buffer, user-facing buffer, and Zero-Mem graph upon turn completion). Call `inspect_context' first to view valid turn IDs."
+       :description "Prune, compact, or replace completed turns in the current conversation context upon turn completion. Partial edits (`drop_turns', `drop_tool_steps', `compact_turns', `drop_current_tool_steps') update only the shadow wire buffer and Zero-Mem graph without mutating the user-facing display buffer; `replace_all' replaces both the shadow wire buffer and the user-facing chat buffer (falling back to shadow-wire-only if read-only) and resets Zero-Mem. Pruned and replaced turns are removed everywhere including Zero-Mem; call `inspect_context' first to view valid turn IDs."
        :category "execution"
        :include nil
        :args '((:name "drop_turns"
@@ -23,7 +23,7 @@
                (:name "replace_all"
                       :type "string"
                       :optional t
-                      :description "Optional distilled summary string replacing ALL turns in the buffer. Cannot be combined with partial edits.")
+                      :description "Optional distilled summary string replacing ALL turns in both the shadow wire buffer and the user-facing chat buffer (falling back to shadow-wire-only when the chat buffer is read-only) so saved session files persist the compacted state. Cannot be combined with partial edits.")
                (:name "drop_current_tool_steps"
                       :type "boolean"
                       :optional t

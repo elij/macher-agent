@@ -21,10 +21,7 @@
 
   (before-each
     (macher-agent-test-reset-env)
-    (when (hash-table-p macher-agent-vfs-lock-table)
-      (clrhash macher-agent-vfs-lock-table))
-    (when (hash-table-p macher-agent-vfs-lock-queues)
-      (clrhash macher-agent-vfs-lock-queues))
+    (macher-agent-locks-clear-all)
     (macher-agent-sandbox-install)
     (macher-agent-vfs-install))
 
@@ -75,8 +72,10 @@
 
       ;; Define verification tool helper executing inside strict VFS pipeline
       (cl-flet ((run-cmd-in-sbx (cmd callback)
-                  (macher-agent-vfs-run-in-sandbox
-                   ctx cmd callback
+                  (macher-agent-sandbox-run-cli
+                   cmd callback
+                   :context ctx
+                   :format-fn
                    (lambda (code output)
                      (if (= code 0)
                          (format "SUCCESS: %s" (string-trim output))
@@ -161,7 +160,7 @@
            (t2-acquired nil))
 
       ;; 1. Task 1 sends ACQUIRE_LOCK
-      (macher-agent-vfs-a2a-callback
+      (macher-agent-locks-a2a-dispatch
        (list :type 'ACQUIRE_LOCK
              :task-id task-1
              :resource_path resource
@@ -170,19 +169,19 @@
       (expect t1-acquired :to-be t)
 
       ;; 2. Task 2 sends ACQUIRE_LOCK concurrently for same path
-      (macher-agent-vfs-a2a-callback
+      (macher-agent-locks-a2a-dispatch
        (list :type 'ACQUIRE_LOCK
              :task-id task-2
              :resource_path resource
              :callback (lambda (_msg) (setq t2-acquired t))))
       ;; Second task's callback is queued, not fired immediately
       (expect t2-acquired :to-be nil)
-      (let ((queue (gethash resource macher-agent-vfs-lock-queues)))
+      (let ((queue (gethash resource macher-agent-locks-queues)))
         (expect (length queue) :to-equal 1)
         (expect (caar queue) :to-equal task-2))
 
       ;; 3. Task 1 sends RELEASE_LOCK
-      (macher-agent-vfs-a2a-callback
+      (macher-agent-locks-a2a-dispatch
        (list :type 'RELEASE_LOCK
              :task-id task-1
              :resource_path resource))
@@ -190,7 +189,7 @@
       ;; Task 2's callback fires automatically
       (expect t2-acquired :to-be t)
       ;; Clean up Task 2 lock
-      (macher-agent-vfs-release-lock resource task-2)))
+      (macher-agent-locks-release resource task-2)))
 
   ;; --------------------------------------------------------------------------
   ;; SBX-06: Output truncation helper
@@ -215,32 +214,34 @@
   ;; --------------------------------------------------------------------------
   ;; SBX-07: Asynchronous command execution in VFS sandbox
   ;; --------------------------------------------------------------------------
-  (it "SBX-07: executes commands asynchronously via macher-agent-vfs-run-in-sandbox with format-fn and cleanup"
+  (it "SBX-07: executes commands asynchronously via macher-agent-sandbox-run-cli with format-fn and cleanup"
     (macher-agent-test-with-git-workspace (root ctx owner-buf '(("test.txt" . "hello sandbox\n")))
       ;; Modify file in VFS
       (macher-agent-vfs-update-context-file ctx "test.txt" "hello modified vfs\n")
 
       ;; 1. Run command with custom format-fn
       (let ((res-custom nil))
-        (macher-agent-vfs-run-in-sandbox
-         ctx (list "cat" "test.txt")
+        (macher-agent-sandbox-run-cli
+         (list "cat" "test.txt")
          (lambda (res) (setq res-custom res))
-         (lambda (code out) (format "STATUS=%d:%s" code (string-trim out))))
+         :context ctx
+         :format-fn (lambda (code out) (format "STATUS=%d:%s" code (string-trim out))))
         (macher-agent-test-wait-until (lambda () res-custom) 5.0)
         (expect res-custom :to-equal "STATUS=0:hello modified vfs"))
 
       ;; 2. Run shell command string with default formatting on failure
       (let ((res-fail nil))
-        (macher-agent-vfs-run-in-sandbox
-         ctx "echo 'sandbox error' >&2 && exit 7"
-         (lambda (res) (setq res-fail res)))
+        (macher-agent-sandbox-run-cli
+         "echo 'sandbox error' >&2 && exit 7"
+         (lambda (res) (setq res-fail res))
+         :context ctx)
         (macher-agent-test-wait-until (lambda () res-fail) 5.0)
         (expect res-fail :to-match "^ERROR (exit 7):")
         (expect res-fail :to-match "sandbox error"))
 
-      ;; Verify no leaking macher-sandbox-cmd buffers
+      ;; Verify no leaking macher-cli buffers
       (expect (cl-remove-if-not
-               (lambda (b) (string-match-p "\\*macher-sandbox-cmd\\*" (buffer-name b)))
+               (lambda (b) (string-match-p "\\*macher-cli-" (buffer-name b)))
                (buffer-list))
               :to-be nil)))
 
@@ -278,10 +279,10 @@
         (macher-agent-test-wait-until (lambda () (not (file-exists-p captured-dir))) 5.0)
         (expect (file-exists-p captured-dir) :to-be nil))
 
-      ;; 3. macher-agent-vfs-run-in-sandbox without ctx (2 arguments: command resolve-fn)
+      ;; 3. macher-agent-sandbox-run-cli without explicit :context resolves from current buffer
       (let ((res-run-noctx nil))
         (with-current-buffer owner-buf
-          (macher-agent-vfs-run-in-sandbox
+          (macher-agent-sandbox-run-cli
            (list "cat" "code.el")
            (lambda (res) (setq res-run-noctx res))))
         (macher-agent-test-wait-until (lambda () res-run-noctx) 5.0)
@@ -294,12 +295,48 @@
     (macher-agent-test-with-git-workspace (root ctx owner-buf '(("ok.txt" . "ok\n")))
       (let ((macher-agent-sandbox-command-timeout 0.15)
             (res-timeout nil))
-        (macher-agent-vfs-run-in-sandbox
-         ctx "sleep 10"
+        (macher-agent-sandbox-run-cli
+         "sleep 10"
          (lambda (res) (setq res-timeout res))
-         (lambda (_code out) (string-trim out)))
+         :context ctx
+         :label "Sandbox command"
+         :handoff nil
+         :format-fn (lambda (_code out) (string-trim out)))
         (macher-agent-test-wait-until (lambda () res-timeout) 5.0)
-        (expect res-timeout :to-match "^ERROR: Sandbox command timed out")))))
+        (expect res-timeout :to-match "^ERROR: Sandbox command timed out"))))
+
+  ;; --------------------------------------------------------------------------
+  ;; SBX-10: Cancel-scope abort cleans up running sandbox subprocess & directory
+  ;; --------------------------------------------------------------------------
+  (it "SBX-10: aborts in-flight hydrated CLI via cancel scope, removes sandbox dir, and suppresses callback"
+    (macher-agent-test-with-git-workspace (_root ctx owner-buf '(("ok.txt" . "ok\n")))
+      (let ((cb-called nil)
+            (pre-sbx (directory-files temporary-file-directory t "^macher-sandbox-")))
+        (with-current-buffer owner-buf
+          (macher-agent-sandbox-run-cli
+           "sleep 10"
+           (lambda (_res) (setq cb-called t))
+           :context ctx
+           :handoff nil)
+          (macher-agent-test-wait-until
+           (lambda ()
+             (cl-some (lambda (p) (string-prefix-p "macher-cli-" (process-name p)))
+                      (process-list)))
+           5.0)
+          (macher-agent-cancel-scope-abort-buffer owner-buf)
+          (accept-process-output nil 0.15)
+          (expect cb-called :to-be nil)
+          (expect (cl-some (lambda (p)
+                             (and (process-live-p p)
+                                  (string-prefix-p "macher-cli-" (process-name p))))
+                           (process-list))
+                  :to-be nil)
+          (macher-agent-test-wait-until
+           (lambda ()
+             (null (cl-set-difference
+                    (directory-files temporary-file-directory t "^macher-sandbox-")
+                    pre-sbx :test #'equal)))
+           5.0))))))
 
 (provide 'test-vfs-sandbox)
 ;;; test-vfs-sandbox.el ends here

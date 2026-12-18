@@ -1327,21 +1327,8 @@ Also registers resolved tools in `gptel--known-tools'."
           (macher-agent--try-load-skill-from-path path context))))))
 
 (defun macher-agent-initialize-commands (context)
-  "Load flat markdown command files from commands directory into CONTEXT."
+  "Load flat markdown command files into CONTEXT with workspace precedence."
   (cl-check-type context macher-agent-context)
-  (when-let* ((root (macher-agent--context-workspace-root context))
-              (cmds-dir (file-name-as-directory (expand-file-name "commands" root))))
-    (let ((cmd-files (when (file-directory-p cmds-dir)
-                       (directory-files cmds-dir t "\\.md\\'"))))
-      (when-let* ((tracked (macher-agent--get-tracked-workspace-files context)))
-        (dolist (path tracked)
-          (when-let* (((stringp path))
-                      (abs-path (file-truename (expand-file-name path root)))
-                      ((string-prefix-p cmds-dir abs-path))
-                      ((string-match-p "\\.md\\'" abs-path)))
-            (push abs-path cmd-files))))
-      (dolist (file (delete-dups cmd-files))
-        (macher-agent--load-skill-from-path file context))))
   (let ((extra-dirs
          (delete-dups
           (delq nil
@@ -1354,7 +1341,20 @@ Also registers resolved tools in `gptel--known-tools'."
           (dolist (target-dir (list cmds-sibling cmds-child))
             (when (file-directory-p target-dir)
               (dolist (file (directory-files target-dir t "\\.md$"))
-                (macher-agent--load-skill-from-path file context)))))))))
+                (macher-agent--load-skill-from-path file context))))))))
+  (when-let* ((root (macher-agent--context-workspace-root context))
+              (cmds-dir (file-name-as-directory (expand-file-name "commands" root))))
+    (let ((cmd-files (when (file-directory-p cmds-dir)
+                       (directory-files cmds-dir t "\\.md\\'"))))
+      (when-let* ((tracked (macher-agent--get-tracked-workspace-files context)))
+        (dolist (path tracked)
+          (when-let* (((stringp path))
+                      (abs-path (file-truename (expand-file-name path root)))
+                      ((string-prefix-p cmds-dir abs-path))
+                      ((string-match-p "\\.md\\'" abs-path)))
+            (push abs-path cmd-files))))
+      (dolist (file (delete-dups cmd-files))
+        (macher-agent--load-skill-from-path file context)))))
 
 (defun macher-agent--initialize-skills-for-context (context)
   "Load, register, and synchronise skills into CONTEXT without mutating globals."
@@ -1398,6 +1398,10 @@ Also registers resolved tools in `gptel--known-tools'."
            'macher-agent
            (format "Registered plugin skill directory does not exist on disk: %s" pdir)
            :warning))))
+      (when (boundp 'macher-agent-skill-directories)
+        (dolist (dir macher-agent-skill-directories)
+          (when (and dir (file-directory-p dir))
+            (macher-agent-api-register-skills-in-directory dir context))))
       (when ws-root
         (let* ((tracked (macher-agent--get-tracked-workspace-files context))
                (skills-dir (file-name-as-directory (expand-file-name "skills" ws-root)))
@@ -1433,10 +1437,6 @@ Also registers resolved tools in `gptel--known-tools'."
                   (macher-agent-api-register-skills-in-directory dot-skills-dir context)))
             (when (or (file-directory-p ws-root) tracked)
               (macher-agent-api-register-skills-in-directory ws-root context)))))
-      (when (boundp 'macher-agent-skill-directories)
-        (dolist (dir macher-agent-skill-directories)
-          (when (and dir (file-directory-p dir))
-            (macher-agent-api-register-skills-in-directory dir context))))
       (macher-agent-initialize-commands context)
       (dolist (sname (delete-dups stale-ws-names))
         (let ((variants (macher-agent--tool-name-variants sname)))

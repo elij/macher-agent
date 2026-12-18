@@ -51,10 +51,17 @@ define SETUP_DEPS
       (let ((gdir (expand-file-name "../../gptel" default-directory))) \
         (push gdir load-path) \
         (funcall register-local-pkg (expand-file-name "gptel.el" gdir)))) \
-    (let ((core-dir (expand-file-name "../macher-agent" default-directory))) \
-      (when (file-directory-p core-dir) \
-        (push core-dir load-path) \
-        (funcall register-local-pkg (expand-file-name "macher-agent.el" core-dir))))) \
+    (let ((macher-dir (expand-file-name "../../macher" default-directory))) \
+      (when (file-directory-p macher-dir) \
+        (push macher-dir load-path) \
+        (funcall register-local-pkg (expand-file-name "macher.el" macher-dir)))) \
+    (dolist (spec '(("../macher-agent" . "macher-agent.el") \
+                    ("../macher-agent-sandbox" . "macher-agent-sandbox.el") \
+                    ("../macher-agent-vfs" . "macher-agent-vfs.el"))) \
+      (let ((pdir (expand-file-name (car spec) default-directory))) \
+        (when (file-directory-p pdir) \
+          (push pdir load-path) \
+          (funcall register-local-pkg (expand-file-name (cdr spec) pdir)))))) \
   (push (expand-file-name default-directory) load-path))
 endef
 export SETUP_DEPS

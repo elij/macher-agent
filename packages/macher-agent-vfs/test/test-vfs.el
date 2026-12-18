@@ -21,10 +21,7 @@
 
   (before-each
     (macher-agent-test-reset-env)
-    (when (hash-table-p macher-agent-vfs-lock-table)
-      (clrhash macher-agent-vfs-lock-table))
-    (when (hash-table-p macher-agent-vfs-lock-queues)
-      (clrhash macher-agent-vfs-lock-queues))
+    (macher-agent-locks-clear-all)
     (setq macher-agent-vfs-pause-auto-sync nil)
     (macher-agent-sandbox-install)
     (macher-agent-vfs-install))
@@ -73,8 +70,8 @@
               (funcall (get 'macher-agent-write-buffer-in-workspace-tool 'ptc-function)
                        "*in-memory-scratch*" "staged virtual content" ctx)
 
-              ;; Stored as virtual buffer entry in :vfs-buffers (not :contents)
-              (let ((entry (gethash "*in-memory-scratch*" (macher-agent-vfs-buffers ctx))))
+              ;; Stored as virtual buffer entry in unified CoW layer (not file :contents)
+              (let ((entry (macher-agent-vfs-buffer-entry ctx "*in-memory-scratch*")))
                 (expect (macher-agent-vfs-entry-p entry) :to-be t)
                 (expect (macher-agent-vfs-entry-curr entry) :to-equal "staged virtual content"))
               (expect (cl-find "*in-memory-scratch*" (macher-agent-vfs-context-contents ctx)
@@ -108,7 +105,7 @@
 
               ;; 1. Delete virtual buffer entry by passing nil content
               (macher-agent-vfs-update-context-file ctx "*temp-vbuf*" nil)
-              (expect (gethash "*temp-vbuf*" (macher-agent-vfs-buffers ctx)) :to-be nil)
+              (expect (macher-agent-vfs-buffer-entry ctx "*temp-vbuf*") :to-be nil)
 
               ;; 2. Delete physical file entry by passing nil content
               (macher-agent-vfs-update-context-file ctx "tracked.el" nil)
@@ -142,12 +139,12 @@
                      (setq message-captured (apply #'format fmt args)))))
           (macher-agent-vfs-auto-sync-context ctx))
 
-        ;; VFS replaces both orig and curr with new disk content and clears pending-patch
+        ;; VFS replaces both orig and curr with new disk content and resets origin to :baseline
         (let ((entry (cl-find "config.json" (macher-agent-vfs-context-contents ctx)
                               :key #'macher-agent-vfs-entry-path :test #'equal)))
           (expect (macher-agent-vfs-entry-orig entry) :to-equal "{\"version\": 3, \"external\": true}")
           (expect (macher-agent-vfs-entry-curr entry) :to-equal "{\"version\": 3, \"external\": true}")
-          (expect (macher-agent-vfs-entry-pending-patch entry) :to-be nil)
+          (expect (macher-agent-vfs-entry-origin entry) :to-equal :baseline)
           (expect (macher-agent-vfs-entry-modified-p entry) :to-be nil))
 
         ;; Dirty flag is cleared when no other files modified
@@ -389,15 +386,15 @@
       ;; Child 1 and Child 2 cloned from parent context
       (let* ((child1-ctx (macher-agent-clone-context parent-ctx))
              (child2-ctx (macher-agent-clone-context parent-ctx)))
-        ;; Initially both child entries are baseline (pending-patch is nil)
+        ;; Initially both child entries are baseline (origin is :baseline)
         (let ((c1-entry (cl-find "shared.txt"
                                  (macher-agent-vfs-context-contents child1-ctx)
                                  :key #'macher-agent-vfs-entry-path :test #'equal))
               (c2-entry (cl-find "shared.txt"
                                  (macher-agent-vfs-context-contents child2-ctx)
                                  :key #'macher-agent-vfs-entry-path :test #'equal)))
-          (expect (macher-agent-vfs-entry-pending-patch c1-entry) :to-be nil)
-          (expect (macher-agent-vfs-entry-pending-patch c2-entry) :to-be nil))
+          (expect (macher-agent-vfs-entry-origin c1-entry) :to-equal :baseline)
+          (expect (macher-agent-vfs-entry-origin c2-entry) :to-equal :baseline))
 
         ;; Child 1 modifies shared.txt (pending-patch becomes t)
         (macher-agent-vfs-update-context-file child1-ctx "shared.txt" "worker1-content\n")
@@ -453,7 +450,7 @@
   ;; --------------------------------------------------------------------------
   ;; VFS-12
   ;; --------------------------------------------------------------------------
-  (it "VFS-12: releases actor locks and transfers to queued waiters via macher-agent-vfs-release-actor-locks"
+  (it "VFS-12: releases actor locks and transfers to queued waiters via macher-agent-locks-reap-actor"
     (let ((f1 "src/f1.rs")
           (f2 "src/f2.rs")
           (f3 "src/f3.rs")
@@ -462,48 +459,48 @@
       (unwind-protect
           (progn
             ;; Actor 1 holds locks on f1 and f2
-            (macher-agent-vfs-a2a-callback
+            (macher-agent-locks-a2a-dispatch
              (list :type 'ACQUIRE_LOCK :task-id "actor-1" :resource_path f1 :callback #'ignore))
-            (macher-agent-vfs-a2a-callback
+            (macher-agent-locks-a2a-dispatch
              (list :type 'ACQUIRE_LOCK :task-id "actor-1" :resource_path f2 :callback #'ignore))
 
             ;; Actor 2 and Actor 3 wait for f1
-            (macher-agent-vfs-a2a-callback
+            (macher-agent-locks-a2a-dispatch
              (list :type 'ACQUIRE_LOCK :task-id "actor-2" :resource_path f1
                    :callback (lambda (_m) (setq t2-called t))))
-            (macher-agent-vfs-a2a-callback
+            (macher-agent-locks-a2a-dispatch
              (list :type 'ACQUIRE_LOCK :task-id "actor-3" :resource_path f1 :callback #'ignore))
 
             ;; Actor 4 waits for f2
-            (macher-agent-vfs-a2a-callback
+            (macher-agent-locks-a2a-dispatch
              (list :type 'ACQUIRE_LOCK :task-id "actor-4" :resource_path f2
                    :callback (lambda (_m) (setq t4-called t))))
 
             ;; Actor 5 holds f3, Actor 1 is queued on f3
-            (macher-agent-vfs-a2a-callback
+            (macher-agent-locks-a2a-dispatch
              (list :type 'ACQUIRE_LOCK :task-id "actor-5" :resource_path f3 :callback #'ignore))
-            (macher-agent-vfs-a2a-callback
+            (macher-agent-locks-a2a-dispatch
              (list :type 'ACQUIRE_LOCK :task-id "actor-1" :resource_path f3 :callback #'ignore))
 
             ;; Release locks for actor-1
-            (macher-agent-vfs-release-actor-locks '("actor-1"))
+            (macher-agent-locks-reap-actor '("actor-1"))
 
             ;; f1 transferred to actor-2
             (expect t2-called :to-be t)
-            (expect (car (gethash f1 macher-agent-vfs-lock-table)) :to-equal "actor-2")
+            (expect (car (gethash f1 macher-agent-locks-table)) :to-equal "actor-2")
             ;; actor-3 still in queue for f1
-            (expect (length (gethash f1 macher-agent-vfs-lock-queues)) :to-equal 1)
+            (expect (length (gethash f1 macher-agent-locks-queues)) :to-equal 1)
 
             ;; f2 transferred to actor-4
             (expect t4-called :to-be t)
-            (expect (car (gethash f2 macher-agent-vfs-lock-table)) :to-equal "actor-4")
+            (expect (car (gethash f2 macher-agent-locks-table)) :to-equal "actor-4")
 
             ;; actor-1 removed from f3 waiting queue; actor-5 still holds f3
-            (expect (car (gethash f3 macher-agent-vfs-lock-table)) :to-equal "actor-5")
-            (expect (gethash f3 macher-agent-vfs-lock-queues) :to-be nil))
+            (expect (car (gethash f3 macher-agent-locks-table)) :to-equal "actor-5")
+            (expect (gethash f3 macher-agent-locks-queues) :to-be nil))
 
         ;; Cleanup
-        (macher-agent-vfs-release-actor-locks '("actor-2" "actor-3" "actor-4" "actor-5")))))
+        (macher-agent-locks-reap-actor '("actor-2" "actor-3" "actor-4" "actor-5")))))
 
   ;; --------------------------------------------------------------------------
   ;; VFS-13
@@ -585,7 +582,7 @@
               ;; new-file.el and virtual buffer remain staged; dirty flag remains t
               (expect (macher-agent-vfs-read-context-file ctx "new-file.el")
                       :to-equal "(defvar new 1)\n")
-              (expect (gethash "*vfs-14-buf*" (macher-agent-vfs-buffers ctx))
+              (expect (macher-agent-vfs-buffer-entry ctx "*vfs-14-buf*")
                       :not :to-be nil)
               (expect (macher-agent-vfs-context-dirty-p ctx) :to-be t)
 
@@ -1096,7 +1093,7 @@
             (macher-agent-vfs-update-context-file parent-ctx "shared.el" "V4\n")
             (let ((parent-entry (cl-find "shared.el" (macher-agent-vfs-context-contents parent-ctx)
                                          :key #'macher-agent-vfs-entry-path :test #'equal)))
-              (setf (macher-agent-vfs-entry-pending-patch parent-entry) nil))
+              (setf (macher-agent-vfs-entry-origin parent-entry) :baseline))
             (macher-agent-vfs-sync-baseline-context child-ctx parent-ctx)
             (let ((parent-entry (cl-find "shared.el" (macher-agent-vfs-context-contents parent-ctx)
                                          :key #'macher-agent-vfs-entry-path :test #'equal)))
@@ -1185,14 +1182,14 @@
                 (insert "live-v1"))
               (funcall (get 'macher-agent-write-buffer-in-workspace-tool 'ptc-function)
                        "*vfs-24-ephem*" "staged-v2" ctx)
-              (expect (gethash "*vfs-24-ephem*" (macher-agent-vfs-buffers ctx)) :not :to-be nil)
+              (expect (macher-agent-vfs-buffer-entry ctx "*vfs-24-ephem*") :not :to-be nil)
 
               ;; Kill the virtual buffer externally
               (kill-buffer vbuf)
 
-              ;; auto-sync removes the dead entry from :vfs-buffers instead of stranding (nil . nil)
+              ;; auto-sync removes the dead entry cleanly instead of stranding (nil . nil)
               (macher-agent-vfs-auto-sync-context ctx)
-              (expect (gethash "*vfs-24-ephem*" (macher-agent-vfs-buffers ctx)) :to-be nil)
+              (expect (macher-agent-vfs-buffer-entry ctx "*vfs-24-ephem*") :to-be nil)
               (expect (macher-agent-vfs-context-dirty-p ctx) :to-be nil)
 
               ;; Re-stage a fresh virtual buffer, kill it without auto-sync, then multi_edit must fail cleanly (not wrong-type-argument stringp nil)
@@ -1208,7 +1205,7 @@
                   (error (setq err-msg (error-message-string err))))
                 (expect err-msg :to-match "does not exist")
                 (expect err-msg :not :to-match "wrong-type-argument")
-                (expect (gethash "*vfs-24-ephem*" (macher-agent-vfs-buffers ctx)) :to-be nil))
+                (expect (macher-agent-vfs-buffer-entry ctx "*vfs-24-ephem*") :to-be nil))
 
               ;; Scoped read-only buffer can be rendered by macher-agent-vfs-apply-virtual-buffers
               (with-current-buffer ro-buf
@@ -1219,11 +1216,11 @@
                        "*vfs-24-readonly*" "ro-updated" ctx)
               ;; Also insert a missing buffer entry to verify apply-virtual-buffers does not reset it
               (let ((missing-entry (macher-agent-vfs-create-entry
-                                    :path "*vfs-24-missing*" :orig "a" :curr "b" :pending-patch t)))
-                (puthash "*vfs-24-missing*" missing-entry (macher-agent-vfs-buffers ctx))
+                                    :path "*vfs-24-missing*" :kind :buffer :orig "a" :base "a" :curr "b" :origin :local)))
+                (macher-agent-vfs-put-entry ctx missing-entry)
                 (macher-agent-vfs-apply-virtual-buffers ctx)
                 (expect (with-current-buffer ro-buf (buffer-string)) :to-equal "ro-updated")
-                (let ((after-missing (gethash "*vfs-24-missing*" (macher-agent-vfs-buffers ctx))))
+                (let ((after-missing (macher-agent-vfs-buffer-entry ctx "*vfs-24-missing*")))
                   (expect (macher-agent-vfs-entry-orig after-missing) :to-equal "a")
                   (expect (macher-agent-vfs-entry-curr after-missing) :to-equal "b"))))
           (when (buffer-live-p vbuf) (kill-buffer vbuf))
@@ -1424,7 +1421,7 @@
              (lambda (res) (push res ptc-calls))
              (lambda (err) (push err ptc-calls)))
             (macher-agent-test-wait-until
-             (lambda () (gethash "sem-ptc.txt" macher-agent-vfs-callbacks))
+             (lambda () (gethash "sem-ptc.txt" macher-agent-locks-watchers))
              5.0)
             (macher-agent-vfs-update-context-file ctx "sem-ptc.txt" "ptc-payload\n")
             (macher-agent-test-wait-until (lambda () ptc-calls) 5.0)
@@ -1446,6 +1443,7 @@
                          vfs-lib))
              (vfs-root (file-name-directory vfs-file))
              (macher-bridge-file (expand-file-name "macher-agent-macher.el" vfs-root))
+             (locks-file (expand-file-name "macher-agent-locks.el" vfs-root))
              (core-root (file-name-directory (locate-library "macher-agent")))
              (sbx-root (file-name-directory (locate-library "macher-agent-sandbox")))
              (gptel-dir (file-name-directory (locate-library "gptel")))
@@ -1453,12 +1451,13 @@
              (scripts-dir (expand-file-name "skills/scripts" vfs-root))
              (skill-scripts (when (file-directory-p scripts-dir)
                               (directory-files scripts-dir t "\\.el\\'")))
-             (pkg-files (list macher-bridge-file vfs-file))
+             (pkg-files (list macher-bridge-file locks-file vfs-file))
              (all-files (append pkg-files skill-scripts))
              (emacs-bin (expand-file-name invocation-name invocation-directory))
              (out-buf (generate-new-buffer " *vfs-compile-out*")))
         (expect (file-exists-p vfs-file) :to-be t)
         (expect (file-exists-p macher-bridge-file) :to-be t)
+        (expect (file-exists-p locks-file) :to-be t)
         (expect (length skill-scripts) :to-equal 8)
         (unwind-protect
             (dolist (file all-files)
@@ -1589,6 +1588,7 @@
                        vfs-lib))
            (vfs-dir (file-name-directory vfs-file))
            (macher-bridge-file (expand-file-name "macher-agent-macher.el" vfs-dir))
+           (locks-file (expand-file-name "macher-agent-locks.el" vfs-dir))
            (scripts-dir (expand-file-name "skills/scripts" vfs-dir))
            (tests-dir (expand-file-name "test" vfs-dir))
            (re-core-priv (concat "\\bmacher-agent" "--"))
@@ -1598,7 +1598,7 @@
            (re-gptel-priv (concat "\\bgptel" "--"))
            (re-wire (concat "macher-agent-" "wire"))
            (re-zero-mem (concat "macher-agent-" "zero-mem")))
-      (dolist (file (list vfs-file macher-bridge-file))
+      (dolist (file (list vfs-file macher-bridge-file locks-file))
         (expect (file-exists-p file) :to-be t)
         (with-temp-buffer
           (insert-file-contents file)
@@ -1751,7 +1751,272 @@
             (expect (member "insert-file-contents" prims-rw) :to-be-truthy)
             (expect (member "write-region" prims-rw) :to-be-truthy)
             (expect (member "delete-file" prims-rw) :to-be-truthy)
-            (expect (member "rename-file" prims-rw) :to-be-truthy)))))))
+            (expect (member "rename-file" prims-rw) :to-be-truthy))))))
+
+  (it "VFS-31: sync-baseline-context preserves peer-synced modified entry against unmodified peer baseline"
+    (macher-agent-test-with-git-workspace (root parent-ctx _parent-buf)
+      (let* ((file-path (expand-file-name "shared.el" root))
+             (_ (with-temp-file file-path (insert "(orig)")))
+             (w1-ctx (macher-agent-clone-context parent-ctx))
+             (w2-ctx (macher-agent-clone-context parent-ctx))
+             (ver-ctx (macher-agent-clone-context parent-ctx)))
+        ;; W2 reads original file unmodified; W1 edits it
+        (expect (macher-agent-vfs-read-context-file w2-ctx "shared.el") :to-equal "(orig)")
+        (macher-agent-vfs-update-context-file w1-ctx "shared.el" "(w1-edit)")
+        ;; W1 syncs edit into Verifier (origin becomes :peer; Verifier stays non-dirty!)
+        (macher-agent-vfs-sync-baseline-context w1-ctx ver-ctx)
+        (expect (macher-agent-vfs-read-context-file ver-ctx "shared.el") :to-equal "(w1-edit)")
+        (expect (macher-agent-vfs-context-dirty-p ver-ctx) :to-be nil)
+        ;; W2 sends message -> syncs unmodified baseline into Verifier; must NOT clobber W1's edit
+        (macher-agent-vfs-sync-baseline-context w2-ctx ver-ctx)
+        (expect (macher-agent-vfs-read-context-file ver-ctx "shared.el") :to-equal "(w1-edit)")
+        (expect (macher-agent-vfs-context-dirty-p ver-ctx) :to-be nil))))
+
+  (it "VFS-32: unscoped global non-file-backed buffer does not hijack workspace VFS file paths"
+    (macher-agent-test-with-git-workspace (root ctx _owner-buf)
+      (let ((stray-buf (get-buffer-create "src/math.rs")))
+        (unwind-protect
+            (progn
+              (with-current-buffer stray-buf
+                (erase-buffer)
+                (insert "// stale unrelated global buffer"))
+              (expect (macher-agent-vfs--classify-file-path "src/math.rs" root ctx) :to-equal 'file)
+              (expect (macher-agent-vfs--classify-file-path "src/math.rs" root nil) :to-equal 'buffer)
+              (macher-agent-vfs-update-context-file ctx "src/math.rs" "pub fn ok() -> i64 { 42 }\n")
+              (macher-agent-vfs-auto-sync-context ctx)
+              (expect (macher-agent-vfs-read-context-file ctx "src/math.rs")
+                      :to-equal "pub fn ok() -> i64 { 42 }\n")
+              (expect (with-current-buffer stray-buf (buffer-string))
+                      :to-equal "// stale unrelated global buffer"))
+          (when (buffer-live-p stray-buf) (kill-buffer stray-buf))))))
+
+  (it "VFS-33: write_buffer_in_workspace keeps new buffers virtual in VFS until apply and rejects slash file paths"
+    (macher-agent-test-with-git-workspace (root ctx owner-buf)
+      (let ((wb-tool (macher-agent-resolve-tool "write_buffer_in_workspace" nil nil ctx))
+            (vname "*vfs33-virtual-only*"))
+        (unwind-protect
+            (with-current-buffer owner-buf
+              (let ((err-msg nil))
+                (condition-case err
+                    (funcall (get 'macher-agent-write-buffer-in-workspace-tool 'ptc-function)
+                             "src/new_file.rs" "fn main() {}" ctx)
+                  (error (setq err-msg (error-message-string err))))
+                (expect err-msg :to-match "write_file_in_workspace")
+                (expect (get-buffer "src/new_file.rs") :to-be nil))
+              (expect (macher-agent-tool-valid-p wb-tool) :to-be t)
+              (funcall (get 'macher-agent-write-buffer-in-workspace-tool 'ptc-function)
+                       vname "virtual draft content" ctx)
+              (expect (get-buffer vname) :to-be nil)
+              (expect (macher-agent-vfs--classify-file-path vname root ctx) :to-equal 'buffer)
+              (expect (macher-agent-vfs-read-context-file ctx vname)
+                      :to-equal "virtual draft content")
+              (macher-agent-vfs-auto-sync-context ctx)
+              (expect (macher-agent-vfs-read-context-file ctx vname)
+                      :to-equal "virtual draft content")
+              (expect (get-buffer vname) :to-be nil)
+              (macher-agent-vfs-apply-virtual-buffers ctx)
+              (expect (get-buffer vname) :to-be-truthy)
+              (expect (with-current-buffer (get-buffer vname) (buffer-string))
+                      :to-equal "virtual draft content"))
+          (when-let* ((b (get-buffer vname))) (kill-buffer b))
+          (when-let* ((b (get-buffer "src/new_file.rs"))) (kill-buffer b))))))
+
+  (it "VFS-34: verifier merging before worker does not suppress pending-patch or context-mutated-hook on parent"
+    (macher-agent-test-with-git-workspace (root parent-ctx _parent-buf)
+      (let* ((file-path (expand-file-name "existing.el" root))
+             (_ (with-temp-file file-path (insert "(orig)\n")))
+             (w1-ctx (macher-agent-clone-context parent-ctx))
+             (ver-ctx (macher-agent-clone-context parent-ctx))
+             (mutated-paths nil)
+             (hook-fn (lambda (path ctx)
+                        (when (eq ctx parent-ctx)
+                          (push path mutated-paths)))))
+        (add-hook 'macher-agent-context-mutated-hook hook-fn)
+        (unwind-protect
+            (progn
+              ;; Worker edits existing file and creates a skill file
+              (macher-agent-vfs-update-context-file w1-ctx "existing.el" "(worker-edit)\n")
+              (macher-agent-vfs-update-context-file w1-ctx "skills/jit-test/SKILL.md" "---\nname: jit-test\n---\nbody\n")
+              ;; Worker syncs to verifier (pending-patch = nil on verifier)
+              (macher-agent-vfs-sync-baseline-context w1-ctx ver-ctx)
+              ;; Verifier submits and merges into parent BEFORE worker
+              (macher-agent-vfs-merge-contexts parent-ctx ver-ctx)
+              ;; Parent must not receive unflagged modified copies from verifier
+              (expect (macher-agent-vfs--layer-lookup-pair parent-ctx "existing.el") :to-be nil)
+              (expect (macher-agent-vfs--layer-lookup-pair parent-ctx "skills/jit-test/SKILL.md") :to-be nil)
+              ;; Worker submits and merges second: origin must be :local and mutated hook must fire
+              (macher-agent-vfs-merge-contexts parent-ctx w1-ctx)
+              (let ((e1 (car (macher-agent-vfs--layer-lookup-pair parent-ctx "existing.el")))
+                    (e2 (car (macher-agent-vfs--layer-lookup-pair parent-ctx "skills/jit-test/SKILL.md"))))
+                (expect (macher-agent-vfs-entry-origin e1) :to-equal :local)
+                (expect (macher-agent-vfs-entry-origin e2) :to-equal :local)
+                (expect (macher-agent-vfs-entry-curr e1) :to-equal "(worker-edit)\n")
+                (expect (member "existing.el" mutated-paths) :to-be-truthy)
+                (expect (member "skills/jit-test/SKILL.md" mutated-paths) :to-be-truthy)))
+          (remove-hook 'macher-agent-context-mutated-hook hook-fn)))))
+
+  (it "VFS-35: skips VFS Elisp shim replacement when macher-agent-sandbox-bypass is non-nil"
+    (macher-agent-test-with-git-workspace (_root ctx buf)
+      (let* ((macher-agent-vfs-elisp-shims-mode t)
+             (read-tool (gptel-make-tool :name "read_file_in_workspace"
+                                         :description "Read file"
+                                         :args nil
+                                         :function (lambda () "ok")))
+             (write-tool (gptel-make-tool :name "write_file_in_workspace"
+                                          :description "Write file"
+                                          :args nil
+                                          :function (lambda () "ok"))))
+        ;; Non-bypass: Macher file tools are replaced by VFS Elisp shims
+        (with-current-buffer buf
+          (setq-local macher-agent-sandbox-bypass nil))
+        (let* ((st-normal (make-macher-agent-transmission-state
+                           :target-buffer buf :context ctx
+                           :tools (list read-tool write-tool)))
+               (out-normal (macher-agent-vfs--prepare-transmission st-normal))
+               (names-normal (mapcar #'gptel-tool-name
+                                     (macher-agent-transmission-state-tools out-normal))))
+          (expect (member "insert-file-contents" names-normal) :to-be-truthy)
+          (expect (member "write-region" names-normal) :to-be-truthy)
+          (expect (member "read_file_in_workspace" names-normal) :to-be nil))
+        ;; Bypass active: VFS Elisp shims are NOT substituted so host Lisp file primitives run natively
+        (with-current-buffer buf
+          (setq-local macher-agent-sandbox-bypass t))
+        (let* ((st-bypass (make-macher-agent-transmission-state
+                           :target-buffer buf :context ctx
+                           :tools (list read-tool write-tool)))
+               (out-bypass (macher-agent-vfs--prepare-transmission st-bypass))
+               (names-bypass (mapcar #'gptel-tool-name
+                                     (macher-agent-transmission-state-tools out-bypass))))
+          (expect (member "insert-file-contents" names-bypass) :to-be nil)
+          (expect (member "write-region" names-bypass) :to-be nil)
+          (expect (member "read_file_in_workspace" names-bypass) :to-be-truthy)
+          (expect (member "write_file_in_workspace" names-bypass) :to-be-truthy)))))
+
+  ;; --------------------------------------------------------------------------
+  ;; VFS-36: Two-pass re-entrant actor reap, nil-actor release guard, kill-buffer reap
+  ;; --------------------------------------------------------------------------
+  (it "VFS-36: runs two-pass actor reap without stale owner visibility, guards failing wakes, and reaps on kill-buffer"
+    (let ((p1 "src/p1.rs")
+          (p2 "src/p2.rs")
+          (p3 "src/p3.rs")
+          (observed-p2-owner :unset)
+          (actor3-woke nil)
+          (temp-buf (generate-new-buffer "*vfs-36-ephem*")))
+      (unwind-protect
+          (progn
+            ;; actor-1 owns p1 and p2; actor-2 waits on p1 and inspects p2 + grabs p3 re-entrantly
+            (macher-agent-locks-acquire p1 "actor-1" #'ignore)
+            (macher-agent-locks-acquire p2 "actor-1" #'ignore)
+            ;; Nil or mismatched actor cannot force-release p1
+            (expect (macher-agent-locks-release p1 nil) :to-be nil)
+            (expect (macher-agent-locks-release p1 "impostor") :to-be nil)
+            (expect (car (gethash p1 macher-agent-locks-table)) :to-equal "actor-1")
+
+            (macher-agent-locks-acquire
+             p1 "actor-2"
+             (lambda (_msg)
+               ;; During Pass 2, actor-1 must already own ZERO locks (p2 is already unlocked!)
+               (setq observed-p2-owner (car-safe (gethash p2 macher-agent-locks-table)))
+               (macher-agent-locks-acquire p3 "actor-2" #'ignore)))
+
+            ;; Duplicate wait on p1 updates callback instead of duplicating queue entry
+            (macher-agent-locks-acquire p1 "actor-2"
+                                        (lambda (_msg)
+                                          (setq observed-p2-owner (car-safe (gethash p2 macher-agent-locks-table)))
+                                          (macher-agent-locks-acquire p3 "actor-2" #'ignore)))
+            (expect (length (gethash p1 macher-agent-locks-queues)) :to-equal 1)
+
+            (macher-agent-locks-reap-actor '("actor-1"))
+            (expect observed-p2-owner :to-be nil)
+            (expect (car (gethash p1 macher-agent-locks-table)) :to-equal "actor-2")
+            (expect (car (gethash p3 macher-agent-locks-table)) :to-equal "actor-2")
+
+            ;; Crashing wake callback releases lock to next waiter instead of leaking
+            (macher-agent-locks-acquire p1 "crasher" (lambda (_m) (error "boom")))
+            (macher-agent-locks-acquire p1 "actor-3" (lambda (_m) (setq actor3-woke t)))
+            (cl-letf (((symbol-function 'display-warning) #'ignore))
+              (macher-agent-locks-release p1 "actor-2"))
+            (expect actor3-woke :to-be t)
+            (expect (car (gethash p1 macher-agent-locks-table)) :to-equal "actor-3")
+
+            ;; Killing a buffer automatically reaps its locks and path watchers
+            (let ((bname (buffer-name temp-buf)))
+              (macher-agent-locks-acquire "src/kill.rs" bname #'ignore)
+              (macher-agent-locks-watch-path '("src/kill.rs") bname #'ignore)
+              (kill-buffer temp-buf)
+              (expect (gethash "src/kill.rs" macher-agent-locks-table) :to-be nil)
+              (expect (gethash "src/kill.rs" macher-agent-locks-watchers) :to-be nil)))
+        (when (buffer-live-p temp-buf) (kill-buffer temp-buf))
+        (macher-agent-locks-clear-all))))
+
+  ;; --------------------------------------------------------------------------
+  ;; VFS-37: Multi-waiter isolated path watchers & error isolation
+  ;; --------------------------------------------------------------------------
+  (it "VFS-37: supports multiple concurrent path watchers isolated from locks and error-guarded before mutated hook"
+    (macher-agent-test-with-git-workspace (_root ctx _owner-buf)
+      (let* ((w1-res nil)
+             (w2-res nil)
+             (hook-fired nil)
+             (hook-fn (lambda (p c) (when (eq c ctx) (push p hook-fired)))))
+        (add-hook 'macher-agent-context-mutated-hook hook-fn)
+        (unwind-protect
+            (progn
+              (macher-agent-locks-watch-path "watch.txt" "w1"
+                                             (lambda (val)
+                                               (setq w1-res val)
+                                               (error "watcher 1 failed")))
+              (macher-agent-locks-watch-path "watch.txt" "w2"
+                                             (lambda (val) (setq w2-res val)))
+              ;; ACQUIRE_LOCK on same path must NOT steal or consume path watchers
+              (macher-agent-locks-a2a-dispatch
+               (list :type 'ACQUIRE_LOCK :task-id "locker" :resource_path "watch.txt"))
+              (expect (length (gethash "watch.txt" macher-agent-locks-watchers)) :to-equal 2)
+
+              ;; Mutating file wakes BOTH watchers and still runs context-mutated-hook
+              (cl-letf (((symbol-function 'display-warning) #'ignore))
+                (macher-agent-vfs-update-context-file ctx "watch.txt" "hello\n"))
+              (expect w1-res :to-equal "hello\n")
+              (expect w2-res :to-equal "hello\n")
+              (expect (member "watch.txt" hook-fired) :to-be-truthy)
+              (expect (gethash "watch.txt" macher-agent-locks-watchers) :to-be nil))
+          (remove-hook 'macher-agent-context-mutated-hook hook-fn)
+          (macher-agent-locks-clear-all)))))
+
+  ;; --------------------------------------------------------------------------
+  ;; VFS-38: Child revert/delete propagation and sibling merge conflict detection
+  ;; --------------------------------------------------------------------------
+  (it "VFS-38: propagates child reverts and deletions of parent-staged files and flags concurrent sibling merge conflicts"
+    (macher-agent-test-with-git-workspace (_root parent-ctx _parent-buf '(("base.el" . "v0\n") ("race.el" . "r0\n")))
+      ;; 1. Parent stages modification to base.el and creates new.el
+      (macher-agent-vfs-update-context-file parent-ctx "base.el" "v1\n")
+      (macher-agent-vfs-update-context-file parent-ctx "new.el" "created\n")
+      (let ((child (macher-agent-clone-context parent-ctx)))
+        ;; Child reverts base.el back to v0 and deletes parent-created new.el
+        (macher-agent-vfs-update-context-file child "base.el" "v0\n")
+        (macher-agent-vfs-update-context-file child "new.el" nil)
+        (expect (macher-agent-vfs-read-context-file child "base.el") :to-equal "v0\n")
+        (expect (macher-agent-vfs-read-context-file child "new.el") :to-throw 'error)
+        ;; Merging child propagates BOTH revert and deletion cleanly into parent
+        (macher-agent-vfs-merge-contexts parent-ctx child)
+        (expect (macher-agent-vfs-read-context-file parent-ctx "base.el") :to-equal "v0\n")
+        (expect (macher-agent-vfs-read-context-file parent-ctx "new.el") :to-throw 'error)
+        (expect (macher-agent-vfs-context-dirty-p parent-ctx) :to-be nil))
+
+      ;; 2. Two siblings concurrently edit race.el -> second merge flags conflict without dropping edit
+      (let ((w1 (macher-agent-clone-context parent-ctx))
+            (w2 (macher-agent-clone-context parent-ctx)))
+        (macher-agent-vfs-update-context-file w1 "race.el" "w1-change\n")
+        (macher-agent-vfs-update-context-file w2 "race.el" "w2-change\n")
+        (macher-agent-vfs-merge-contexts parent-ctx w1)
+        (let ((e1 (car (macher-agent-vfs--layer-lookup-pair parent-ctx "race.el"))))
+          (expect (macher-agent-vfs-entry-conflict e1) :to-be nil)
+          (expect (macher-agent-vfs-entry-curr e1) :to-equal "w1-change\n"))
+        (cl-letf (((symbol-function 'message) #'ignore))
+          (macher-agent-vfs-merge-contexts parent-ctx w2))
+        (let ((e2 (car (macher-agent-vfs--layer-lookup-pair parent-ctx "race.el"))))
+          (expect (macher-agent-vfs-entry-conflict e2) :to-be t)
+          (expect (macher-agent-vfs-entry-curr e2) :to-equal "w2-change\n")
+          (expect (macher-agent-vfs-context-dirty-p parent-ctx) :to-be t))))))
 
 (provide 'test-vfs)
 ;;; test-vfs.el ends here

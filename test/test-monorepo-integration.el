@@ -367,7 +367,7 @@
                    (lambda (res) (push res sem-calls))
                    (lambda (err) (push err sem-calls)))
                   (macher-agent-test-wait-until
-                   (lambda () (gethash "mono-gate.txt" macher-agent-vfs-callbacks))
+                   (lambda () (gethash "mono-gate.txt" macher-agent-locks-watchers))
                    5.0)
                   (macher-agent-vfs-update-context-file ctx "mono-gate.txt" "unlocked-from-vfs\n")
                   (macher-agent-test-wait-until (lambda () sem-calls) 5.0)
@@ -411,6 +411,9 @@
           (expect macher-agent-search-backend-function :to-be #'macher-agent-search-glob)
           (expect macher-agent-workspace-read-file-function :to-be nil)
           (expect macher-agent-workspace-list-files-function :to-be nil)
+          (expect macher-agent-send-push-turn-function :to-be nil)
+          (expect macher-agent-enqueue-push-function :to-be nil)
+          (expect macher-agent-consume-prompt-suffix-function :to-be nil)
 
           ;; Plugin hooks removed
           (expect (memq #'macher-agent-wire--on-fsm-hijack macher-agent-fsm-hijack-hook) :to-be nil)
@@ -489,21 +492,205 @@
                     (expect (graph-has-p g1 "ZirconiumPhoenix") :to-be t)
                     (expect (graph-has-p g1 "ObsidianFalcon") :to-be t))
                   ;; Prune turn 1 via edit_context -> Zero-Mem graph immediately drops ZirconiumPhoenix
-                  (macher-agent-wire-stage-context-edit orig-buf '(1))
-                  (macher-agent-wire-apply-pending-context-edits orig-buf)
+                  ;; while orig-buf stays strictly display-only and untouched
+                  (let ((orig-before (with-current-buffer orig-buf (buffer-string))))
+                    (macher-agent-wire-stage-context-edit orig-buf '(1))
+                    (macher-agent-wire-apply-pending-context-edits orig-buf)
+                    (expect (with-current-buffer orig-buf (buffer-string)) :to-equal orig-before))
                   (let ((g2 (gethash (buffer-name orig-buf) macher-agent-zero-mem-vector-storage)))
                     (expect (macher-agent-zero-mem-graph-p g2) :to-be t)
                     (expect (graph-has-p g2 "ZirconiumPhoenix") :to-be nil)
                     (expect (graph-has-p g2 "ObsidianFalcon") :to-be t))
-                  ;; Full replace_all -> Zero-Mem graph reflects only the distilled summary
+                  ;; Full replace_all -> replaces both orig-buf and Zero-Mem graph with the distilled summary
                   (macher-agent-wire-stage-context-edit orig-buf nil nil nil "Summary: EmeraldKestrel only.")
                   (macher-agent-wire-apply-pending-context-edits orig-buf)
+                  (let ((live-after-ra (with-current-buffer orig-buf
+                                         (buffer-substring-no-properties (point-min) (point-max)))))
+                    (expect live-after-ra :to-equal "### [Compacted Context]\n\nSummary: EmeraldKestrel only.\n\n### ")
+                    (expect live-after-ra :not :to-match "ObsidianFalcon"))
                   (let ((g3 (gethash (buffer-name orig-buf) macher-agent-zero-mem-vector-storage)))
                     (expect (macher-agent-zero-mem-graph-p g3) :to-be t)
                     (expect (graph-has-p g3 "ObsidianFalcon") :to-be nil)
                     (expect (graph-has-p g3 "EmeraldKestrel") :to-be t))))
             (macher-agent-zero-mem-clear orig-buf t)
-            (macher-agent-wire-clear-buffer orig-buf)))))))
+            (macher-agent-wire-clear-buffer orig-buf))))))
+
+  (it "MONO-07: end-to-end 10s async CLI handoff parks Root and fires wire-only push reply above unsent user draft"
+    (macher-agent-test-reset-env)
+    (macher-agent-test-with-git-workspace (_root ctx root-buf)
+      (let* ((openai (gptel-make-openai "Mono07-OpenAI" :stream nil :models '(gpt-4o)))
+             (macher-agent-async-handoff-timeout 0.05)
+             (handoff-notice nil)
+             (captured-msgs nil)
+             (push-finished nil))
+        (with-current-buffer root-buf
+          (markdown-mode)
+          (setq-local gptel-mode t)
+          (setq-local gptel-backend openai)
+          (setq-local gptel-model 'gpt-4o)
+          (setq-local gptel-stream nil)
+          (setq-local gptel-use-curl nil)
+          (setq-local macher-agent-wire-backend openai)
+          (macher-agent-setup-gptel-buffer)
+          (erase-buffer)
+          (insert "### Run slow check\n\nI started the check.\n")
+          (put-text-property (save-excursion (goto-char (point-min)) (search-forward "I started") (match-beginning 0))
+                             (point-max) 'gptel 'response)
+          (let ((wbuf (macher-agent-wire-buffer-for root-buf t))
+                (ub (set-marker (make-marker) (point-min) root-buf))
+                (ue (set-marker (make-marker) (+ (point-min) 18) root-buf))
+                (fb (set-marker (make-marker) (+ (point-min) 20) root-buf))
+                (fe (set-marker (make-marker) (point-max) root-buf)))
+            (let ((p (macher-agent-wire--insert-synthetic-span
+                      wbuf (with-current-buffer wbuf (point-min))
+                      "### Run slow check" 'user-prompt 1
+                      (list (list :role "user" :content "Run slow check"))
+                      (type-of openai) root-buf ub ue)))
+              (macher-agent-wire--insert-synthetic-span
+               wbuf p "I started the check." 'model-final 1
+               (list (list :role "assistant" :content "I started the check."))
+               (type-of openai) root-buf fb fe)))
+          (setq-local macher-agent-wire-turn-counter 1)
+          ;; User begins typing a new unsent draft at the bottom of root-buf
+          (goto-char (point-max))
+          (insert "\n### My unsent follow-up draft")
+          ;; Launch a hydrated CLI exceeding the 50ms sync window while Root is active
+          (let ((fake-fsm (gptel-make-fsm :state 'TOOL :info (list :buffer root-buf))))
+            (setq-local macher-agent-active-fsm fake-fsm)
+            (macher-agent-unit-set-state root-buf 'running)
+            (macher-agent-sandbox-run-cli
+             '("sh" "-c" "sleep 0.25 && echo MONO07_ASYNC_OK")
+             (lambda (res) (setq handoff-notice res))
+             :context ctx
+             :handoff t
+             :handoff-timeout 0.05))
+          (macher-agent-test-wait-until (lambda () handoff-notice) 3.0)
+          (expect handoff-notice :to-match "\\[ASYNC HANDOFF\\]")
+          ;; Root finishes current turn and parks awaiting detached CLI
+          (setq-local macher-agent-active-fsm nil)
+          (macher-agent-unit-on-turn-end root-buf 'DONE)
+          (expect (macher-agent-unit-state-of root-buf) :to-equal 'parked)
+          ;; Stub transport for the automatic wire-only push continuation turn
+          (let ((mock-send
+                 (lambda (fsm &optional callback)
+                   (let* ((info (gptel-fsm-info fsm))
+                          (cb (or callback (plist-get info :callback)))
+                          (data (plist-get info :data)))
+                     (setq captured-msgs (macher-agent-existing-prompts-from-data data))
+                     (funcall cb "Async check passed!" info)
+                     (gptel--fsm-transition fsm 'DONE)
+                     (setq push-finished t)))))
+            (cl-letf (((symbol-function 'gptel--url-get-response) mock-send)
+                      ((symbol-function 'gptel-curl-get-response) mock-send))
+              (macher-agent-test-wait-until (lambda () push-finished) 5.0)))
+          ;; Push turn delivered MONO07_ASYNC_OK over the wire without putting it in orig_buf
+          (expect (cl-some (lambda (m)
+                             (and (stringp (plist-get m :content))
+                                  (string-match-p "MONO07_ASYNC_OK" (plist-get m :content))))
+                           captured-msgs)
+                  :to-be-truthy)
+          ;; Reply landed ABOVE the unsent draft, draft is preserved intact, no system prompt leaked into orig_buf
+          (let ((buf-str (buffer-string)))
+            (expect buf-str :to-match "Async check passed!")
+            (expect buf-str :to-match "### My unsent follow-up draft")
+            (expect buf-str :not :to-match "SYSTEM ASYNC COMPLETION")
+            (expect (string-match-p "Async check passed!" buf-str)
+                    :to-be-less-than
+                    (string-match-p "### My unsent follow-up draft" buf-str)))))))
+
+  (it "MONO-08: wire-only async push preserves inline @plan PTC delegation tools under ptc-only + elisp-shims"
+    (macher-agent-test-reset-env)
+    (macher-agent-test-with-git-workspace (_root ctx root-buf)
+      (let* ((openai (gptel-make-openai "Mono08-OpenAI"
+                       :host "mock.local"
+                       :stream nil
+                       :endpoint "/v1/chat/completions"
+                       :models '((mock-gpt :capabilities (tool-use) :context-window 128))))
+             (macher-agent-sandbox-ptc-only t)
+             (macher-agent-vfs-elisp-shims-mode t)
+             (macher-agent-async-handoff-timeout 0.05)
+             (base-tool (gptel-make-tool
+                         :name "mono08_base_tool"
+                         :description "Baseline"
+                         :category "test"
+                         :function (lambda () "ok")))
+             (push-ptc-prims nil)
+             (push-inline-skills nil)
+             (push-finished nil)
+             (root-turns 0))
+        (with-current-buffer root-buf
+          (markdown-mode)
+          (setq-local gptel-backend openai)
+          (setq-local gptel-model 'mock-gpt)
+          (setq-local gptel-stream nil)
+          (setq-local gptel-use-curl nil)
+          (setq-local gptel-use-tools t)
+          (setq-local gptel-confirm-tool-calls nil)
+          (setq-local gptel-tools (list base-tool))
+          (gptel-mode 1)
+          (macher-agent-mode 1)
+          (macher-agent-refresh-skills-and-tools ctx)
+          (let ((mock-send
+                 (lambda (fsm &optional callback)
+                   (let* ((info (gptel-fsm-info fsm))
+                          (buf (plist-get info :buffer))
+                          (cb (or callback (plist-get info :callback))))
+                     (if (eq buf root-buf)
+                         (progn
+                           (setq root-turns (1+ root-turns))
+                           (cond
+                            ((= root-turns 1)
+                             (let ((tcs (vector
+                                         (list :id "call_m8_1"
+                                               :type "function"
+                                               :function (list :name "ptc_execution"
+                                                               :arguments (gptel--json-encode
+                                                                           (list :script "(delegate-tasks-to-subagents (vector (list :buffer_name \"*m8-slow*\" :instructions \"Slow work\")))")))))))
+                               (gptel--parse-response openai (list :choices (vector (list :message (list :role "assistant" :content :null :tool_calls tcs)))) info)
+                               (run-at-time 0.01 nil (lambda ()
+                                                       (gptel--fsm-transition fsm)
+                                                       (gptel--fsm-transition fsm)))))
+                            ((= root-turns 2)
+                             ;; After [ASYNC HANDOFF], Root parks
+                             (run-at-time 0.01 nil (lambda ()
+                                                     (gptel--fsm-transition fsm)
+                                                     (funcall cb "Waiting for slow worker..." info)
+                                                     (gptel--fsm-transition fsm))))
+                            (t
+                             ;; Push continuation turn: capture preserved inline skills & PTC primitives!
+                             (setq push-inline-skills (plist-get info :inline-skills))
+                             (setq push-ptc-prims (plist-get info :ptc-primitives))
+                             (run-at-time 0.01 nil (lambda ()
+                                                     (gptel--fsm-transition fsm)
+                                                     (funcall cb "Push continuation complete." info)
+                                                     (gptel--fsm-transition fsm)
+                                                     (setq push-finished t))))))
+                       ;; Slow subagent finishes after 0.25s (> 50ms sync handoff) via ptc_execution
+                       (run-at-time 0.25 nil
+                                    (lambda ()
+                                      (let ((tcs (vector
+                                                  (list :id "call_m8_sub"
+                                                        :type "function"
+                                                        :function (list :name "ptc_execution"
+                                                                        :arguments (gptel--json-encode
+                                                                                    (list :script "(submit-task-result \"M8_SLOW_DONE\")")))))))
+                                        (gptel--parse-response openai (list :choices (vector (list :message (list :role "assistant" :content :null :tool_calls tcs)))) info)
+                                        (gptel--fsm-transition fsm)
+                                        (gptel--fsm-transition fsm)))))))))
+            (cl-letf (((symbol-function 'gptel--url-get-response) mock-send)
+                      ((symbol-function 'gptel-curl-get-response) mock-send))
+              (erase-buffer)
+              (insert "### @plan run slow delegation")
+              (goto-char (point-max))
+              (gptel-send)
+              (macher-agent-test-wait-until
+               (lambda () (and push-finished (eq (macher-agent-unit-state-of root-buf) 'idle)))
+               8.0)))
+          (expect push-inline-skills :to-equal '(plan))
+          (expect (member "delegate_tasks_to_subagents" push-ptc-prims) :to-be-truthy)
+          (expect (member "spawn_subagent" push-ptc-prims) :to-be-truthy)
+          (expect (macher-agent-unit-in-flight-inline-skills (macher-agent-unit-ensure root-buf))
+                  :to-be nil))))))
 
 (provide 'test-monorepo-integration)
 ;;; test-monorepo-integration.el ends here

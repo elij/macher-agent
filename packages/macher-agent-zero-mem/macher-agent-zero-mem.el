@@ -187,10 +187,7 @@ Return a `macher-agent-zero-mem-graph' struct."
     (dolist (raw traces-raw)
       (let* ((text (or (plist-get raw :content) (plist-get raw :text)))
              (ts (or (plist-get raw :timestamp) (float id-counter)))
-             (meta (let ((m (copy-sequence (plist-get raw :metadata))))
-                     (if (plist-get raw :archived)
-                         (plist-put m :archived t)
-                       m)))
+             (meta (copy-sequence (plist-get raw :metadata)))
              (proposed-id (or (plist-get raw :id) id-counter))
              (raw-id (if (gethash proposed-id traces)
                          (progn
@@ -512,14 +509,12 @@ ARGS is a property list supporting `:top-k', `:iterations', `:max-line',
                        (type (plist-get meta :type))
                        (type-allowed (or (null exclude-types)
                                          (not (memq type exclude-types))))
-                       (archived (plist-get meta :archived))
                        (line (or (plist-get meta :line)
                                  (macher-agent-zero-mem-trace-id trace)))
                        (offset (plist-get meta :offset))
                        (within-bounds
-                        (or archived
-                            (and (or (null max-line) (null line) (< line max-line))
-                                 (or (null max-offset) (null offset) (< offset max-offset))))))
+                        (and (or (null max-line) (null line) (< line max-line))
+                             (or (null max-offset) (null offset) (< offset max-offset)))))
                   (and type-allowed within-bounds)))))
            (raw-alignments (macher-agent-zero-mem-align-query query graph))
            (alignments
@@ -890,9 +885,15 @@ disturbing sibling buffers sharing CONTEXT."
 (defvar macher-agent-zero-mem-vector-storage (make-hash-table :test 'equal)
   "Vector storage repository committing interaction histories and trace graphs.")
 
+(defun macher-agent-zero-mem--on-kill-buffer ()
+  "Evict cached Zero-Mem graph and vector storage when current buffer dies."
+  (macher-agent-zero-mem-clear (current-buffer) t))
+
 (defun macher-agent-zero-mem--get-graph (orig-buf &optional context)
-  "Retrieve or re-index the full trace graph for ORIG-BUF.
-Use optional CONTEXT and validate modification ticks and content hashes."
+  "Retrieve or re-index the live trace graph for ORIG-BUF.
+Use optional CONTEXT and validate modification ticks and content hashes.
+Pruned or replaced turns are never archived: the graph strictly reflects
+the current live source buffer."
   (let ((buf (cond ((bufferp orig-buf) orig-buf)
                    ((stringp orig-buf) (get-buffer orig-buf))
                    (t nil))))
@@ -919,73 +920,17 @@ Use optional CONTEXT and validate modification ticks and content hashes."
                 (progn
                   (setf (macher-agent-zero-mem-graph-modified-tick cached-graph) current-tick)
                   cached-graph)
-              (let* ((has-shadow (not (eq source-buf buf)))
-                     (prev-graph (unless has-shadow
-                                   cached-graph))
-                     (raw-traces (macher-agent-zero-mem--buffer-to-traces source-buf))
-                     (new-texts (make-hash-table :test 'equal))
-                     (archived-raw-traces nil))
+              (let ((raw-traces (macher-agent-zero-mem--buffer-to-traces source-buf)))
                 (remhash buf-name macher-agent-zero-mem-vector-storage)
                 (when ctx
                   (macher-agent-zero-mem-set-state ctx nil buf-name))
-                ;; Record active texts in newly parsed traces.
-                (dolist (raw raw-traces)
-                  (let ((txt (or (plist-get raw :content) (plist-get raw :text))))
-                    (when txt
-                      (puthash (string-trim txt) t new-texts))))
-                ;; When previous graph exists, preserve trace nodes not in newly parsed raw-traces.
-                (when prev-graph
-                  (let ((prev-traces
-                         (let ((pt (macher-agent-zero-mem-graph-traces prev-graph)))
-                           (cond
-                            ((hash-table-p pt)
-                             (let (list)
-                               (maphash (lambda (_k v) (push v list)) pt)
-                               (sort list (lambda (a b)
-                                            (< (or (ignore-errors (macher-agent-zero-mem-trace-timestamp a))
-                                                   (ignore-errors (macher-agent-zero-mem-trace-id a)) 0)
-                                               (or (ignore-errors (macher-agent-zero-mem-trace-timestamp b))
-                                                   (ignore-errors (macher-agent-zero-mem-trace-id b)) 0))))))
-                            ((vectorp pt) (append pt nil))
-                            ((listp pt) pt))))
-                        (seen-archived (make-hash-table :test 'equal)))
-                    (dolist (tr prev-traces)
-                      (let* ((txt (or (when (macher-agent-zero-mem-trace-p tr)
-                                        (macher-agent-zero-mem-trace-text tr))
-                                      (plist-get tr :content)
-                                      (plist-get tr :text)
-                                      (when (and (listp tr) (>= (length tr) 2) (stringp (nth 1 tr)))
-                                        (nth 1 tr))))
-                             (trimmed (when txt (string-trim txt))))
-                        (when (and trimmed
-                                   (not (gethash trimmed new-texts))
-                                   (not (gethash trimmed seen-archived)))
-                          (puthash trimmed t seen-archived)
-                          (let* ((meta (let ((m (copy-sequence
-                                                 (or (when (macher-agent-zero-mem-trace-p tr)
-                                                       (macher-agent-zero-mem-trace-metadata tr))
-                                                     (plist-get tr :metadata)))))
-                                         (plist-put m :archived t)))
-                                 (id (or (when (macher-agent-zero-mem-trace-p tr)
-                                           (macher-agent-zero-mem-trace-id tr))
-                                         (plist-get tr :id)))
-                                 (ts (or (when (macher-agent-zero-mem-trace-p tr)
-                                           (macher-agent-zero-mem-trace-timestamp tr))
-                                         (plist-get tr :timestamp))))
-                            (push (list :id id
-                                        :text txt
-                                        :content txt
-                                        :timestamp ts
-                                        :archived t
-                                        :metadata meta)
-                                  archived-raw-traces)))))))
-                (setq archived-raw-traces (nreverse archived-raw-traces))
-                (let* ((all-traces (append archived-raw-traces raw-traces))
-                       (new-graph (when all-traces
-                                    (macher-agent-zero-mem-build-graph
-                                     all-traces current-tick current-hash buf-name))))
+                (let ((new-graph (when raw-traces
+                                   (macher-agent-zero-mem-build-graph
+                                    raw-traces current-tick current-hash buf-name))))
                   (when new-graph
                     (puthash buf-name new-graph macher-agent-zero-mem-vector-storage)
+                    (with-current-buffer buf
+                      (add-hook 'kill-buffer-hook #'macher-agent-zero-mem--on-kill-buffer nil t))
                     (when ctx
                       (macher-agent-zero-mem-set-state ctx new-graph buf-name)))
                   new-graph)))))))))
@@ -1432,18 +1377,9 @@ Return trimmed non-empty string or nil."
               (when (or is-truncated has-dedup)
                 (max (or (and is-truncated horizon-line) 0)
                      (or (and has-dedup dedup-line) 0))))
-             (graph (macher-agent-zero-mem--get-graph orig-buf context))
-             (has-archived (when graph
-                             (let ((found nil)
-                                   (traces (macher-agent-zero-mem-graph-traces graph)))
-                               (when (hash-table-p traces)
-                                 (maphash (lambda (_k tr)
-                                            (when (plist-get (macher-agent-zero-mem-trace-metadata tr) :archived)
-                                              (setq found t)))
-                                          traces))
-                               found))))
+             (graph (macher-agent-zero-mem--get-graph orig-buf context)))
         (if (or (null graph)
-                (and is-self-query (not is-truncated) (not has-archived) (not has-dedup)))
+                (and is-self-query (not is-truncated) (not has-dedup)))
             (format "No matches found in history for: %s" (string-join kws ", "))
           (let* ((retrieved (macher-agent-zero-mem-retrieve
                              kws graph

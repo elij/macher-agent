@@ -3,7 +3,7 @@
 (setq macher-agent-list-buffers-in-workspace-tool
       (gptel-make-tool
        :name "list_buffers_in_workspace"
-       :description "List all buffers you currently have explicit access to. You cannot access buffers outside this list."
+       :description "List non-file-backed Emacs buffers explicitly scoped to this session (for example `*scratch*' or `*eshell*'). Do NOT use to list workspace files on disk; use `list_directory_in_workspace' instead."
        :category "perception"
        :args nil
        :async t
@@ -17,23 +17,22 @@
 (put 'macher-agent-list-buffers-in-workspace-tool 'ptc-function
      (lambda (&optional context)
        (unless (and (fboundp 'macher-agent-vfs-scoped-buffers)
-                    (fboundp 'macher-agent-vfs-buffers))
+                    (fboundp 'macher-agent-vfs-buffer-entries))
          (error "Macher-Agent VFS plugin (`macher-agent-vfs') is not loaded"))
        (let ((ctx (or (macher-agent-resolve-context context)
                       (macher-agent-resolve-context (current-buffer))
                       (macher-agent-resolve-context nil))))
          (when (macher-agent-valid-context-p ctx)
            (let* ((scoped-ht (funcall (symbol-function 'macher-agent-vfs-scoped-buffers) ctx))
-                  (vfs-ht (funcall (symbol-function 'macher-agent-vfs-buffers) ctx))
+                  (buf-entries (funcall (symbol-function 'macher-agent-vfs-buffer-entries) ctx))
                   acc)
              (when (hash-table-p scoped-ht)
                (maphash (lambda (k _v)
                           (unless (member k acc)
                             (push k acc)))
                         scoped-ht))
-             (when (hash-table-p vfs-ht)
-               (maphash (lambda (k _v)
-                          (unless (member k acc)
-                            (push k acc)))
-                        vfs-ht))
+             (dolist (entry buf-entries)
+               (when-let* ((k (macher-agent-vfs-entry-path entry)))
+                 (unless (member k acc)
+                   (push k acc))))
              (nreverse acc))))))

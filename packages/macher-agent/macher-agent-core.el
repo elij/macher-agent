@@ -21,6 +21,26 @@
 
 (defvar gptel-directives)
 
+(cl-defstruct (macher-agent-unit
+               (:constructor make-macher-agent-unit))
+  "Authoritative turn and A2A lifecycle state for an agent buffer.
+Models the finite control state from `TurnLifecycle.tla':
+- `state': `idle', `running', `sync-batch', `sync-cli', `parked',
+  `waiting-msg', `deactivating', `failed', or `disposed'.
+- `lifecycle': `task', `parent-turn', or `session'."
+  (buffer nil)
+  (state 'idle :type symbol)
+  (lifecycle 'session :type symbol)
+  (owner nil)
+  (stop-reasons nil :type list)
+  (active-batch nil)
+  (detached-clis nil :type list)
+  (pending-push nil :type list)
+  (in-flight-push nil :type list)
+  (push-timer nil)
+  (reap-timer nil)
+  (wait-timer nil))
+
 (cl-defstruct (macher-agent-session
                (:constructor make-macher-agent-session)
                (:copier copy-macher-agent-session))
@@ -179,6 +199,15 @@ Expected plist keys include `:line', `:offset', `:dedup-line',
 (defvar macher-agent-rebuild-prompts-function nil
   "Function rebuilding prompts for `(BUF BACKEND TOOL-USE &optional INFO)'.")
 
+(defvar macher-agent-send-push-turn-function nil
+  "Function `(BUF PUSH-PROMPT &rest ARGS)' sending a wire-only push turn.")
+
+(defvar macher-agent-consume-prompt-suffix-function nil
+  "Function `(BUF FSM)' draining queued push items as a wire-only suffix.")
+
+(defvar macher-agent-enqueue-push-function nil
+  "Function `(BUF LABEL RESULT &optional KIND)' queuing an async push result.")
+
 (defvar macher-agent-install-hook nil
   "Hook run by `macher-agent-install' to install plugin integrations.")
 
@@ -234,7 +263,7 @@ Expected plist keys include `:line', `:offset', `:dedup-line',
   "Hook run with ACTOR-IDS list when a sub-agent buffer is reaped.")
 
 (defvar macher-agent-buffer-flush-hook nil
-  "Hook run with TARGET-BUF when an agent turn finishes and flushes.")
+  "Hook run with `(TARGET-BUF &optional FSM-STATE)' when an agent turn ends.")
 
 (defvar macher-agent--allow-lazy-init nil
   "When non-nil, allow lazy initialisation of workspace context.")
@@ -303,79 +332,50 @@ When nil or non-positive, no timeout timer is armed."
 
 ;;; Dedicated Callback Registries
 
-(defvar macher-agent-pending-callbacks (make-hash-table :test 'equal)
-  "Unified callback registry synchronised with task, wake, and resource tables.")
-
 (defvar macher-agent-task-callbacks (make-hash-table :test 'equal)
   "Registry mapping task-id strings to parent completion callbacks.")
 
 (defvar macher-agent-wake-callbacks (make-hash-table :test 'equal)
   "Registry mapping suspended sub-agent buffer names to wake callbacks.")
 
-(defvar macher-agent-vfs-callbacks (make-hash-table :test 'equal)
-  "Registry mapping resource keys to pending lock or mutation callbacks.")
-
 (defun macher-agent-register-task-callback (task-id cb)
   "Register task completion callback CB for TASK-ID."
-  (puthash task-id cb macher-agent-task-callbacks)
-  (puthash task-id cb macher-agent-pending-callbacks))
+  (puthash task-id cb macher-agent-task-callbacks))
 
 (defun macher-agent-get-task-callback (task-id)
   "Lookup task completion callback for TASK-ID."
-  (or (gethash task-id macher-agent-task-callbacks)
-      (gethash task-id macher-agent-pending-callbacks)))
+  (gethash task-id macher-agent-task-callbacks))
 
 (defun macher-agent-pop-task-callback (task-id)
   "Remove and return task completion callback for TASK-ID."
-  (let ((cb (macher-agent-get-task-callback task-id)))
+  (let ((cb (gethash task-id macher-agent-task-callbacks)))
     (remhash task-id macher-agent-task-callbacks)
-    (remhash task-id macher-agent-pending-callbacks)
     cb))
 
 (defun macher-agent-register-wake-callback (buf-name cb)
   "Register wake callback CB for suspended buffer BUF-NAME."
-  (puthash buf-name cb macher-agent-wake-callbacks)
-  (puthash buf-name cb macher-agent-pending-callbacks))
+  (puthash buf-name cb macher-agent-wake-callbacks))
 
 (defun macher-agent-get-wake-callback (buf-name)
   "Lookup wake callback for suspended buffer BUF-NAME."
-  (or (gethash buf-name macher-agent-wake-callbacks)
-      (gethash buf-name macher-agent-pending-callbacks)))
+  (gethash buf-name macher-agent-wake-callbacks))
 
 (defun macher-agent-pop-wake-callback (buf-name)
   "Remove and return wake callback for suspended buffer BUF-NAME."
-  (let ((cb (macher-agent-get-wake-callback buf-name)))
+  (let ((cb (gethash buf-name macher-agent-wake-callbacks)))
     (remhash buf-name macher-agent-wake-callbacks)
-    (remhash buf-name macher-agent-pending-callbacks)
-    cb))
-
-(defun macher-agent-register-vfs-callback (resource-key cb)
-  "Register VFS callback CB for RESOURCE-KEY."
-  (puthash resource-key cb macher-agent-vfs-callbacks)
-  (puthash resource-key cb macher-agent-pending-callbacks))
-
-(defun macher-agent-get-vfs-callback (resource-key)
-  "Return VFS callback registered for RESOURCE-KEY."
-  (or (gethash resource-key macher-agent-vfs-callbacks)
-      (gethash resource-key macher-agent-pending-callbacks)))
-
-(defun macher-agent-pop-vfs-callback (resource-key)
-  "Remove and return VFS callback for RESOURCE-KEY."
-  (let ((cb (macher-agent-get-vfs-callback resource-key)))
-    (remhash resource-key macher-agent-vfs-callbacks)
-    (remhash resource-key macher-agent-pending-callbacks)
     cb))
 
 ;;; Buffer-Local Variables
+
+(defvar-local macher-agent-unit nil
+  "Authoritative `macher-agent-unit' lifecycle struct for current buffer.")
 
 (defvar-local macher-agent-is-workspace nil
   "Flag whether current buffer is initialised as a Macher Agent workspace.")
 
 (defvar-local macher-agent-active-fsm nil
   "Store active finite-state machine (FSM) instance for current buffer.")
-
-(defvar-local macher-agent-fsm-id nil
-  "Buffer-local identifier bridging user interface buffers to the state machine.")
 
 (defvar-local macher-agent-routing-stack nil
   "Stack of routing frame property lists for current sub-agent buffer.")
@@ -391,18 +391,6 @@ When nil or non-positive, no timeout timer is armed."
 
 (defvar-local macher-agent-current-task-id nil
   "Store active awaited task ID for current sub-agent execution.")
-
-(defvar-local macher-agent-is-ephemeral nil
-  "Flag whether the current buffer is an ephemeral sub-agent.")
-
-(defvar-local macher-agent-explicitly-persistent nil
-  "Non-nil when buffer is an explicitly persistent sub-agent.")
-
-(defvar-local macher-agent-ready-to-reap nil
-  "Flag whether the sub-agent buffer is ready for garbage collection.")
-
-(defvar-local macher-agent-task-finished nil
-  "Flag whether the current sub-agent task has finished execution.")
 
 (defvar-local macher-agent-task-result nil
   "Store the task result string or payload for the current agent execution.")
@@ -437,15 +425,12 @@ When nil or non-positive, no timeout timer is armed."
 (defvar-local macher-agent-preset-request-params nil
   "Last `gptel--request-params' value installed locally by a skill or preset.")
 
+(put 'macher-agent-unit 'permanent-local t)
 (put 'macher-agent-is-workspace 'permanent-local t)
 (put 'macher-agent-active-fsm 'permanent-local t)
 (put 'macher-agent-disable-local-tools 'permanent-local t)
 (put 'macher-agent-preset-request-params 'permanent-local t)
 (put 'macher-agent-current-task-id 'permanent-local t)
-(put 'macher-agent-is-ephemeral 'permanent-local t)
-(put 'macher-agent-explicitly-persistent 'permanent-local t)
-(put 'macher-agent-ready-to-reap 'permanent-local t)
-(put 'macher-agent-task-finished 'permanent-local t)
 (put 'macher-agent-task-result 'permanent-local t)
 (put 'macher-agent-presets 'permanent-local t)
 (put 'macher-agent-cached-presets 'permanent-local t)
@@ -458,7 +443,6 @@ When nil or non-positive, no timeout timer is armed."
 (put 'macher-agent-submit-recovery-pending 'permanent-local t)
 (put 'macher-agent-turn-submission-delivered 'permanent-local t)
 (put 'macher-agent-persistent-context 'permanent-local t)
-(put 'macher-agent-fsm-id 'permanent-local t)
 
 (defvar macher-agent-preset-cleared-hook nil
   "Hook run with `(BUF CONTEXT)' when diverged presets are cleared.
@@ -618,15 +602,96 @@ Triggered when buffer-local `macher-agent-presets' diverge and are reset.")
         (kill-local-variable 'macher-agent-cached-presets))))
   nil)
 
-(defun macher-agent-ready-to-reap-p (&optional buffer)
-  "Check whether BUFFER is ready to be reaped."
-  (let ((buf (or buffer (current-buffer))))
+(defun macher-agent-unit-ensure (&optional buffer)
+  "Return or initialise the `macher-agent-unit' struct for BUFFER."
+  (let ((buf (or (and (bufferp buffer) (buffer-live-p buffer) buffer)
+                 (current-buffer))))
     (when (buffer-live-p buf)
       (with-current-buffer buf
-        (or (bound-and-true-p macher-agent-ready-to-reap)
-            (when-let* ((ctx (bound-and-true-p macher-agent-persistent-context))
-                        ((macher-agent-context-p ctx)))
-              (eq (macher-agent-session-state (macher-agent-context-session ctx)) :reapable)))))))
+        (if (macher-agent-unit-p macher-agent-unit)
+            (progn
+              (setf (macher-agent-unit-buffer macher-agent-unit) buf)
+              macher-agent-unit)
+          (setq-local macher-agent-unit (make-macher-agent-unit :buffer buf)))))))
+
+(defun macher-agent-unit-state-of (&optional buffer)
+  "Return the control state symbol of BUFFER's `macher-agent-unit'."
+  (when-let* ((u (macher-agent-unit-ensure buffer)))
+    (macher-agent-unit-state u)))
+
+(defun macher-agent-unit-lifecycle-of (&optional buffer)
+  "Return the lifecycle symbol (`task', `parent-turn', or `session') for BUFFER."
+  (when-let* ((u (macher-agent-unit-ensure buffer)))
+    (macher-agent-unit-lifecycle u)))
+
+(defun macher-agent-unit-persistent-p (&optional buffer)
+  "Return non-nil when BUFFER lifecycle is `session' or `parent-turn'."
+  (not (eq (macher-agent-unit-lifecycle-of buffer) 'task)))
+
+(defun macher-agent-unit-set-state (buf new-state)
+  "Transition BUF's `macher-agent-unit' to NEW-STATE and sync session state."
+  (when (and (bufferp buf) (buffer-live-p buf))
+    (let ((u (macher-agent-unit-ensure buf)))
+      (setf (macher-agent-unit-state u) new-state)
+      (with-current-buffer buf
+        (when-let* ((ctx (bound-and-true-p macher-agent-persistent-context))
+                    ((macher-agent-context-p ctx)))
+          (setf (macher-agent-session-state (macher-agent-context-session ctx))
+                (pcase new-state
+                  ('idle :idle)
+                  ('running :running)
+                  ('sync-batch :running)
+                  ('sync-cli :running)
+                  ('parked :parked)
+                  ('waiting-msg :suspended)
+                  ('deactivating :running)
+                  ('failed :failed)
+                  ('disposed :disposed)
+                  (_ :idle)))))
+      new-state)))
+
+(defun macher-agent-unit-set-lifecycle (buf lifecycle &optional owner)
+  "Set LIFECYCLE (`task', `parent-turn', or `session') and optional OWNER on BUF."
+  (when (and (bufferp buf) (buffer-live-p buf))
+    (let ((u (macher-agent-unit-ensure buf)))
+      (setf (macher-agent-unit-lifecycle u) lifecycle)
+      (setf (macher-agent-unit-owner u)
+            (if (eq lifecycle 'session) nil owner))
+      (with-current-buffer buf
+        (when-let* ((ctx (bound-and-true-p macher-agent-persistent-context))
+                    ((macher-agent-context-p ctx)))
+          (setf (macher-agent-session-lifecycle (macher-agent-context-session ctx))
+                (pcase lifecycle
+                  ('task :ephemeral)
+                  ('parent-turn :parent-turn)
+                  (_ :persistent)))))
+      u)))
+
+(defun macher-agent-unit-has-detached-work-p (unit)
+  "Return non-nil when UNIT owns an active delegated batch or detached CLIs."
+  (and (macher-agent-unit-p unit)
+       (or (not (null (macher-agent-unit-active-batch unit)))
+           (not (null (macher-agent-unit-detached-clis unit))))))
+
+(defun macher-agent-unit-has-async-pending-p (unit)
+  "Return non-nil when UNIT has detached work or queued push results."
+  (and (macher-agent-unit-p unit)
+       (or (macher-agent-unit-has-detached-work-p unit)
+           (not (null (macher-agent-unit-pending-push unit))))))
+
+(defun macher-agent-unit-in-flight-inline-skills (unit)
+  "Return deduplicated inline skill symbols carried by UNIT's `in-flight-push'."
+  (when (macher-agent-unit-p unit)
+    (let ((acc nil))
+      (dolist (item (macher-agent-unit-in-flight-push unit))
+        (dolist (sk (plist-get item :inline-skills))
+          (unless (memq sk acc)
+            (push sk acc))))
+      (nreverse acc))))
+
+(defun macher-agent-unit-disposed-p (&optional buffer)
+  "Return non-nil when BUFFER's unit has been synchronously disposed."
+  (eq (macher-agent-unit-state-of buffer) 'disposed))
 
 (defun macher-agent-remove-active-subagent-registries (child-buf &optional fallback-buf)
   "Clear registries tied to CHILD-BUF or optional FALLBACK-BUF."
@@ -637,6 +702,8 @@ Triggered when buffer-local `macher-agent-presets' diverge and are reset.")
                  (and (stringp child-buf) (get-buffer child-buf))))))
     (cl-check-type buf buffer)
     (let ((child-name (buffer-name buf)))
+      (when (and child-name (fboundp 'macher-agent-pop-wake-callback))
+        (macher-agent-pop-wake-callback child-name))
       (when (boundp 'macher-agent-active-subagents)
         (setq macher-agent-active-subagents
               (cl-delete-if (lambda (entry)

@@ -25,6 +25,7 @@
 (require 'macher-agent)
 (require 'macher-agent-sandbox)
 (require 'macher-agent-macher)
+(require 'macher-agent-locks)
 
 (declare-function mailcap-file-name-to-mime-type "mailcap" (file-name))
 
@@ -53,14 +54,22 @@ in-memory workspace VFS overlay."
     (when (file-directory-p dir)
       dir)))
 
+(defcustom macher-agent-vfs-rsync-timeout 60.0
+  "Maximum seconds to wait for Git/rsync sandbox hydration before aborting."
+  :type 'number
+  :group 'macher-agent)
+
 (cl-defstruct (macher-agent-vfs-entry
                (:constructor macher-agent-vfs-create-entry)
                (:copier macher-agent-vfs-copy-entry))
-  "Virtual file system entry tuple representing a managed file or buffer."
+  "Unified Copy-on-Write VFS entry representing a workspace file or buffer."
   (path nil :type (or null string))
+  (kind :file :type symbol)
   (orig nil :type (or null string))
+  (base nil :type (or null string))
   (curr nil :type (or null string))
-  (pending-patch t :type boolean)
+  (origin :local :type symbol)
+  (conflict nil :type boolean)
   (stat-mtime nil)
   (stat-size nil)
   (stat-inode nil))
@@ -70,7 +79,6 @@ in-memory workspace VFS overlay."
   "Copy-on-write VFS entry layer with an immutable parent chain."
   (parent nil)
   (entries (make-hash-table :test #'equal))
-  (tombstones (make-hash-table :test #'equal))
   (owner nil)
   (frozen nil :type boolean))
 
@@ -96,12 +104,6 @@ in-memory workspace VFS overlay."
   "Time-to-live in seconds for cached workspace file listings.")
 
 (defvar macher-tool-output-max-length)
-
-(defvar macher-agent-vfs-lock-table (make-hash-table :test 'equal)
-  "Hash table tracking resource path locks in VFS.")
-
-(defvar macher-agent-vfs-lock-queues (make-hash-table :test 'equal)
-  "Hash table tracking waiting lock acquisition queues per resource path.")
 
 (defvar macher-agent-vfs-pause-auto-sync nil
   "When non-nil, `macher-agent-vfs-auto-sync-context' will silently abort.")
@@ -150,31 +152,52 @@ in-memory workspace VFS overlay."
       (macher-agent-vfs--set-state
        ctx (plist-put (copy-sequence state) :contents-cache nil)))))
 
+(defun macher-agent-vfs--layer-key (kind norm-path)
+  "Return the unified layer hash key for KIND (`:file' or `:buffer') and NORM-PATH."
+  (if (eq kind :buffer)
+      (cons :buffer norm-path)
+    norm-path))
+
+(defun macher-agent-vfs--entry-absent-p (entry)
+  "Return non-nil when ENTRY is an absent/deleted shadow sentinel."
+  (and (macher-agent-vfs-entry-p entry)
+       (null (macher-agent-vfs-entry-orig entry))
+       (null (macher-agent-vfs-entry-curr entry))))
+
+(defun macher-agent-vfs--entry-locally-dirty-p (entry)
+  "Return non-nil when ENTRY represents a local uncommitted change or conflict."
+  (and (macher-agent-vfs-entry-p entry)
+       (eq (macher-agent-vfs-entry-origin entry) :local)
+       (or (macher-agent-vfs-entry-modified-p entry)
+           (macher-agent-vfs-entry-conflict entry))))
+
+(defun macher-agent-vfs--project-entry (entry layer owner-tok)
+  "Return ENTRY directly when LAYER is owned by OWNER-TOK, else `:baseline'."
+  (if (eq (macher-agent-vfs-layer-owner layer) owner-tok)
+      entry
+    (let ((proj (macher-agent-vfs-copy-entry entry)))
+      (setf (macher-agent-vfs-entry-origin proj) :baseline
+            (macher-agent-vfs-entry-base proj) (macher-agent-vfs-entry-curr entry)
+            (macher-agent-vfs-entry-conflict proj) nil)
+      proj)))
+
 (defun macher-agent-vfs--ensure-layer (ctx)
-  "Return the active `macher-agent-vfs-layer' for CTX, migrating legacy lists."
+  "Return the active unified `macher-agent-vfs-layer' for CTX."
   (let* ((state (macher-agent-vfs--get-state ctx))
          (layer (plist-get state :layer)))
     (if (macher-agent-vfs-layer-p layer)
         layer
       (let* ((tok (or (plist-get state :owner-token) (list 'vfs-owner)))
-             (legacy (plist-get state :contents))
-             (entries (make-hash-table :test #'equal :size (max 16 (length legacy))))
              (new-layer (macher-agent-vfs--make-layer
                          :parent nil
-                         :entries entries
-                         :tombstones (make-hash-table :test #'equal)
+                         :entries (make-hash-table :test #'equal)
                          :owner tok
-                         :frozen nil)))
-        (dolist (e legacy)
-          (when (and (macher-agent-vfs-entry-p e)
-                     (stringp (macher-agent-vfs-entry-path e)))
-            (puthash (macher-agent-vfs-entry-path e) e entries)))
-        (let ((new-state (copy-sequence state)))
-          (setq new-state (plist-put new-state :owner-token tok))
-          (setq new-state (plist-put new-state :layer new-layer))
-          (setq new-state (plist-put new-state :contents nil))
-          (setq new-state (plist-put new-state :contents-cache nil))
-          (macher-agent-vfs--set-state ctx new-state))
+                         :frozen nil))
+             (new-state (copy-sequence state)))
+        (setq new-state (plist-put new-state :owner-token tok))
+        (setq new-state (plist-put new-state :layer new-layer))
+        (setq new-state (plist-put new-state :contents-cache nil))
+        (macher-agent-vfs--set-state ctx new-state)
         new-layer))))
 
 (defun macher-agent-vfs--ensure-writable-layer (ctx)
@@ -186,7 +209,6 @@ in-memory workspace VFS overlay."
              (child-layer (macher-agent-vfs--make-layer
                            :parent layer
                            :entries (make-hash-table :test #'equal)
-                           :tombstones (make-hash-table :test #'equal)
                            :owner tok
                            :frozen nil))
              (state (copy-sequence (macher-agent-vfs--get-state ctx))))
@@ -195,143 +217,182 @@ in-memory workspace VFS overlay."
         (macher-agent-vfs--set-state ctx state)
         child-layer))))
 
-(defun macher-agent-vfs--layer-lookup-pair (ctx key &optional alt-key)
-  "Look up KEY (or ALT-KEY) in CTX's CoW layer chain.
-Return `(ENTRY . LAYER)' or nil when absent or tombstoned."
+(defun macher-agent-vfs--layer-lookup-raw (ctx key &optional alt-key)
+  "Look up KEY (or ALT-KEY) in CTX's CoW layer chain including absent markers.
+Return `(ENTRY . LAYER)' for the first matching layer, or nil."
   (let ((cur (macher-agent-vfs--ensure-layer ctx))
-        (found nil)
-        (done nil))
-    (while (and cur (not done))
-      (let ((tombs (macher-agent-vfs-layer-tombstones cur))
-            (ents (macher-agent-vfs-layer-entries cur)))
+        (found nil))
+    (while (and cur (not found))
+      (let ((ents (macher-agent-vfs-layer-entries cur)))
         (cond
-         ((or (and key (gethash key tombs))
-              (and alt-key (not (equal alt-key key)) (gethash alt-key tombs)))
-          (setq done t))
          ((and key (gethash key ents))
-          (setq found (cons (gethash key ents) cur)
-                done t))
+          (setq found (cons (gethash key ents) cur)))
          ((and alt-key (not (equal alt-key key)) (gethash alt-key ents))
-          (setq found (cons (gethash alt-key ents) cur)
-                done t))
+          (setq found (cons (gethash alt-key ents) cur)))
          (t
           (setq cur (macher-agent-vfs-layer-parent cur))))))
     found))
 
+(defun macher-agent-vfs--layer-lookup-pair (ctx key &optional alt-key)
+  "Look up active KEY (or ALT-KEY) in CTX's CoW layer chain.
+Return `(ENTRY . LAYER)' or nil when absent."
+  (let ((hit (macher-agent-vfs--layer-lookup-raw ctx key alt-key)))
+    (when (and hit (not (macher-agent-vfs--entry-absent-p (car hit))))
+      hit)))
+
 (defun macher-agent-vfs--layer-has-ancestor-key-p (layer key)
-  "Return non-nil if any ancestor of LAYER contains KEY."
+  "Return non-nil if any ancestor of LAYER contains an active entry for KEY."
   (let ((cur (macher-agent-vfs-layer-parent layer))
-        (found nil))
-    (while (and cur (not found))
-      (if (gethash key (macher-agent-vfs-layer-tombstones cur))
-          (setq cur nil)
-        (if (gethash key (macher-agent-vfs-layer-entries cur))
-            (setq found t)
+        (found nil)
+        (done nil))
+    (while (and cur (not done))
+      (let ((val (gethash key (macher-agent-vfs-layer-entries cur))))
+        (if val
+            (setq found (not (macher-agent-vfs--entry-absent-p val))
+                  done t)
           (setq cur (macher-agent-vfs-layer-parent cur)))))
     found))
 
 (defun macher-agent-vfs--layer-put (ctx key entry)
   "Store ENTRY under KEY in CTX's writable CoW layer."
   (let ((layer (macher-agent-vfs--ensure-writable-layer ctx)))
-    (remhash key (macher-agent-vfs-layer-tombstones layer))
     (puthash key entry (macher-agent-vfs-layer-entries layer))
     (macher-agent-vfs--invalidate-contents-cache ctx)
     entry))
 
-(defun macher-agent-vfs--layer-remove (ctx key)
-  "Remove KEY from CTX's CoW layer, inserting a tombstone when shadowed."
+(defun macher-agent-vfs--layer-delete (ctx key &optional path kind origin base)
+  "Remove KEY from CTX's CoW layer, shadowing ancestors with an absent entry.
+Optional PATH, KIND, ORIGIN, and BASE populate the absent shadow entry
+when an ancestor layer defines KEY."
   (let ((layer (macher-agent-vfs--ensure-writable-layer ctx)))
-    (remhash key (macher-agent-vfs-layer-entries layer))
     (if (macher-agent-vfs--layer-has-ancestor-key-p layer key)
-        (puthash key t (macher-agent-vfs-layer-tombstones layer))
-      (remhash key (macher-agent-vfs-layer-tombstones layer)))
+        (puthash key
+                 (macher-agent-vfs-create-entry
+                  :path (or path (if (consp key) (cdr key) key))
+                  :kind (or kind (if (consp key) :buffer :file))
+                  :orig nil
+                  :base base
+                  :curr nil
+                  :origin (or origin :baseline))
+                 (macher-agent-vfs-layer-entries layer))
+      (remhash key (macher-agent-vfs-layer-entries layer)))
     (macher-agent-vfs--invalidate-contents-cache ctx)))
 
 (defun macher-agent-vfs--layer-remove-entry (ctx entry)
-  "Remove ENTRY by path from CTX's CoW layer."
-  (let ((p (and (macher-agent-vfs-entry-p entry) (macher-agent-vfs-entry-path entry))))
-    (when (stringp p)
-      (macher-agent-vfs--layer-remove ctx p))))
+  "Remove ENTRY by kind and path from CTX's CoW layer."
+  (when (macher-agent-vfs-entry-p entry)
+    (let ((p (macher-agent-vfs-entry-path entry))
+          (k (macher-agent-vfs-entry-kind entry)))
+      (when (stringp p)
+        (macher-agent-vfs--layer-delete ctx (macher-agent-vfs--layer-key k p) p k)))))
 
-(defun macher-agent-vfs--layer-owned-entries (ctx)
-  "Return list of active entries stored in layers owned by CTX.
-Respects shadows and tombstones in newer layers; runs in O(|owned-delta|)."
+(defun macher-agent-vfs--layer-owned-entries (ctx &optional include-absent)
+  "Return list of entries stored in layers owned by CTX.
+Respects shadows in newer layers in O(|owned-delta|).  When INCLUDE-ABSENT
+is non-nil, include absent `:local' shadow entries for parent merge propagation."
   (let ((cur (macher-agent-vfs--ensure-layer ctx))
         (tok (macher-agent-vfs--owner-token ctx))
         (seen (make-hash-table :test #'equal))
         (res nil))
     (while (and cur (eq (macher-agent-vfs-layer-owner cur) tok))
-      (maphash (lambda (k _v) (puthash k t seen))
-               (macher-agent-vfs-layer-tombstones cur))
       (maphash (lambda (k v)
                  (unless (gethash k seen)
                    (puthash k t seen)
-                   (push v res)))
+                   (when (or include-absent
+                             (not (macher-agent-vfs--entry-absent-p v)))
+                     (push v res))))
                (macher-agent-vfs-layer-entries cur))
       (setq cur (macher-agent-vfs-layer-parent cur)))
     res))
 
-(defun macher-agent-vfs--layer-all-pairs (ctx)
-  "Return list of `(ENTRY . LAYER)' for every active entry visible in CTX."
+(defun macher-agent-vfs--layer-all-pairs (ctx &optional kind)
+  "Return `(ENTRY . LAYER)' pairs for active entries visible in CTX.
+When KIND (`:file' or `:buffer') is non-nil, restrict to matching entries."
   (let ((cur (macher-agent-vfs--ensure-layer ctx))
         (seen (make-hash-table :test #'equal))
         (res nil))
     (while cur
-      (maphash (lambda (k _v) (puthash k t seen))
-               (macher-agent-vfs-layer-tombstones cur))
       (maphash (lambda (k v)
                  (unless (gethash k seen)
                    (puthash k t seen)
-                   (push (cons v cur) res)))
+                   (when (and (not (macher-agent-vfs--entry-absent-p v))
+                              (or (null kind)
+                                  (eq (macher-agent-vfs-entry-kind v) kind)))
+                     (push (cons v cur) res))))
                (macher-agent-vfs-layer-entries cur))
       (setq cur (macher-agent-vfs-layer-parent cur)))
     res))
 
 (defun macher-agent-vfs-context-contents (ctx)
-  "Extract VFS file entry list from CTX struct's CoW layer chain."
+  "Extract active `:file' VFS entry list from CTX struct's CoW layer chain."
   (cl-check-type ctx macher-agent-context)
   (let* ((state (macher-agent-vfs--get-state ctx))
          (cached (plist-get state :contents-cache)))
     (or cached
         (let ((tok (macher-agent-vfs--owner-token ctx))
-              (pairs (macher-agent-vfs--layer-all-pairs ctx))
+              (pairs (macher-agent-vfs--layer-all-pairs ctx :file))
               (res nil))
           (dolist (pair pairs)
-            (let ((entry (car pair))
-                  (layer (cdr pair)))
-              (if (eq (macher-agent-vfs-layer-owner layer) tok)
-                  (push entry res)
-                (let ((proj (macher-agent-vfs-copy-entry entry)))
-                  (setf (macher-agent-vfs-entry-pending-patch proj) nil)
-                  (push proj res)))))
+            (push (macher-agent-vfs--project-entry (car pair) (cdr pair) tok) res))
           (when res
             (macher-agent-vfs--set-state
              ctx (plist-put (copy-sequence (macher-agent-vfs--get-state ctx))
                             :contents-cache res)))
           res))))
 
+(defun macher-agent-vfs-buffer-entry (ctx name)
+  "Look up active `:buffer' VFS entry for NAME in CTX's unified CoW layer."
+  (cl-check-type ctx macher-agent-context)
+  (when (stringp name)
+    (when-let* ((pair (macher-agent-vfs--layer-lookup-pair ctx (cons :buffer name))))
+      (macher-agent-vfs--project-entry (car pair) (cdr pair)
+                                       (macher-agent-vfs--owner-token ctx)))))
+
+(defun macher-agent-vfs-buffer-entries (ctx)
+  "Return active `:buffer' `macher-agent-vfs-entry' structs visible in CTX."
+  (cl-check-type ctx macher-agent-context)
+  (let ((tok (macher-agent-vfs--owner-token ctx))
+        (res nil))
+    (dolist (pair (macher-agent-vfs--layer-all-pairs ctx :buffer))
+      (push (macher-agent-vfs--project-entry (car pair) (cdr pair) tok) res))
+    res))
+
+(defun macher-agent-vfs-put-entry (ctx entry)
+  "Store ENTRY directly in CTX's unified writable CoW layer and update dirty flag."
+  (cl-check-type ctx macher-agent-context)
+  (cl-check-type entry macher-agent-vfs-entry)
+  (let* ((p (macher-agent-vfs-entry-path entry))
+         (k (macher-agent-vfs--layer-key (macher-agent-vfs-entry-kind entry) p)))
+    (macher-agent-vfs--layer-put ctx k entry)
+    (macher-agent-vfs--recompute-dirty-flag ctx)
+    entry))
+
 (defun macher-agent-vfs-set-context-contents (ctx val)
-  "Set VFS file contents VAL strictly on CTX struct as a fresh writable layer."
+  "Set `:file' VFS entries VAL strictly on CTX while preserving `:buffer' entries."
   (cl-check-type ctx macher-agent-context)
   (cl-check-type val list)
-  (let* ((state (copy-sequence (macher-agent-vfs--get-state ctx)))
+  (let* ((existing-bufs (macher-agent-vfs-buffer-entries ctx))
+         (state (copy-sequence (macher-agent-vfs--get-state ctx)))
          (tok (or (plist-get state :owner-token) (list 'vfs-owner)))
-         (entries (make-hash-table :test #'equal :size (max 16 (length val))))
+         (entries (make-hash-table :test #'equal :size (max 16 (+ (length val) (length existing-bufs)))))
          (new-layer (macher-agent-vfs--make-layer
                      :parent nil
                      :entries entries
-                     :tombstones (make-hash-table :test #'equal)
                      :owner tok
                      :frozen nil)))
+    (dolist (b existing-bufs)
+      (when (and (macher-agent-vfs-entry-p b) (stringp (macher-agent-vfs-entry-path b)))
+        (puthash (cons :buffer (macher-agent-vfs-entry-path b)) b entries)))
     (dolist (e val)
       (when (and (macher-agent-vfs-entry-p e)
                  (stringp (macher-agent-vfs-entry-path e)))
+        (setf (macher-agent-vfs-entry-kind e) :file)
         (puthash (macher-agent-vfs-entry-path e) e entries)))
     (setq state (plist-put state :owner-token tok))
     (setq state (plist-put state :layer new-layer))
-    (setq state (plist-put state :contents nil))
     (setq state (plist-put state :contents-cache (when val (copy-sequence val))))
-    (macher-agent-vfs--set-state ctx state)))
+    (macher-agent-vfs--set-state ctx state)
+    (macher-agent-vfs--recompute-dirty-flag ctx)))
 
 (gv-define-setter macher-agent-vfs-context-contents (val ctx)
   `(macher-agent-vfs-set-context-contents ,ctx ,val))
@@ -339,25 +400,18 @@ Respects shadows and tombstones in newer layers; runs in O(|owned-delta|)."
 (defun macher-agent-vfs-context-dirty-p (ctx)
   "Check VFS dirty flag strictly on CTX struct."
   (cl-check-type ctx macher-agent-context)
-  (or (plist-get (macher-agent-vfs--get-state ctx) :dirty)
-      (plist-get (macher-agent-vfs--get-state ctx) :dirty-p)))
+  (and (plist-get (macher-agent-vfs--get-state ctx) :dirty) t))
 
 (defun macher-agent-vfs-set-context-dirty-p (ctx is-dirty)
   "Set VFS dirty flag IS-DIRTY strictly on CTX struct."
   (cl-check-type ctx macher-agent-context)
   (let ((state (copy-sequence (macher-agent-vfs--get-state ctx))))
-    (macher-agent-vfs--set-state
-     ctx (plist-put (plist-put state :dirty is-dirty) :dirty-p is-dirty))))
+    (macher-agent-vfs--set-state ctx (plist-put state :dirty (and is-dirty t)))))
 
 (defun macher-agent-vfs-scoped-buffers (ctx)
   "Retrieve workspace scoped buffers hash-table for CTX."
   (cl-check-type ctx macher-agent-context)
   (macher-agent-workspace-get-hash-table ctx :scoped-buffers))
-
-(defun macher-agent-vfs-buffers (ctx)
-  "Retrieve VFS buffers diff hash-table for CTX."
-  (cl-check-type ctx macher-agent-context)
-  (macher-agent-workspace-get-hash-table ctx :vfs-buffers))
 
 (defun macher-agent-vfs-entry-to-macher-entry (entry &optional root)
   "Convert VFS ENTRY to a Macher content cell using optional ROOT."
@@ -392,143 +446,18 @@ Respects shadows and tombstones in newer layers; runs in O(|owned-delta|)."
       vfs))
    (t nil)))
 
-;;; Concurrency Locks
-
-(defun macher-agent-vfs-release-lock (path &optional lock-state-or-task-id current-owner)
-  "Relinquish VFS lock bound to PATH.
-Uses optional LOCK-STATE-OR-TASK-ID and CURRENT-OWNER to verify ownership."
-  (cl-check-type path string)
-  (let* ((task-id (or current-owner lock-state-or-task-id))
-         (lock-state (if (consp lock-state-or-task-id)
-                         lock-state-or-task-id
-                       (gethash path macher-agent-vfs-lock-table)))
-         (actual-owner (or (car-safe lock-state) task-id))
-         (ref-count (or (cdr-safe lock-state) 0)))
-    (when (and lock-state (or (null task-id) (equal actual-owner task-id)))
-      (if (> ref-count 1)
-          (progn
-            (puthash path (cons actual-owner (1- ref-count)) macher-agent-vfs-lock-table)
-            t)
-        (let ((queue (gethash path macher-agent-vfs-lock-queues nil)))
-          (if (and queue (consp queue))
-              (let* ((next (car queue))
-                     (next-task-id (car next))
-                     (next-cb (cdr next)))
-                (if (cdr queue)
-                    (puthash path (cdr queue) macher-agent-vfs-lock-queues)
-                  (remhash path macher-agent-vfs-lock-queues))
-                (puthash path (cons next-task-id 1) macher-agent-vfs-lock-table)
-                (when next-cb
-                  (condition-case nil
-                      (funcall next-cb "Resource lock acquired.")
-                    (error nil)))
-                t)
-            (remhash path macher-agent-vfs-lock-table)
-            (remhash path macher-agent-vfs-lock-queues)
-            t))))))
-
-(defun macher-agent-vfs-release-actor-locks (actor-ids)
-  "Release all VFS locks and queued lock requests held by ACTOR-IDS.
-ACTOR-IDS is a list of actor identifiers (such as buffer names or task IDs).
-Queued waiters matching ACTOR-IDS are removed from
-`macher-agent-vfs-lock-queues'.  For paths currently locked by any actor in
-ACTOR-IDS, the lock is transferred to the next queued waiter (invoking its
-callback) or released."
-  (let ((actors (cl-remove-if #'null (if (listp actor-ids) actor-ids (list actor-ids)))))
-    (when (and actors (hash-table-p macher-agent-vfs-lock-queues))
-      (maphash
-       (lambda (path queue)
-         (when (listp queue)
-           (let ((filtered (cl-remove-if (lambda (item)
-                                           (member (car item) actors))
-                                         queue)))
-             (if filtered
-                 (puthash path filtered macher-agent-vfs-lock-queues)
-               (remhash path macher-agent-vfs-lock-queues)))))
-       macher-agent-vfs-lock-queues))
-    (when (and actors (hash-table-p macher-agent-vfs-lock-table))
-      (let ((paths-to-release nil))
-        (maphash
-         (lambda (path lock-state)
-           (let ((owner (car-safe lock-state)))
-             (when (member owner actors)
-               (push path paths-to-release))))
-         macher-agent-vfs-lock-table)
-        (dolist (path paths-to-release)
-          (let ((queue (gethash path macher-agent-vfs-lock-queues nil)))
-            (if (and queue (consp queue))
-                (let* ((next (car queue))
-                       (next-task-id (car next))
-                       (next-cb (cdr next)))
-                  (if (cdr queue)
-                      (puthash path (cdr queue) macher-agent-vfs-lock-queues)
-                    (remhash path macher-agent-vfs-lock-queues))
-                  (puthash path (cons next-task-id 1) macher-agent-vfs-lock-table)
-                  (when (and next-cb (not (eq next-cb #'ignore)))
-                    (condition-case nil
-                        (funcall next-cb "Resource lock acquired.")
-                      (error nil))))
-              (remhash path macher-agent-vfs-lock-table)
-              (remhash path macher-agent-vfs-lock-queues))))))))
-
-(defun macher-agent-vfs-a2a-callback (payload)
-  "Process ACQUIRE_LOCK and RELEASE_LOCK PAYLOAD for VFS A2A lock requests."
-  (let ((type (plist-get payload :type)))
-    (cond
-     ((eq type 'ACQUIRE_LOCK)
-      (let* ((meta (plist-get payload :metadata))
-             (path (or (when meta (or (plist-get meta :resource_path)
-                                      (plist-get meta :resource-path)
-                                      (plist-get meta :path)))
-                       (plist-get payload :resource_path)
-                       (plist-get payload :resource-path)
-                       (plist-get payload :path)))
-             (task-id (or (plist-get payload :task-id)
-                          (md5 (format "%s%s%s%s" (emacs-pid) (current-time) (random) (recent-keys)))))
-             (explicit-cb (plist-get payload :callback))
-             (cb (or explicit-cb
-                     (when path
-                       (or (gethash path macher-agent-vfs-callbacks)
-                           (gethash path macher-agent-pending-callbacks))))))
-        (when path
-          (let* ((lock-state (gethash path macher-agent-vfs-lock-table))
-                 (current-owner (car-safe lock-state))
-                 (ref-count (or (cdr-safe lock-state) 0)))
-            (if (or (null lock-state) (equal current-owner task-id))
-                (progn
-                  (puthash path (cons task-id (1+ ref-count)) macher-agent-vfs-lock-table)
-                  (when (and cb (not (eq cb #'ignore)))
-                    (unless explicit-cb
-                      (remhash path macher-agent-vfs-callbacks)
-                      (remhash path macher-agent-pending-callbacks))
-                    (funcall cb "Resource lock acquired.")))
-              (if cb
-                  (progn
-                    (unless explicit-cb
-                      (remhash path macher-agent-vfs-callbacks)
-                      (remhash path macher-agent-pending-callbacks))
-                    (let ((queue (gethash path macher-agent-vfs-lock-queues nil)))
-                      (puthash path (append queue (list (cons task-id cb))) macher-agent-vfs-lock-queues)))
-                (display-warning 'macher-agent-vfs (format "Resource '%s' is locked." path) :warning)))))))
-     ((eq type 'RELEASE_LOCK)
-      (let* ((meta (plist-get payload :metadata))
-             (path (or (when meta (or (plist-get meta :resource_path)
-                                      (plist-get meta :resource-path)
-                                      (plist-get meta :path)))
-                       (plist-get payload :resource_path)
-                       (plist-get payload :resource-path)
-                       (plist-get payload :path)))
-             (task-id (plist-get payload :task-id)))
-        (when path (macher-agent-vfs-release-lock path task-id)))))))
-
 ;;; Entry, Path, and Canonical Content Helpers
 
-(defun macher-agent-vfs-make-entry (path orig curr &optional pending-patch)
+(defun macher-agent-vfs-make-entry (path orig curr &optional origin kind base)
   "Create a `macher-agent-vfs-entry' struct for PATH.
-Initialises ORIG, CURR, and optional PENDING-PATCH."
+Initialises ORIG, CURR, and optional ORIGIN, KIND, and BASE."
   (macher-agent-vfs-create-entry
-   :path path :orig orig :curr curr
-   :pending-patch (if (null pending-patch) t pending-patch)))
+   :path path
+   :kind (or kind :file)
+   :orig orig
+   :base (or base orig)
+   :curr curr
+   :origin (or origin :local)))
 
 (defun macher-agent-vfs-entry-modified-p (entry)
   "Return non-nil if ENTRY has been modified from its original content."
@@ -580,7 +509,8 @@ directory string (with trailing slash) for ROOT."
 
 (defun macher-agent-vfs--stat-unchanged-p (entry cur-stat)
   "Return non-nil if ENTRY's cached disk stat provably matches CUR-STAT.
-Guards against coarse 1-second filesystems using a 2-second racy-stat check."
+Always enforces a strict 2-second racy-stat window so same-second writes
+never slip past coarse filesystem timestamps."
   (when (and (macher-agent-vfs-entry-p entry)
              cur-stat
              (macher-agent-vfs-entry-stat-mtime entry))
@@ -590,8 +520,7 @@ Guards against coarse 1-second filesystems using a 2-second racy-stat check."
       (and (equal cur-mtime (macher-agent-vfs-entry-stat-mtime entry))
            (eql cur-size (macher-agent-vfs-entry-stat-size entry))
            (equal cur-inode (macher-agent-vfs-entry-stat-inode entry))
-           (or (>= (or (cdr-safe cur-mtime) 0) 1000000)
-               (>= (abs (float-time (time-subtract nil cur-mtime))) 2.0))))))
+           (>= (abs (float-time (time-subtract nil cur-mtime))) 2.0)))))
 
 (defun macher-agent-vfs--stamp-entry-stat (entry stat)
   "Record disk STAT tuple `(MTIME SIZE INODE)' on ENTRY."
@@ -690,14 +619,16 @@ Includes untracked files inside submodules."
 (defun macher-agent-vfs--classify-file-path (path &optional root-dir context)
   "Categorise PATH into a VFS archetype relative to ROOT-DIR and CONTEXT."
   (cl-check-type path string)
-  (let* ((buf (get-buffer path))
+  (let* ((valid-ctx (and context (macher-agent-valid-context-p context)))
+         (buf (get-buffer path))
          (file-path (and buf (buffer-file-name buf)))
-         (vfs-ht (when (and context (macher-agent-valid-context-p context))
-                   (macher-agent-vfs-buffers context)))
-         (in-vfs-bufs (and (hash-table-p vfs-ht)
-                           (gethash path vfs-ht))))
-    (if (or (and buf (null file-path))
-            in-vfs-bufs)
+         (scoped-ht (when valid-ctx (macher-agent-vfs-scoped-buffers context)))
+         (in-vfs-bufs (and valid-ctx (macher-agent-vfs-buffer-entry context path)))
+         (in-scoped-bufs (and (hash-table-p scoped-ht)
+                              (gethash path scoped-ht))))
+    (if (or in-vfs-bufs
+            in-scoped-bufs
+            (and (not valid-ctx) buf (null file-path)))
         'buffer
       (let* ((target-path (or file-path path))
              (canonical-root (and root-dir (file-name-as-directory (expand-file-name root-dir))))
@@ -755,18 +686,12 @@ Caches results briefly keyed by workspace root and `.git/index' mtime."
             (puthash norm-exp (list idx-mtime now files) macher-agent-vfs--raw-files-cache))
           files)))))
 
-(defun macher-agent-vfs--update-entry-content-cells (entry new-orig new-curr &optional pending-patch)
-  "Update ENTRY content cells with NEW-ORIG, NEW-CURR, and PENDING-PATCH."
-  (setf (macher-agent-vfs-entry-orig entry) new-orig)
-  (setf (macher-agent-vfs-entry-curr entry) new-curr)
-  (setf (macher-agent-vfs-entry-pending-patch entry) (and pending-patch t))
-  entry)
-
 (defun macher-agent-vfs--entry-in-frozen-layer-p (ctx entry)
   "Return non-nil if ENTRY lives in a frozen layer of CTX."
   (when (and ctx (macher-agent-valid-context-p ctx) (macher-agent-vfs-entry-p entry))
-    (let* ((pair (macher-agent-vfs--layer-lookup-pair
-                  ctx (macher-agent-vfs-entry-path entry)))
+    (let* ((lkey (macher-agent-vfs--layer-key (macher-agent-vfs-entry-kind entry)
+                                              (macher-agent-vfs-entry-path entry)))
+           (pair (macher-agent-vfs--layer-lookup-pair ctx lkey))
            (layer (cdr pair)))
       (and layer
            (eq (car pair) entry)
@@ -774,13 +699,15 @@ Caches results briefly keyed by workspace root and `.git/index' mtime."
 
 (defun macher-agent-vfs-sync-context-entry (entry root &optional context-or-mtime)
   "Synchronise ENTRY with live buffer or disk under ROOT.
-Uses optional CONTEXT-OR-MTIME to resolve context.  Uses an O(1) disk
-stat guard (`mtime', `size', `inode') to avoid redundant file reads
-when unchanged, and CoW-isolates mutations when ENTRY belongs to a
-frozen ancestor layer."
+Uses optional CONTEXT-OR-MTIME to resolve context.  Uses a strict 2-second
+racy-stat guard on disk files and CoW-isolates mutations when ENTRY belongs
+to a frozen ancestor layer."
   (cl-check-type entry macher-agent-vfs-entry)
   (cl-check-type root string)
   (let* ((path (macher-agent-vfs-entry-path entry))
+         (kind (macher-agent-vfs-entry-kind entry))
+         (is-buf (eq kind :buffer))
+         (lkey (macher-agent-vfs--layer-key kind path))
          (ctx (cond
                ((macher-agent-context-p context-or-mtime) context-or-mtime)
                ((bound-and-true-p macher-agent-persistent-context)
@@ -788,107 +715,65 @@ frozen ancestor layer."
                ((macher-agent-context-p root) root)
                (t (or (macher-agent-resolve-context root)
                       (macher-agent-resolve-context (current-buffer))))))
-         (vfs-ht (when (and ctx (macher-agent-valid-context-p ctx))
-                   (macher-agent-vfs-buffers ctx)))
-         (in-vfs-buffers-p
-          (and (hash-table-p vfs-ht)
-               (or (eq (gethash path vfs-ht) entry)
-                   (cl-block macher-agent-vfs--found-buf-entry
-                     (maphash (lambda (_k v)
-                                (when (eq v entry)
-                                  (cl-return-from macher-agent-vfs--found-buf-entry t)))
-                              vfs-ht)
-                     nil))))
-         (is-buf (or in-vfs-buffers-p
-                     (eq (macher-agent-vfs--classify-file-path path root ctx) 'buffer)))
          (abs-path (if (or is-buf (file-name-absolute-p path))
                        path
                      (expand-file-name path root)))
          (orig (macher-agent-vfs-entry-orig entry))
-         (new (macher-agent-vfs-entry-curr entry))
+         (curr (macher-agent-vfs-entry-curr entry))
          (disk-stat (unless is-buf (macher-agent-vfs--file-stat abs-path))))
-    (if (and (not is-buf)
-             orig
-             disk-stat
-             (macher-agent-vfs--stat-unchanged-p entry disk-stat))
-        nil
-      (if (and (not is-buf) (null orig) (null disk-stat))
-          nil
-        (let ((current-state (macher-agent-vfs--read-canonical-content
-                              (if is-buf path abs-path) is-buf))
-              (frozen-p (and (not is-buf)
-                             (macher-agent-vfs--entry-in-frozen-layer-p ctx entry))))
-          (cond
-           ((and current-state (not (equal current-state orig)))
-            (unless (or (equal current-state new)
-                        (equal orig new))
-              (message "Macher-Agent VFS: Replaced entry '%s' due to external edits."
-                       (file-name-nondirectory path)))
-            (if frozen-p
-                (let ((fresh (macher-agent-vfs-create-entry
-                              :path path
-                              :orig current-state
-                              :curr current-state
-                              :pending-patch nil)))
-                  (macher-agent-vfs--stamp-entry-stat fresh disk-stat)
-                  (macher-agent-vfs--layer-put ctx path fresh))
-              (macher-agent-vfs--update-entry-content-cells entry current-state current-state nil)
-              (unless is-buf
-                (macher-agent-vfs--stamp-entry-stat entry disk-stat))
-              (when (and ctx (macher-agent-valid-context-p ctx) (not is-buf))
-                (macher-agent-vfs--invalidate-contents-cache ctx)))
-            (when (and is-buf (hash-table-p vfs-ht))
-              (remhash path vfs-ht)
-              (let ((stale-keys nil))
-                (maphash (lambda (k v)
-                           (when (eq v entry)
-                             (push k stale-keys)))
-                         vfs-ht)
-                (dolist (k stale-keys)
-                  (remhash k vfs-ht))))
-            t)
-           ((and is-buf (null current-state))
-            (unless (or (null new)
-                        (equal orig new))
-              (message "Macher-Agent VFS: Replaced entry '%s' due to external edits."
-                       (file-name-nondirectory path)))
-            (macher-agent-vfs--update-entry-content-cells entry nil nil nil)
-            (when (hash-table-p vfs-ht)
-              (remhash path vfs-ht)
-              (let ((stale-keys nil))
-                (maphash (lambda (k v)
-                           (when (eq v entry)
-                             (push k stale-keys)))
-                         vfs-ht)
-                (dolist (k stale-keys)
-                  (remhash k vfs-ht))))
-            t)
-           ((and (not is-buf) orig (null current-state))
-            (unless (or (null new)
-                        (equal orig new))
-              (message "Macher-Agent VFS: Replaced entry '%s' due to external edits."
-                       (file-name-nondirectory path)))
-            (unless frozen-p
-              (macher-agent-vfs--update-entry-content-cells entry nil nil nil)
-              (macher-agent-vfs--stamp-entry-stat entry nil))
-            (when (and ctx (macher-agent-valid-context-p ctx))
-              (macher-agent-vfs--layer-remove ctx path))
-            t)
-           (t
-            (when (and (not is-buf) orig disk-stat (not frozen-p))
-              (macher-agent-vfs--stamp-entry-stat entry disk-stat))
-            nil)))))))
-
-(defun macher-agent-vfs--sync-and-check-dirty-entries (contents &optional root context)
-  "Synchronise CONTENTS under ROOT using CONTEXT and check dirty state."
-  (let ((synced nil)
-        (is-dirty nil))
-    (dolist (entry (copy-sequence contents))
-      (when (macher-agent-vfs-sync-context-entry entry (or root default-directory) context)
-        (setq synced t))
-      (when (macher-agent-vfs-entry-modified-p entry)
-        (setq is-dirty t)))
-    (cons synced is-dirty)))
+    (cond
+     ((and (not is-buf) orig disk-stat
+           (macher-agent-vfs--stat-unchanged-p entry disk-stat))
+      nil)
+     ((and (not is-buf) (null orig) (null disk-stat))
+      nil)
+     (t
+      (let ((current-state (macher-agent-vfs--read-canonical-content
+                            (if is-buf path abs-path) is-buf))
+            (frozen-p (macher-agent-vfs--entry-in-frozen-layer-p ctx entry)))
+        (cond
+         ((and current-state (not (equal current-state orig)))
+          (unless (or (equal current-state curr) (equal orig curr))
+            (message "Macher-Agent VFS: Replaced entry '%s' due to external edits."
+                     (file-name-nondirectory path)))
+          (if is-buf
+              (when (and ctx (macher-agent-valid-context-p ctx))
+                (macher-agent-vfs--layer-delete ctx lkey path :buffer :baseline))
+            (let ((fresh (macher-agent-vfs-create-entry
+                          :path path
+                          :kind :file
+                          :orig current-state
+                          :base current-state
+                          :curr current-state
+                          :origin :baseline
+                          :conflict nil)))
+              (macher-agent-vfs--stamp-entry-stat fresh disk-stat)
+              (if (and ctx (macher-agent-valid-context-p ctx))
+                  (macher-agent-vfs--layer-put ctx lkey fresh)
+                (setf (macher-agent-vfs-entry-orig entry) current-state
+                      (macher-agent-vfs-entry-base entry) current-state
+                      (macher-agent-vfs-entry-curr entry) current-state
+                      (macher-agent-vfs-entry-origin entry) :baseline
+                      (macher-agent-vfs-entry-conflict entry) nil)
+                (macher-agent-vfs--stamp-entry-stat entry disk-stat))))
+          t)
+         ((and orig (null current-state))
+          (unless (or (null curr) (equal orig curr))
+            (message "Macher-Agent VFS: Replaced entry '%s' due to external edits."
+                     (file-name-nondirectory path)))
+          (unless frozen-p
+            (setf (macher-agent-vfs-entry-orig entry) nil
+                  (macher-agent-vfs-entry-curr entry) nil
+                  (macher-agent-vfs-entry-origin entry) :baseline
+                  (macher-agent-vfs-entry-conflict entry) nil)
+            (unless is-buf (macher-agent-vfs--stamp-entry-stat entry nil)))
+          (when (and ctx (macher-agent-valid-context-p ctx))
+            (macher-agent-vfs--layer-delete ctx lkey path kind :baseline))
+          t)
+         (t
+          (when (and (not is-buf) orig disk-stat (not frozen-p))
+            (macher-agent-vfs--stamp-entry-stat entry disk-stat))
+          nil)))))))
 
 (defun macher-agent-vfs--strip-leading-dot-slash (path)
   "Strip leading `./' prefixes from relative PATH."
@@ -948,14 +833,16 @@ directory string (with trailing slash) for ROOT."
   (cl-check-type context macher-agent-context)
   (cl-check-type path string)
   (let* ((actual-name (substring-no-properties path))
+         (scoped-ht (macher-agent-vfs-scoped-buffers context))
+         (in-scope-p (or (and (hash-table-p scoped-ht) (gethash actual-name scoped-ht))
+                         (macher-agent-vfs-buffer-entry context actual-name)))
          (live-buf (get-buffer actual-name))
          (is-virtual-buf (and live-buf (not (buffer-file-name live-buf)))))
-    (if is-virtual-buf
-        (let ((scoped-ht (macher-agent-vfs-scoped-buffers context))
-              (vfs-ht (macher-agent-vfs-buffers context)))
-          (unless (or (and (hash-table-p scoped-ht) (gethash actual-name scoped-ht))
-                      (and (hash-table-p vfs-ht) (gethash actual-name vfs-ht)))
-            (error "SECURITY ERROR: Buffer '%s' is not in the agent's authorised scope" actual-name)))
+    (cond
+     (in-scope-p t)
+     (is-virtual-buf
+      (error "SECURITY ERROR: Buffer '%s' is not in the agent's authorised scope" actual-name))
+     (t
       (let* ((contents (macher-agent-vfs-context-contents context))
              (norm-path (ignore-errors (macher-agent-vfs-normalize-path-key actual-name context))))
         (unless (and norm-path
@@ -964,7 +851,7 @@ directory string (with trailing slash) for ROOT."
                                (macher-agent-context-root context))))
             (macher-agent-macher-validate-path
              (or (and live-buf (buffer-file-name live-buf)) actual-name)
-             workspace)))))))
+             workspace))))))))
 
 ;;;###autoload
 (defun macher-agent-vfs-add-buffer-to-scope (buffer)
@@ -982,7 +869,7 @@ directory string (with trailing slash) for ROOT."
                            (window-list))
                   (cl-some (lambda (b)
                              (when (and (buffer-local-value 'macher-agent-persistent-context b)
-                                        (not (buffer-local-value 'macher-agent-is-ephemeral b)))
+                                        (macher-agent-unit-persistent-p b))
                                (buffer-local-value 'macher-agent-persistent-context b)))
                            (buffer-list)))))
     (cl-check-type buf buffer)
@@ -994,242 +881,158 @@ directory string (with trailing slash) for ROOT."
           (puthash buf-name t scoped-ht))
         (message "SUCCESS: Added '%s' to the agent's authorised scope." buf-name)))))
 
-(defun macher-agent-vfs--buffers-entries (context)
-  "Return `macher-agent-vfs-entry' structs stored in CONTEXT `:vfs-buffers'."
-  (let ((vfs-ht (macher-agent-vfs-buffers context))
-        (entries nil))
-    (when (hash-table-p vfs-ht)
-      (maphash (lambda (_k v)
-                 (when (and (macher-agent-vfs-entry-p v)
-                            (not (memq v entries)))
-                   (push v entries)))
-               vfs-ht))
-    (nreverse entries)))
-
-(defun macher-agent-vfs--find-file-entry (norm-path contents context &optional raw-path)
-  "Find VFS entry matching NORM-PATH or RAW-PATH in CONTENTS for CONTEXT.
-Uses O(1) CoW hash lookup when CONTEXT is a valid `macher-agent-context'."
-  (or (when (macher-agent-context-p context)
-        (car (macher-agent-vfs--layer-lookup-pair context norm-path raw-path)))
-      (and norm-path
-           (cl-find norm-path contents :key #'macher-agent-vfs-entry-path :test #'equal))
-      (and raw-path (not (equal raw-path norm-path))
-           (cl-find raw-path contents :key #'macher-agent-vfs-entry-path :test #'equal))
-      (when contents
-        (let* ((ws-root (cond
-                         ((stringp context) context)
-                         ((macher-agent-context-p context)
-                          (or (macher-agent-context-project-root context)
-                              (macher-agent-context-workspace-root context)))
-                         (t nil)))
-               (canon-root (and (stringp ws-root)
-                                (ignore-errors
-                                  (file-name-as-directory
-                                   (file-truename (expand-file-name ws-root)))))))
-          (cl-find-if
-           (lambda (e)
-             (when-let* ((p (macher-agent-vfs-entry-path e)))
-               (let ((p-norm (ignore-errors
-                               (macher-agent-vfs-normalize-path-key p context canon-root))))
-                 (if (and norm-path p-norm)
-                     (equal p-norm norm-path)
-                   (or (and raw-path (file-equal-p p raw-path))
-                       (and norm-path (file-equal-p p norm-path)))))))
-           contents)))))
-
 (defun macher-agent-vfs--recompute-dirty-flag (context)
-  "Recompute and set dirty flag on CONTEXT from owned file and buffer diff pools."
-  (let ((has-dirty (or (cl-some #'macher-agent-vfs-entry-modified-p
-                                (macher-agent-vfs--layer-owned-entries context))
-                       (cl-some #'macher-agent-vfs-entry-modified-p
-                                (macher-agent-vfs--buffers-entries context)))))
+  "Recompute and set dirty flag on CONTEXT strictly from `:local' owned entries."
+  (let ((has-dirty (cl-some #'macher-agent-vfs--entry-locally-dirty-p
+                            (macher-agent-vfs--layer-owned-entries context))))
     (macher-agent-vfs-set-context-dirty-p context (and has-dirty t))))
 
-(defun macher-agent-vfs-update-context-file (context path content)
+(defun macher-agent-vfs-update-context-file (context path content &optional kind-override)
   "Commit updated string CONTENT (or nil for deletion) against PATH in CONTEXT.
-Reconciles any pre-existing entry against live disk or buffer state before
-recording the edit, using O(1) Copy-on-Write layer storage."
+Optional KIND-OVERRIDE (`:file' or `:buffer') overrides automatic path
+classification.  Reconciles any pre-existing entry against live disk or
+buffer state before recording the `:local' edit in the unified CoW layer."
   (cl-check-type context macher-agent-context)
   (cl-check-type path string)
   (when content (cl-check-type content string))
   (let* ((ws-root (macher-agent-context-project-root context))
          (sync-root (or ws-root default-directory))
-         (is-buf (eq (macher-agent-vfs--classify-file-path path ws-root context) 'buffer))
+         (kind (or kind-override
+                   (if (eq (macher-agent-vfs--classify-file-path path ws-root context) 'buffer)
+                       :buffer
+                     :file)))
+         (is-buf (eq kind :buffer))
          (canon-root (when (and (not is-buf) (stringp ws-root))
                        (file-name-as-directory (file-truename (expand-file-name ws-root)))))
          (norm-path (if is-buf path (macher-agent-vfs-normalize-path-key path context canon-root)))
+         (lkey (macher-agent-vfs--layer-key kind norm-path))
+         (alt-lkey (unless (equal path norm-path) (macher-agent-vfs--layer-key kind path)))
          (disk-path (if (or is-buf (null ws-root))
                         norm-path
                       (macher-agent-vfs-resolve-safe-path norm-path ws-root canon-root)))
          (scoped-ht (macher-agent-vfs-scoped-buffers context))
-         (vfs-ht (macher-agent-vfs-buffers context))
-         (lookup-pair (unless is-buf
-                        (macher-agent-vfs--layer-lookup-pair context norm-path path)))
-         (entry (if is-buf
-                    (when (hash-table-p vfs-ht)
-                      (let ((v (or (gethash norm-path vfs-ht) (gethash path vfs-ht))))
-                        (when (macher-agent-vfs-entry-p v) v)))
-                  (car lookup-pair)))
+         (tok (macher-agent-vfs--owner-token context))
+         (lookup-pair (macher-agent-vfs--layer-lookup-pair context lkey alt-lkey))
+         (entry (car lookup-pair))
          (entry-layer (cdr lookup-pair))
+         (entry-owned-p (and entry-layer (eq (macher-agent-vfs-layer-owner entry-layer) tok)))
          (entry-frozen-p (and entry-layer (macher-agent-vfs-layer-frozen entry-layer))))
     (when entry
       (when (and (not is-buf) (not entry-frozen-p))
         (setf (macher-agent-vfs-entry-path entry) norm-path))
       (when (macher-agent-vfs-sync-context-entry entry sync-root context)
-        (if is-buf
-            (unless (and (hash-table-p vfs-ht)
-                         (or (eq (gethash norm-path vfs-ht) entry)
-                             (eq (gethash path vfs-ht) entry)))
-              (setq entry nil))
-          (let ((refetched (macher-agent-vfs--layer-lookup-pair context norm-path path)))
-            (setq entry (car refetched)
-                  entry-layer (cdr refetched)
-                  entry-frozen-p (and entry-layer (macher-agent-vfs-layer-frozen entry-layer)))))))
+        (let ((refetched (macher-agent-vfs--layer-lookup-pair context lkey alt-lkey)))
+          (setq entry (car refetched)
+                entry-layer (cdr refetched)
+                entry-owned-p (and entry-layer (eq (macher-agent-vfs-layer-owner entry-layer) tok))
+                entry-frozen-p (and entry-layer (macher-agent-vfs-layer-frozen entry-layer))))))
     (let* ((fresh-stat (unless (or is-buf entry)
                          (macher-agent-vfs--file-stat disk-path)))
            (orig (if entry
                      (macher-agent-vfs-entry-orig entry)
                    (if is-buf
                        (or (macher-agent-vfs--read-canonical-content norm-path t)
-                           (macher-agent-vfs--read-canonical-content path t)
-                           content)
+                           (macher-agent-vfs--read-canonical-content path t))
                      (when fresh-stat
                        (macher-agent-vfs--read-canonical-content disk-path nil)))))
            (prior (if entry (macher-agent-vfs-entry-curr entry) orig))
-           (did-mutate (not (equal prior content))))
-      (if is-buf
-          (cond
-           ((null content)
-            (when (hash-table-p scoped-ht)
-              (remhash norm-path scoped-ht)
-              (unless (equal path norm-path) (remhash path scoped-ht)))
-            (when (hash-table-p vfs-ht)
-              (remhash norm-path vfs-ht)
-              (unless (equal path norm-path) (remhash path vfs-ht)))
-            (macher-agent-vfs--recompute-dirty-flag context))
-           ((not did-mutate)
-            (when (hash-table-p scoped-ht)
-              (puthash norm-path t scoped-ht)
-              (unless (equal path norm-path) (puthash path t scoped-ht)))
-            (when (and entry (equal content orig))
-              (when (hash-table-p vfs-ht)
-                (remhash norm-path vfs-ht)
-                (unless (equal path norm-path) (remhash path vfs-ht)))
-              (macher-agent-vfs--recompute-dirty-flag context)))
-           (t
-            (when (hash-table-p scoped-ht)
-              (puthash norm-path t scoped-ht)
-              (unless (equal path norm-path) (puthash path t scoped-ht)))
-            (if (equal content orig)
-                (progn
-                  (when (hash-table-p vfs-ht)
-                    (remhash norm-path vfs-ht)
-                    (unless (equal path norm-path) (remhash path vfs-ht)))
-                  (macher-agent-vfs--recompute-dirty-flag context))
-              (let ((updated-entry
-                     (if entry
-                         (progn
-                           (setf (macher-agent-vfs-entry-curr entry) content)
-                           (setf (macher-agent-vfs-entry-pending-patch entry) t)
-                           entry)
-                       (macher-agent-vfs-create-entry
-                        :path norm-path
-                        :orig orig
-                        :curr content
-                        :pending-patch t))))
-                (when (hash-table-p vfs-ht)
-                  (puthash norm-path updated-entry vfs-ht)
-                  (unless (equal path norm-path)
-                    (puthash path updated-entry vfs-ht))))
-              (macher-agent-vfs-set-context-dirty-p context t))))
-        ;; Physical file diff pool (O(1) CoW layer)
-        (when (and (or (null orig) (null content)) ws-root)
-          (macher-agent-vfs--invalidate-raw-files-cache ws-root))
-        (cond
-         ((null content)
-          (if orig
+           (entry-base (cond
+                        ((and entry entry-owned-p) (macher-agent-vfs-entry-base entry))
+                        (entry (macher-agent-vfs-entry-curr entry))
+                        (t orig)))
+           (did-mutate (not (equal prior content)))
+           (has-ancestor (macher-agent-vfs--layer-has-ancestor-key-p
+                          (macher-agent-vfs--ensure-layer context) lkey)))
+      (when is-buf
+        (when (hash-table-p scoped-ht)
+          (if (null content)
               (progn
-                (if (and entry (not entry-frozen-p))
-                    (progn
-                      (setf (macher-agent-vfs-entry-curr entry) nil)
-                      (setf (macher-agent-vfs-entry-pending-patch entry) t)
-                      (macher-agent-vfs--invalidate-contents-cache context))
-                  (let ((new-entry (if entry
-                                       (let ((c (macher-agent-vfs-copy-entry entry)))
-                                         (setf (macher-agent-vfs-entry-path c) norm-path
-                                               (macher-agent-vfs-entry-curr c) nil
-                                               (macher-agent-vfs-entry-pending-patch c) t)
-                                         c)
-                                     (macher-agent-vfs--stamp-entry-stat
-                                      (macher-agent-vfs-create-entry
-                                       :path norm-path
-                                       :orig orig
-                                       :curr nil
-                                       :pending-patch t)
-                                      fresh-stat))))
-                    (macher-agent-vfs--layer-put context norm-path new-entry)))
-                (macher-agent-vfs-set-context-dirty-p context t))
-            (when entry
-              (macher-agent-vfs--layer-remove context norm-path))
-            (macher-agent-vfs--recompute-dirty-flag context)))
-         ((not did-mutate)
-          (when (and entry (equal content orig) (or orig (not (file-exists-p disk-path))))
-            (macher-agent-vfs--layer-remove context norm-path)
-            (macher-agent-vfs--recompute-dirty-flag context)))
-         (t
-          (if (and (equal content orig) (or orig (not (file-exists-p disk-path))))
-              (progn
-                (when entry
-                  (macher-agent-vfs--layer-remove context norm-path))
-                (macher-agent-vfs--recompute-dirty-flag context))
-            (if (and entry (not entry-frozen-p))
-                (progn
-                  (setf (macher-agent-vfs-entry-curr entry) content)
-                  (setf (macher-agent-vfs-entry-pending-patch entry) t)
-                  (macher-agent-vfs--invalidate-contents-cache context))
-              (let ((new-entry (if entry
-                                   (let ((c (macher-agent-vfs-copy-entry entry)))
-                                     (setf (macher-agent-vfs-entry-path c) norm-path
-                                           (macher-agent-vfs-entry-curr c) content
-                                           (macher-agent-vfs-entry-pending-patch c) t)
-                                     c)
-                                 (macher-agent-vfs--stamp-entry-stat
-                                  (macher-agent-vfs-create-entry
-                                   :path norm-path
-                                   :orig orig
-                                   :curr content
-                                   :pending-patch t)
-                                  fresh-stat))))
-                (macher-agent-vfs--layer-put context norm-path new-entry)))
-            (macher-agent-vfs-set-context-dirty-p context t)))))
-
+                (remhash norm-path scoped-ht)
+                (unless (equal path norm-path) (remhash path scoped-ht)))
+            (puthash norm-path t scoped-ht)
+            (unless (equal path norm-path) (puthash path t scoped-ht)))))
+      (when (and (not is-buf) (or (null orig) (null content)) ws-root)
+        (macher-agent-vfs--invalidate-raw-files-cache ws-root))
+      (cond
+       ((null content)
+        (if (and (not is-buf) orig)
+            (let ((new-entry (if entry
+                                 (let ((c (macher-agent-vfs-copy-entry entry)))
+                                   (setf (macher-agent-vfs-entry-path c) norm-path
+                                         (macher-agent-vfs-entry-kind c) kind
+                                         (macher-agent-vfs-entry-base c) entry-base
+                                         (macher-agent-vfs-entry-curr c) nil
+                                         (macher-agent-vfs-entry-origin c) :local
+                                         (macher-agent-vfs-entry-conflict c) nil)
+                                   c)
+                               (macher-agent-vfs--stamp-entry-stat
+                                (macher-agent-vfs-create-entry
+                                 :path norm-path
+                                 :kind kind
+                                 :orig orig
+                                 :base entry-base
+                                 :curr nil
+                                 :origin :local)
+                                fresh-stat))))
+              (macher-agent-vfs--layer-put context lkey new-entry))
+          (when (or entry has-ancestor)
+            (macher-agent-vfs--layer-delete context lkey norm-path kind :local entry-base))))
+       ((and (equal content orig)
+             (or is-buf orig (not (file-exists-p disk-path))))
+        (if (and has-ancestor (not (equal entry-base content)))
+            (let ((revert-entry (if entry
+                                    (let ((c (macher-agent-vfs-copy-entry entry)))
+                                      (setf (macher-agent-vfs-entry-path c) norm-path
+                                            (macher-agent-vfs-entry-kind c) kind
+                                            (macher-agent-vfs-entry-base c) entry-base
+                                            (macher-agent-vfs-entry-curr c) content
+                                            (macher-agent-vfs-entry-origin c) :local
+                                            (macher-agent-vfs-entry-conflict c) nil)
+                                      c)
+                                  (macher-agent-vfs--stamp-entry-stat
+                                   (macher-agent-vfs-create-entry
+                                    :path norm-path
+                                    :kind kind
+                                    :orig orig
+                                    :base entry-base
+                                    :curr content
+                                    :origin :local)
+                                   fresh-stat))))
+              (macher-agent-vfs--layer-put context lkey revert-entry))
+          (when entry
+            (macher-agent-vfs--layer-delete context lkey norm-path kind :baseline entry-base))))
+       (did-mutate
+        (if (and entry entry-owned-p (not entry-frozen-p))
+            (progn
+              (setf (macher-agent-vfs-entry-curr entry) content
+                    (macher-agent-vfs-entry-base entry) entry-base
+                    (macher-agent-vfs-entry-origin entry) :local
+                    (macher-agent-vfs-entry-conflict entry) nil)
+              (macher-agent-vfs--invalidate-contents-cache context))
+          (let ((new-entry (if entry
+                               (let ((c (macher-agent-vfs-copy-entry entry)))
+                                 (setf (macher-agent-vfs-entry-path c) norm-path
+                                       (macher-agent-vfs-entry-kind c) kind
+                                       (macher-agent-vfs-entry-base c) entry-base
+                                       (macher-agent-vfs-entry-curr c) content
+                                       (macher-agent-vfs-entry-origin c) :local
+                                       (macher-agent-vfs-entry-conflict c) nil)
+                                 c)
+                             (macher-agent-vfs--stamp-entry-stat
+                              (macher-agent-vfs-create-entry
+                               :path norm-path
+                               :kind kind
+                               :orig orig
+                               :base entry-base
+                               :curr content
+                               :origin :local)
+                              fresh-stat))))
+            (macher-agent-vfs--layer-put context lkey new-entry)))))
+      (macher-agent-vfs--recompute-dirty-flag context)
       (when did-mutate
-        (let ((invoked-cbs nil)
-              (keys (delete-dups (delq nil (list norm-path path disk-path)))))
-          (dolist (key keys)
-            (let ((vfs-cb (when (hash-table-p macher-agent-vfs-callbacks)
-                            (gethash key macher-agent-vfs-callbacks)))
-                  (pend-cb (when (hash-table-p macher-agent-pending-callbacks)
-                             (gethash key macher-agent-pending-callbacks))))
-              (when (hash-table-p macher-agent-vfs-callbacks)
-                (remhash key macher-agent-vfs-callbacks))
-              (when (hash-table-p macher-agent-pending-callbacks)
-                (remhash key macher-agent-pending-callbacks))
-              (dolist (cb (delq nil (list vfs-cb pend-cb)))
-                (unless (memq cb invoked-cbs)
-                  (push cb invoked-cbs)))))
-          (when invoked-cbs
-            (dolist (ht (list macher-agent-vfs-callbacks macher-agent-pending-callbacks))
-              (when (hash-table-p ht)
-                (let ((stale-keys nil))
-                  (maphash (lambda (k v)
-                             (when (memq v invoked-cbs)
-                               (push k stale-keys)))
-                           ht)
-                  (dolist (k stale-keys)
-                    (remhash k ht)))))
-            (dolist (cb (nreverse invoked-cbs))
-              (funcall cb (or content "")))))
+        (macher-agent-locks-notify-path
+         (delete-dups (delq nil (list norm-path path disk-path)))
+         (or content ""))
         (run-hook-with-args 'macher-agent-context-mutated-hook norm-path context)))))
 
 (defun macher-agent-vfs-read-context-file (context path)
@@ -1239,34 +1042,24 @@ recording the edit, using O(1) Copy-on-Write layer storage."
   (let* ((workspace-root (macher-agent-context-project-root context))
          (sync-root (or workspace-root default-directory))
          (is-buf (eq (macher-agent-vfs--classify-file-path path workspace-root context) 'buffer))
+         (kind (if is-buf :buffer :file))
          (canon-root (when (and (not is-buf) (stringp workspace-root))
                        (file-name-as-directory (file-truename (expand-file-name workspace-root)))))
-         (norm-path (if is-buf path (macher-agent-vfs-normalize-path-key path context canon-root))))
+         (norm-path (if is-buf path (macher-agent-vfs-normalize-path-key path context canon-root)))
+         (lkey (macher-agent-vfs--layer-key kind norm-path))
+         (alt-lkey (unless (equal path norm-path) (macher-agent-vfs--layer-key kind path)))
+         (entry (car (macher-agent-vfs--layer-lookup-pair context lkey alt-lkey))))
+    (when entry
+      (when (macher-agent-vfs-sync-context-entry entry sync-root context)
+        (macher-agent-vfs--recompute-dirty-flag context)
+        (setq entry (car (macher-agent-vfs--layer-lookup-pair context lkey alt-lkey)))))
     (if is-buf
-        (let* ((vfs-ht (macher-agent-vfs-buffers context))
-               (raw (and (hash-table-p vfs-ht)
-                         (or (gethash norm-path vfs-ht) (gethash path vfs-ht))))
-               (entry (when (macher-agent-vfs-entry-p raw) raw)))
-          (when entry
-            (when (macher-agent-vfs-sync-context-entry entry sync-root context)
-              (macher-agent-vfs--recompute-dirty-flag context)
-              (unless (and (hash-table-p vfs-ht)
-                           (or (eq (gethash norm-path vfs-ht) entry)
-                               (eq (gethash path vfs-ht) entry)))
-                (setq entry nil))))
-          (or (when entry (macher-agent-vfs-entry-curr entry))
-              (when (stringp raw) raw)
-              (macher-agent-vfs--read-canonical-content path t)
-              (error "ERROR: Buffer '%s' does not exist" path)))
-      (let* ((lookup (macher-agent-vfs--layer-lookup-pair context norm-path path))
-             (entry (car lookup))
-             (target-path (if workspace-root
-                              (macher-agent-vfs-resolve-safe-path norm-path workspace-root canon-root)
-                            norm-path)))
-        (when entry
-          (when (macher-agent-vfs-sync-context-entry entry sync-root context)
-            (macher-agent-vfs--recompute-dirty-flag context)
-            (setq entry (car (macher-agent-vfs--layer-lookup-pair context norm-path path)))))
+        (or (when entry (macher-agent-vfs-entry-curr entry))
+            (macher-agent-vfs--read-canonical-content path t)
+            (error "ERROR: Buffer '%s' does not exist" path))
+      (let ((target-path (if workspace-root
+                             (macher-agent-vfs-resolve-safe-path norm-path workspace-root canon-root)
+                           norm-path)))
         (cond
          ((and entry (macher-agent-vfs-entry-curr entry))
           (macher-agent-vfs-entry-curr entry))
@@ -1307,28 +1100,16 @@ recording the edit, using O(1) Copy-on-Write layer storage."
   t)
 
 (defun macher-agent-vfs-auto-sync-context (ctx &optional path)
-  "Coordinate file states for optional PATH within active CTX struct."
+  "Coordinate file and virtual buffer states for optional PATH within CTX."
   (cl-check-type ctx macher-agent-context)
   (unless macher-agent-vfs-pause-auto-sync
     (let* ((pairs (macher-agent-vfs--layer-all-pairs ctx))
-           (tok (macher-agent-vfs--owner-token ctx))
-           (buf-entries (macher-agent-vfs--buffers-entries ctx))
            (root (or (macher-agent-context-project-root ctx) default-directory))
-           (synced nil)
-           (is-dirty nil))
+           (synced nil))
       (dolist (pair pairs)
-        (let ((entry (car pair))
-              (layer (cdr pair)))
-          (when (macher-agent-vfs-sync-context-entry entry root ctx)
-            (setq synced t))
-          (when (and (eq (macher-agent-vfs-layer-owner layer) tok)
-                     (macher-agent-vfs-entry-modified-p entry))
-            (setq is-dirty t))))
-      (let ((res-bufs (macher-agent-vfs--sync-and-check-dirty-entries buf-entries root ctx)))
-        (when (car res-bufs) (setq synced t))
-        (when (cdr res-bufs) (setq is-dirty t)))
-      (unless is-dirty
-        (macher-agent-vfs-set-context-dirty-p ctx nil))
+        (when (macher-agent-vfs-sync-context-entry (car pair) root ctx)
+          (setq synced t)))
+      (macher-agent-vfs--recompute-dirty-flag ctx)
       (when (and synced
                  (or (null path)
                      (macher-agent-managed-path-p path)))
@@ -1434,46 +1215,30 @@ Optionally restricts diffing to FILES."
       (set-window-buffer (next-window) (cadr bufs)))))
 
 (defun macher-agent-vfs--context-has-changes-p (context)
-  "Determine whether CONTEXT contains actual VFS modifications."
+  "Determine whether CONTEXT contains local VFS modifications or conflicts."
   (and context
-       (or (cl-some #'macher-agent-vfs-entry-modified-p
-                    (macher-agent-vfs--layer-owned-entries context))
-           (cl-some #'macher-agent-vfs-entry-modified-p
-                    (macher-agent-vfs--buffers-entries context)))))
-
-(defun macher-agent-vfs--split-context (ctx)
-  "Distinguish mapped buffer state strictly bound by CTX struct."
-  (cl-check-type ctx macher-agent-context)
-  (let* ((file-ctx (macher-agent-clone-context ctx))
-         (buf-ctx (macher-agent-clone-context ctx))
-         (file-contents (cl-remove-if-not #'macher-agent-vfs-entry-modified-p
-                                          (macher-agent-vfs-context-contents ctx)))
-         (buf-contents (cl-remove-if-not #'macher-agent-vfs-entry-modified-p
-                                         (macher-agent-vfs--buffers-entries ctx)))
-         (file-vfs-ht (macher-agent-vfs-buffers file-ctx)))
-    (when (hash-table-p file-vfs-ht)
-      (clrhash file-vfs-ht))
-    (macher-agent-vfs-set-context-contents file-ctx file-contents)
-    (macher-agent-vfs-set-context-contents buf-ctx buf-contents)
-    (cons file-ctx buf-ctx)))
+       (cl-some #'macher-agent-vfs--entry-locally-dirty-p
+                (macher-agent-vfs--layer-owned-entries context))))
 
 (defun macher-agent-vfs--execute-split-patch (ctx)
-  "Generate diff payload dependent strictly on dirty CTX struct."
+  "Generate diff and buffer patches for locally dirty entries in CTX."
   (cl-check-type ctx macher-agent-context)
   (when (or (macher-agent-vfs-context-dirty-p ctx)
             (macher-agent-vfs--context-has-changes-p ctx))
-    (let* ((payloads (macher-agent-vfs--split-context ctx))
-           (p-ctx (car payloads))
-           (v-ctx (cdr payloads))
-           (p-contents (macher-agent-vfs-context-contents p-ctx))
-           (v-contents (macher-agent-vfs-context-contents v-ctx))
-           (generated nil))
-      (when (and p-contents (> (length p-contents) 0))
-        (let ((p-buf (macher-agent-vfs--build-and-rename-patch p-ctx 'diff p-contents)))
-          (when p-buf (push p-buf generated))))
-      (when (and v-contents (> (length v-contents) 0))
-        (let ((v-buf (macher-agent-vfs--build-and-rename-patch v-ctx 'buffer v-contents)))
-          (when v-buf (push v-buf generated))))
+    (let ((file-mods nil)
+          (buf-mods nil)
+          (generated nil))
+      (dolist (entry (macher-agent-vfs--layer-owned-entries ctx))
+        (when (macher-agent-vfs--entry-locally-dirty-p entry)
+          (if (eq (macher-agent-vfs-entry-kind entry) :buffer)
+              (push entry buf-mods)
+            (push entry file-mods))))
+      (when file-mods
+        (when-let* ((p-buf (macher-agent-vfs--build-and-rename-patch ctx 'diff file-mods)))
+          (push p-buf generated)))
+      (when buf-mods
+        (when-let* ((v-buf (macher-agent-vfs--build-and-rename-patch ctx 'buffer buf-mods)))
+          (push v-buf generated)))
       (macher-agent-vfs--display-patch-buffers (nreverse generated)))))
 
 (defun macher-agent-vfs-build-patch-from-hook (ctx)
@@ -1532,12 +1297,11 @@ When ONLY-STAGED is non-nil, only return content from staged VFS entries."
            (fast-rel (macher-agent-vfs--fast-rel-key path ws-root canon-root))
            (norm-path (or fast-rel
                           (ignore-errors (macher-agent-vfs-normalize-path-key path context canon-root))))
-           (vfs-buffers (macher-agent-vfs-buffers context))
            (file-entry (car (macher-agent-vfs--layer-lookup-pair context norm-path path)))
-           (buf-val (and (hash-table-p vfs-buffers)
-                         (> (hash-table-count vfs-buffers) 0)
-                         (or (and norm-path (gethash norm-path vfs-buffers))
-                             (gethash path vfs-buffers)))))
+           (buf-entry (unless file-entry
+                        (car (macher-agent-vfs--layer-lookup-pair
+                              context (cons :buffer path)
+                              (when norm-path (cons :buffer norm-path)))))))
       (cond
        (file-entry
         (when (macher-agent-vfs-sync-context-entry file-entry sync-root context)
@@ -1545,16 +1309,14 @@ When ONLY-STAGED is non-nil, only return content from staged VFS entries."
           (setq file-entry (car (macher-agent-vfs--layer-lookup-pair context norm-path path))))
         (when file-entry
           (macher-agent-vfs-entry-curr file-entry)))
-       ((macher-agent-vfs-entry-p buf-val)
-        (when (macher-agent-vfs-sync-context-entry buf-val sync-root context)
+       (buf-entry
+        (when (macher-agent-vfs-sync-context-entry buf-entry sync-root context)
           (macher-agent-vfs--recompute-dirty-flag context)
-          (unless (and (hash-table-p vfs-buffers)
-                       (or (and norm-path (eq (gethash norm-path vfs-buffers) buf-val))
-                           (eq (gethash path vfs-buffers) buf-val)))
-            (setq buf-val nil)))
-        (when (macher-agent-vfs-entry-p buf-val)
-          (macher-agent-vfs-entry-curr buf-val)))
-       ((stringp buf-val) buf-val)
+          (setq buf-entry (car (macher-agent-vfs--layer-lookup-pair
+                                context (cons :buffer path)
+                                (when norm-path (cons :buffer norm-path))))))
+        (when buf-entry
+          (macher-agent-vfs-entry-curr buf-entry)))
        (only-staged nil)
        (t
         (let ((candidate (if (and ws-root (not (file-name-absolute-p path)))
@@ -1577,7 +1339,7 @@ When ONLY-STAGED is non-nil, only return content from staged VFS entries."
                         (macher-agent-context-workspace-root context)))
            (canon-root (macher-agent-vfs--canonical-root ws-root))
            (res nil))
-      (dolist (pair (macher-agent-vfs--layer-all-pairs context))
+      (dolist (pair (macher-agent-vfs--layer-all-pairs context :file))
         (let* ((entry (car pair))
                (curr (macher-agent-vfs-entry-curr entry))
                (raw-path (and curr (macher-agent-vfs-entry-path entry))))
@@ -1590,7 +1352,7 @@ When ONLY-STAGED is non-nil, only return content from staged VFS entries."
       res)))
 
 (defun macher-agent-vfs--clone-context-step (new-ctx)
-  "Fork VFS state in NEW-CTX in O(1) using an immutable CoW parent layer."
+  "Fork unified VFS state in NEW-CTX in O(1) using an immutable CoW parent layer."
   (when (macher-agent-context-p new-ctx)
     (let* ((parent-layer (macher-agent-vfs--ensure-layer new-ctx))
            (_ (setf (macher-agent-vfs-layer-frozen parent-layer) t))
@@ -1598,25 +1360,14 @@ When ONLY-STAGED is non-nil, only return content from staged VFS entries."
            (child-layer (macher-agent-vfs--make-layer
                          :parent parent-layer
                          :entries (make-hash-table :test #'equal)
-                         :tombstones (make-hash-table :test #'equal)
                          :owner new-tok
                          :frozen nil))
-           (new-state (copy-sequence (macher-agent-vfs--get-state new-ctx)))
-           (vfs-ht (macher-agent-vfs-buffers new-ctx)))
+           (new-state (copy-sequence (macher-agent-vfs--get-state new-ctx))))
       (setq new-state (plist-put new-state :owner-token new-tok))
       (setq new-state (plist-put new-state :layer child-layer))
-      (setq new-state (plist-put new-state :contents nil))
       (setq new-state (plist-put new-state :contents-cache nil))
       (setq new-state (plist-put new-state :dirty nil))
-      (setq new-state (plist-put new-state :dirty-p nil))
-      (macher-agent-vfs--set-state new-ctx new-state)
-      (when (and (hash-table-p vfs-ht) (> (hash-table-count vfs-ht) 0))
-        (maphash (lambda (k v)
-                   (when (macher-agent-vfs-entry-p v)
-                     (let ((copy (macher-agent-vfs-copy-entry v)))
-                       (setf (macher-agent-vfs-entry-pending-patch copy) nil)
-                       (puthash k copy vfs-ht))))
-                 vfs-ht))))
+      (macher-agent-vfs--set-state new-ctx new-state)))
   new-ctx)
 
 ;;; Upstream Macher Tool Wrapping & Search Replacement
@@ -1889,7 +1640,7 @@ OFFSET, LIMIT, and SHOW-LINE-NUMBERS."
                                                             agent-ctx scoped-rel target-arg)))))
                                       (when entry (list entry)))
                                   (let ((any-synced nil))
-                                    (dolist (pair (macher-agent-vfs--layer-all-pairs agent-ctx))
+                                    (dolist (pair (macher-agent-vfs--layer-all-pairs agent-ctx :file))
                                       (when (macher-agent-vfs-sync-context-entry (car pair) sync-root agent-ctx)
                                         (setq any-synced t)))
                                     (when any-synced
@@ -2096,9 +1847,11 @@ Uses optional CONTEXT to prefer workspace-local script overrides."
          (tools (macher-agent-transmission-state-tools state))
          (base-sys (macher-agent-transmission-state-base-prompt state)))
     (when tools
-      (let ((normalized (macher-agent-vfs-normalize-tool-list tools ctx)))
+      (let ((normalized (macher-agent-vfs-normalize-tool-list tools ctx))
+            (bypass-p (and (bufferp target-buf) (buffer-live-p target-buf)
+                           (buffer-local-value 'macher-agent-sandbox-bypass target-buf))))
         (setf (macher-agent-transmission-state-tools state)
-              (if macher-agent-vfs-elisp-shims-mode
+              (if (and macher-agent-vfs-elisp-shims-mode (not bypass-p))
                   (macher-agent-vfs--replace-macher-tools-with-shims normalized)
                 normalized))))
     (when (stringp base-sys)
@@ -2112,15 +1865,6 @@ Uses optional CONTEXT to prefer workspace-local script overrides."
   state)
 
 ;;; Baseline Sync & Context Merging
-
-(defun macher-agent-vfs--entry-canonical-baseline (path root is-buf)
-  "Return canonical disk or live-buffer baseline for PATH under ROOT.
-When IS-BUF is non-nil, reads from the live virtual buffer."
-  (let ((abs-path (if (or is-buf (file-name-absolute-p path))
-                      path
-                    (expand-file-name path root))))
-    (macher-agent-vfs--read-canonical-content
-     (if is-buf path abs-path) is-buf)))
 
 (defun macher-agent-vfs--entry-disk-fresh-p (entry abs-path)
   "Return non-nil if ENTRY's `orig' matches disk at ABS-PATH.
@@ -2137,11 +1881,22 @@ Uses cached disk stat first to avoid reading unchanged files."
      (t
       (equal orig (macher-agent-vfs--read-canonical-content abs-path nil))))))
 
+(defun macher-agent-vfs--entry-fresh-p (entry root)
+  "Return non-nil if ENTRY's `orig' matches canonical disk or buffer under ROOT."
+  (let* ((path (macher-agent-vfs-entry-path entry))
+         (is-buf (eq (macher-agent-vfs-entry-kind entry) :buffer)))
+    (if is-buf
+        (equal (macher-agent-vfs-entry-orig entry)
+               (macher-agent-vfs--read-canonical-content path t))
+      (let ((abs-path (if (file-name-absolute-p path) path (expand-file-name path root))))
+        (macher-agent-vfs--entry-disk-fresh-p entry abs-path)))))
+
 (defun macher-agent-vfs-sync-baseline-context (source-ctx target-ctx)
-  "Synchronise baseline entries from SOURCE-CTX into TARGET-CTX.
-Uses O(1) CoW hash lookups and cached disk stats so unchanged files avoid
-disk reads and quadratic scans.  Never overwrites TARGET-CTX entries with
-`pending-patch' set to t or fresher `orig' baselines matching disk."
+  "Synchronise unified VFS entries from SOURCE-CTX into TARGET-CTX.
+Propagates modified entries with `:peer' origin (never `:local'), never
+overwrites TARGET-CTX `:local' edits, preserves modified `:peer' entries
+against unmodified/baseline sources, and rejects stale pre-external-write
+baselines against fresh targets."
   (cl-check-type source-ctx macher-agent-context)
   (cl-check-type target-ctx macher-agent-context)
   (unless (eq source-ctx target-ctx)
@@ -2150,106 +1905,85 @@ disk reads and quadratic scans.  Never overwrites TARGET-CTX entries with
       (when (and (hash-table-p src-scoped) (hash-table-p tgt-scoped))
         (maphash (lambda (k v) (puthash k v tgt-scoped)) src-scoped)))
     (let* ((src-pairs (macher-agent-vfs--layer-all-pairs source-ctx))
+           (src-tok (macher-agent-vfs--owner-token source-ctx))
+           (tgt-tok (macher-agent-vfs--owner-token target-ctx))
            (tgt-root (or (macher-agent-context-project-root target-ctx)
                          (macher-agent-context-project-root source-ctx)
                          default-directory))
-           (tgt-tok (macher-agent-vfs--owner-token target-ctx))
-           (canon-root (ignore-errors
-                         (file-name-as-directory (file-truename (expand-file-name tgt-root)))))
+           (canon-root (macher-agent-vfs--canonical-root tgt-root))
            (modified nil))
       (dolist (pair src-pairs)
         (let* ((src-entry (car pair))
+               (src-layer (cdr pair))
+               (kind (macher-agent-vfs-entry-kind src-entry))
+               (is-buf (eq kind :buffer))
                (path (macher-agent-vfs-entry-path src-entry))
-               (norm-path (or (when (and (stringp path) (not (file-name-absolute-p path))
-                                         (not (string-prefix-p "./" path))
-                                         (not (string-match-p "\\.\\." path)))
-                                path)
-                              (macher-agent-vfs-normalize-path-key path target-ctx canon-root)))
-               (abs-path (if (file-name-absolute-p (or norm-path path))
-                             (or norm-path path)
-                           (expand-file-name (or norm-path path) tgt-root)))
-               (tgt-lookup (macher-agent-vfs--layer-lookup-pair target-ctx norm-path path))
+               (norm-path (if is-buf
+                              path
+                            (or (macher-agent-vfs--fast-rel-key path tgt-root canon-root)
+                                (macher-agent-vfs-normalize-path-key path target-ctx canon-root))))
+               (lkey (macher-agent-vfs--layer-key kind (or norm-path path)))
+               (alt-lkey (unless (equal path norm-path)
+                           (macher-agent-vfs--layer-key kind path)))
+               (tgt-lookup (macher-agent-vfs--layer-lookup-pair target-ctx lkey alt-lkey))
                (existing (car tgt-lookup))
                (existing-layer (cdr tgt-lookup))
-               (existing-pending (and existing
-                                      existing-layer
-                                      (eq (macher-agent-vfs-layer-owner existing-layer) tgt-tok)
-                                      (macher-agent-vfs-entry-pending-patch existing)))
-               (src-fresh-p (macher-agent-vfs--entry-disk-fresh-p src-entry abs-path)))
-          (cond
-           (existing-pending
-            nil)
-           ((and existing
-                 (not src-fresh-p)
-                 (macher-agent-vfs--entry-disk-fresh-p existing abs-path))
-            nil)
-           (existing
-            (if src-fresh-p
-                (let ((fresh (macher-agent-vfs-copy-entry src-entry)))
-                  (setf (macher-agent-vfs-entry-path fresh) (or norm-path path)
-                        (macher-agent-vfs-entry-pending-patch fresh) nil)
-                  (macher-agent-vfs--layer-put target-ctx (or norm-path path) fresh))
-              (let ((cur-stat (macher-agent-vfs--file-stat abs-path)))
-                (if (null cur-stat)
-                    (macher-agent-vfs--layer-remove target-ctx (or norm-path path))
-                  (let* ((current-state (macher-agent-vfs--read-canonical-content abs-path nil))
-                         (fresh (macher-agent-vfs-create-entry
-                                 :path (or norm-path path)
-                                 :orig current-state
-                                 :curr current-state
-                                 :pending-patch nil)))
-                    (macher-agent-vfs--stamp-entry-stat fresh cur-stat)
-                    (macher-agent-vfs--layer-put target-ctx (or norm-path path) fresh)))))
-            (setq modified t))
-           (src-fresh-p
-            (let ((new-entry (macher-agent-vfs-copy-entry src-entry)))
-              (setf (macher-agent-vfs-entry-path new-entry) (or norm-path path)
-                    (macher-agent-vfs-entry-pending-patch new-entry) nil)
-              (macher-agent-vfs--layer-put target-ctx (or norm-path path) new-entry)
-              (setq modified t))))))
+               (src-origin (if (eq (macher-agent-vfs-layer-owner src-layer) src-tok)
+                               (macher-agent-vfs-entry-origin src-entry)
+                             :baseline))
+               (tgt-origin (if (and existing existing-layer
+                                    (eq (macher-agent-vfs-layer-owner existing-layer) tgt-tok))
+                               (macher-agent-vfs-entry-origin existing)
+                             :baseline))
+               (src-mod (macher-agent-vfs-entry-modified-p src-entry))
+               (tgt-mod (and existing (macher-agent-vfs-entry-modified-p existing)))
+               (src-fresh (macher-agent-vfs--entry-fresh-p src-entry tgt-root))
+               (tgt-fresh (and existing (macher-agent-vfs--entry-fresh-p existing tgt-root)))
+               (protected
+                (or (eq tgt-origin :local)
+                    (and (eq tgt-origin :peer) tgt-mod
+                         (or (not src-mod) (eq src-origin :baseline)))
+                    (and (not src-fresh) tgt-fresh))))
+          (unless protected
+            (cond
+             (src-fresh
+              (let ((fresh (macher-agent-vfs-copy-entry src-entry)))
+                (setf (macher-agent-vfs-entry-path fresh) (or norm-path path)
+                      (macher-agent-vfs-entry-origin fresh)
+                      (if (and (memq src-origin '(:local :peer)) src-mod) :peer :baseline)
+                      (macher-agent-vfs-entry-conflict fresh) nil)
+                (macher-agent-vfs--layer-put target-ctx lkey fresh)
+                (setq modified t)))
+             (existing
+              (let* ((canon-path (if (or is-buf (file-name-absolute-p (or norm-path path)))
+                                     (or norm-path path)
+                                   (expand-file-name (or norm-path path) tgt-root)))
+                     (cur-stat (unless is-buf (macher-agent-vfs--file-stat canon-path)))
+                     (current-state (if (or is-buf cur-stat)
+                                        (macher-agent-vfs--read-canonical-content canon-path is-buf)
+                                      nil)))
+                (if (null current-state)
+                    (macher-agent-vfs--layer-delete target-ctx lkey (or norm-path path) kind :baseline)
+                  (let ((fresh (macher-agent-vfs-create-entry
+                                :path (or norm-path path)
+                                :kind kind
+                                :orig current-state
+                                :base current-state
+                                :curr current-state
+                                :origin :baseline
+                                :conflict nil)))
+                    (unless is-buf (macher-agent-vfs--stamp-entry-stat fresh cur-stat))
+                    (macher-agent-vfs--layer-put target-ctx lkey fresh)))
+                (setq modified t)))))))
       (when modified
-        (macher-agent-vfs--recompute-dirty-flag target-ctx)))
-    (let ((src-vfs-ht (macher-agent-vfs-buffers source-ctx))
-          (tgt-vfs-ht (macher-agent-vfs-buffers target-ctx))
-          (tgt-root (or (macher-agent-context-project-root target-ctx)
-                        (macher-agent-context-project-root source-ctx)
-                        default-directory)))
-      (when (and (hash-table-p src-vfs-ht)
-                 (hash-table-p tgt-vfs-ht)
-                 (> (hash-table-count src-vfs-ht) 0))
-        (maphash
-         (lambda (path src-entry)
-           (when (macher-agent-vfs-entry-p src-entry)
-             (let* ((existing (gethash path tgt-vfs-ht))
-                    (current-state (macher-agent-vfs--entry-canonical-baseline path tgt-root t))
-                    (src-orig (macher-agent-vfs-entry-orig src-entry))
-                    (src-fresh-p (equal src-orig current-state)))
-               (cond
-                ((and (macher-agent-vfs-entry-p existing)
-                      (macher-agent-vfs-entry-pending-patch existing))
-                 nil)
-                ((and (macher-agent-vfs-entry-p existing)
-                      (not src-fresh-p)
-                      (equal (macher-agent-vfs-entry-orig existing) current-state))
-                 nil)
-                ((macher-agent-vfs-entry-p existing)
-                 (if src-fresh-p
-                     (progn
-                       (setf (macher-agent-vfs-entry-orig existing) src-orig)
-                       (setf (macher-agent-vfs-entry-curr existing) (macher-agent-vfs-entry-curr src-entry))
-                       (setf (macher-agent-vfs-entry-pending-patch existing) nil))
-                   (remhash path tgt-vfs-ht)))
-                (src-fresh-p
-                 (let ((new-entry (macher-agent-vfs-copy-entry src-entry)))
-                   (setf (macher-agent-vfs-entry-pending-patch new-entry) nil)
-                   (puthash path new-entry tgt-vfs-ht)))))))
-         src-vfs-ht))))
+        (macher-agent-vfs--recompute-dirty-flag target-ctx))))
   target-ctx)
 
 (defun macher-agent-vfs-merge-contexts (parent-ctx child-ctx)
-  "Merge only CHILD-CTX's own delta entries into PARENT-CTX in O(|delta|).
-Never re-introduces stale pre-external-write baseline entries from
-CHILD-CTX into PARENT-CTX."
+  "Merge only CHILD-CTX's `:local' delta entries into PARENT-CTX in O(|delta|).
+Ignores `:peer' and `:baseline' entries, propagates child reverts and
+deletions of parent-staged files or buffers, and flags concurrent sibling
+or stale-disk merge conflicts without silently dropping child edits."
   (cl-check-type parent-ctx macher-agent-context)
   (cl-check-type child-ctx macher-agent-context)
   (unless (eq parent-ctx child-ctx)
@@ -2257,57 +1991,54 @@ CHILD-CTX into PARENT-CTX."
           (parent-scoped (macher-agent-vfs-scoped-buffers parent-ctx)))
       (when (and (hash-table-p child-scoped) (hash-table-p parent-scoped))
         (maphash (lambda (k v) (puthash k v parent-scoped)) child-scoped)))
-    (let* ((child-owned (macher-agent-vfs--layer-owned-entries child-ctx))
-           (child-vfs-ht (macher-agent-vfs-buffers child-ctx))
-           (parent-vfs-ht (macher-agent-vfs-buffers parent-ctx))
+    (let* ((child-owned (macher-agent-vfs--layer-owned-entries child-ctx t))
            (parent-root (or (macher-agent-context-project-root parent-ctx)
                             (macher-agent-context-project-root child-ctx)
                             default-directory))
-           (canon-root (ignore-errors
-                         (file-name-as-directory (file-truename (expand-file-name parent-root)))))
+           (canon-root (macher-agent-vfs--canonical-root parent-root))
            (any-merged nil))
-      (dolist (child-entry child-owned)
-        (let* ((path (macher-agent-vfs-entry-path child-entry))
-               (new (macher-agent-vfs-entry-curr child-entry))
-               (pending (macher-agent-vfs-entry-pending-patch child-entry))
-               (norm-path (or (when (and (stringp path) (not (file-name-absolute-p path))
-                                         (not (string-prefix-p "./" path))
-                                         (not (string-match-p "\\.\\." path)))
-                                path)
-                              (macher-agent-vfs-normalize-path-key path parent-ctx canon-root)))
-               (parent-entry (car (macher-agent-vfs--layer-lookup-pair parent-ctx norm-path path))))
-          (if (not pending)
-              (unless parent-entry
-                (let ((abs-path (if (file-name-absolute-p (or norm-path path))
-                                    (or norm-path path)
-                                  (expand-file-name (or norm-path path) parent-root))))
-                  (when (macher-agent-vfs--entry-disk-fresh-p child-entry abs-path)
-                    (let ((copy (macher-agent-vfs-copy-entry child-entry)))
-                      (setf (macher-agent-vfs-entry-path copy) (or norm-path path)
-                            (macher-agent-vfs-entry-pending-patch copy) nil)
-                      (macher-agent-vfs--layer-put parent-ctx (or norm-path path) copy)))))
-            (macher-agent-vfs-update-context-file parent-ctx (or norm-path path) new)
-            (setq any-merged t))))
-      (when (and (hash-table-p child-vfs-ht)
-                 (hash-table-p parent-vfs-ht)
-                 (> (hash-table-count child-vfs-ht) 0))
-        (maphash
-         (lambda (path child-entry)
-           (when (macher-agent-vfs-entry-p child-entry)
-             (let ((new (macher-agent-vfs-entry-curr child-entry))
-                   (pending (macher-agent-vfs-entry-pending-patch child-entry))
-                   (parent-entry (gethash path parent-vfs-ht)))
-               (if (not pending)
-                   (unless parent-entry
-                     (let ((current-state (macher-agent-vfs--entry-canonical-baseline
-                                           path parent-root t)))
-                       (when (equal (macher-agent-vfs-entry-orig child-entry) current-state)
-                         (let ((copy (macher-agent-vfs-copy-entry child-entry)))
-                           (setf (macher-agent-vfs-entry-pending-patch copy) nil)
-                           (puthash path copy parent-vfs-ht)))))
-                 (macher-agent-vfs-update-context-file parent-ctx path new)
-                 (setq any-merged t)))))
-         child-vfs-ht))
+      (dolist (ce child-owned)
+        (when (eq (macher-agent-vfs-entry-origin ce) :local)
+          (let* ((kind (macher-agent-vfs-entry-kind ce))
+                 (is-buf (eq kind :buffer))
+                 (path (macher-agent-vfs-entry-path ce))
+                 (norm-path (if is-buf
+                                path
+                              (or (macher-agent-vfs--fast-rel-key path parent-root canon-root)
+                                  (macher-agent-vfs-normalize-path-key path parent-ctx canon-root))))
+                 (lkey (macher-agent-vfs--layer-key kind (or norm-path path)))
+                 (alt-lkey (unless (equal path norm-path)
+                             (macher-agent-vfs--layer-key kind path)))
+                 (ce-curr (macher-agent-vfs-entry-curr ce))
+                 (ce-base (macher-agent-vfs-entry-base ce))
+                 (pe (car (macher-agent-vfs--layer-lookup-pair parent-ctx lkey alt-lkey)))
+                 (canon-path (if (or is-buf (file-name-absolute-p (or norm-path path)))
+                                 (or norm-path path)
+                               (expand-file-name (or norm-path path) parent-root)))
+                 (canon-val (macher-agent-vfs--read-canonical-content canon-path is-buf))
+                 (parent-curr (if pe (macher-agent-vfs-entry-curr pe) canon-val))
+                 (child-fresh (macher-agent-vfs--entry-fresh-p ce parent-root))
+                 (sib-conflict (and (not (equal parent-curr ce-base))
+                                    (not (equal parent-curr ce-curr))))
+                 (disk-conflict (and (not child-fresh)
+                                     (not (equal canon-val ce-curr)))))
+            (if (or sib-conflict disk-conflict)
+                (let* ((cur-stat (unless is-buf (macher-agent-vfs--file-stat canon-path)))
+                       (conf-entry (macher-agent-vfs-create-entry
+                                    :path (or norm-path path)
+                                    :kind kind
+                                    :orig canon-val
+                                    :base (if pe (macher-agent-vfs-entry-base pe) canon-val)
+                                    :curr ce-curr
+                                    :origin :local
+                                    :conflict t)))
+                  (unless is-buf (macher-agent-vfs--stamp-entry-stat conf-entry cur-stat))
+                  (macher-agent-vfs--layer-put parent-ctx lkey conf-entry)
+                  (message "Macher-Agent VFS: Merge conflict on '%s' (concurrent edit detected; child edit retained)."
+                           (file-name-nondirectory (or norm-path path)))
+                  (setq any-merged t))
+              (macher-agent-vfs-update-context-file parent-ctx (or norm-path path) ce-curr kind)
+              (setq any-merged t)))))
       (when any-merged
         (macher-agent-vfs--recompute-dirty-flag parent-ctx))))
   parent-ctx)
@@ -2380,7 +2111,11 @@ CHILD-CTX into PARENT-CTX."
          (content (macher-agent-vfs-entry-curr entry))
          (curr (string-trim-right (or content "")))
          (buf (cond ((bufferp path) (when (buffer-live-p path) path))
-                    ((stringp path) (or (get-buffer path) (get-file-buffer path))))))
+                    ((stringp path)
+                     (or (get-buffer path)
+                         (get-file-buffer path)
+                         (when (null (macher-agent-vfs-entry-orig entry))
+                           (get-buffer-create path)))))))
     (when (and buf (buffer-live-p buf))
       (with-current-buffer buf
         (let ((inhibit-read-only t))
@@ -2389,27 +2124,28 @@ CHILD-CTX into PARENT-CTX."
       t)))
 
 (defun macher-agent-vfs-apply-virtual-buffers (&optional context)
-  "Apply pending virtual edits from CONTEXT to live Emacs buffers."
-  (let* ((ctx (macher-agent-resolve-context context))
-         (vfs-ht (when ctx (macher-agent-vfs-buffers ctx))))
-    (when (hash-table-p vfs-ht)
-      (maphash
-       (lambda (path entry)
-         (when (and (macher-agent-vfs-entry-p entry)
-                    (stringp path)
-                    (not (string-empty-p path)))
-           (let* ((content (macher-agent-vfs-entry-curr entry))
-                  (trimmed (string-trim-right (or content ""))))
-             (when (macher-agent-vfs--apply-single-virtual-buffer entry)
-               (puthash path
-                        (macher-agent-vfs-create-entry
-                         :path path
-                         :orig trimmed
-                         :curr trimmed
-                         :pending-patch nil)
-                        vfs-ht)))))
-       vfs-ht)
-      (macher-agent-vfs--recompute-dirty-flag ctx))))
+  "Apply pending `:local' non-conflicting virtual buffer edits in CONTEXT."
+  (when-let* ((ctx (macher-agent-resolve-context context)))
+    (dolist (entry (macher-agent-vfs-buffer-entries ctx))
+      (when (and (eq (macher-agent-vfs-entry-origin entry) :local)
+                 (not (macher-agent-vfs-entry-conflict entry)))
+        (let* ((path (macher-agent-vfs-entry-path entry))
+               (content (macher-agent-vfs-entry-curr entry))
+               (trimmed (string-trim-right (or content ""))))
+          (when (and (stringp path)
+                     (not (string-empty-p path))
+                     (macher-agent-vfs--apply-single-virtual-buffer entry))
+            (macher-agent-vfs--layer-put
+             ctx (cons :buffer path)
+             (macher-agent-vfs-create-entry
+              :path path
+              :kind :buffer
+              :orig trimmed
+              :base trimmed
+              :curr trimmed
+              :origin :baseline
+              :conflict nil))))))
+    (macher-agent-vfs--recompute-dirty-flag ctx)))
 
 ;;; Asynchronous VFS Sandbox Pipeline
 
@@ -2418,7 +2154,7 @@ CHILD-CTX into PARENT-CTX."
 Dispatches CONTEXT-OR-RESOLVE, CALLBACK-OR-BODY, and MAYBE-BODY-FN to
 support both 2 arguments (callback body-fn), resolving context from
 `(current-buffer)', and 3 arguments (ctx callback body-fn).  The
-callback receives the final result."
+callback receives the final result at most once."
   (let* ((three-args-p (not (null maybe-body-fn)))
          (raw-context (if three-args-p context-or-resolve (current-buffer)))
          (callback (if three-args-p callback-or-body context-or-resolve))
@@ -2437,165 +2173,129 @@ callback receives the final result."
                        (macher-agent-vfs-context-contents ctx))))
       (if (not (and ctx canonical-root (file-directory-p canonical-root)))
           (funcall callback "ERROR: VFS sandbox requires a valid workspace context and existing root directory.")
-        (condition-case err
-            (let* ((raw-sandbox-dir (make-temp-file "macher-sandbox-" t))
-                   (sandbox-dir (file-name-as-directory (file-truename raw-sandbox-dir)))
-                   (scrub-roots
-                    (delete-dups
-                     (delq nil
-                           (list sandbox-dir
-                                 (file-name-as-directory (expand-file-name raw-sandbox-dir))
-                                 (file-name-as-directory (abbreviate-file-name sandbox-dir))
-                                 (file-name-as-directory (abbreviate-file-name raw-sandbox-dir))))))
-                   (scrub-output
-                    (lambda (val)
-                      (if (not (stringp val))
-                          val
-                        (let ((s val))
-                          (dolist (root-slash scrub-roots s)
-                            (setq s (replace-regexp-in-string
-                                     (regexp-quote root-slash) "" s t t))
-                            (let ((bare (directory-file-name root-slash)))
-                              (unless (or (string-empty-p bare) (string= bare "/"))
-                                (setq s (replace-regexp-in-string
-                                         (regexp-quote bare) "." s t t)))))))))
-                   (sync-cmd (macher-agent-vfs--build-rsync-cmd canonical-root sandbox-dir))
-                   (cleaned nil)
-                   (cleanup-and-resolve
-                    (lambda (result)
-                      (unless cleaned
-                        (setq cleaned t)
+        (let ((sandbox-dir nil)
+              (rsync-timer nil)
+              (rsync-proc nil)
+              (cleaned nil)
+              (scope (macher-agent-cancel-scope-current
+                      (or (when (macher-agent-valid-context-p ctx)
+                            (macher-agent-context-owner-buffer ctx))
+                          (current-buffer))))
+              (scope-cleanup nil))
+          (condition-case err
+              (let* ((raw-sandbox-dir (make-temp-file "macher-sandbox-" t))
+                     (_ (setq sandbox-dir (file-name-as-directory (file-truename raw-sandbox-dir))))
+                     (scrub-roots
+                      (delete-dups
+                       (delq nil
+                             (list sandbox-dir
+                                   (file-name-as-directory (expand-file-name raw-sandbox-dir))
+                                   (file-name-as-directory (abbreviate-file-name sandbox-dir))
+                                   (file-name-as-directory (abbreviate-file-name raw-sandbox-dir))))))
+                     (scrub-output
+                      (lambda (val)
+                        (if (not (stringp val))
+                            val
+                          (let ((s val))
+                            (dolist (root-slash scrub-roots s)
+                              (setq s (replace-regexp-in-string
+                                       (regexp-quote root-slash) "" s t t))
+                              (let ((bare (directory-file-name root-slash)))
+                                (unless (or (string-empty-p bare) (string= bare "/"))
+                                  (setq s (replace-regexp-in-string
+                                           (regexp-quote bare) "." s t t)))))))))
+                     (sync-cmd (macher-agent-vfs--build-rsync-cmd canonical-root sandbox-dir))
+                     (cleanup-resources
+                      (lambda ()
+                        (when (timerp rsync-timer)
+                          (cancel-timer rsync-timer)
+                          (setq rsync-timer nil))
+                        (when (and (processp rsync-proc) (process-live-p rsync-proc))
+                          (ignore-errors (delete-process rsync-proc)))
                         (when (and sandbox-dir (file-directory-p sandbox-dir))
                           (make-process :name "macher-sandbox-rm"
                                         :noquery t
-                                        :command (list "rm" "-rf" sandbox-dir))))
-                      (funcall callback (funcall scrub-output result)))))
-              (make-process
-               :name "macher-vfs-rsync"
-               :noquery t
-               :command (list shell-file-name shell-command-switch sync-cmd)
-               :sentinel
-               (lambda (proc _event)
-                 (when (memq (process-status proc) '(exit signal))
-                   (if (not (= (process-exit-status proc) 0))
-                       (funcall cleanup-and-resolve
-                                (format "ERROR: Macher-Agent VFS requires a git-backed workspace or rsync failed (exit code %d): %s"
-                                        (process-exit-status proc) canonical-root))
-                     (condition-case overlay-err
-                         (progn
-                           (when contents
-                             (macher-agent-vfs--apply-overlay-stateless contents canonical-root sandbox-dir))
-                           (let ((default-directory sandbox-dir)
-                                 (macher-agent-active-sandbox-dir sandbox-dir)
-                                 (arity (ignore-errors (func-arity body-fn))))
-                             (if (or (eq (cdr-safe arity) 'many)
-                                     (and (numberp (cdr-safe arity)) (>= (cdr-safe arity) 2)))
-                                 (condition-case _
-                                     (funcall body-fn sandbox-dir cleanup-and-resolve)
-                                   (wrong-number-of-arguments
-                                    (funcall body-fn cleanup-and-resolve)))
-                               (condition-case _
-                                   (funcall body-fn cleanup-and-resolve)
-                                 (wrong-number-of-arguments
-                                  (funcall body-fn sandbox-dir cleanup-and-resolve))))))
-                       (error
-                        (funcall cleanup-and-resolve
-                                 (format "ERROR: VFS overlay failed: %s"
-                                         (error-message-string overlay-err))))))))))
-          (error
-           (funcall callback (format "ERROR: %s" (error-message-string err)))))))))
-
-(defun macher-agent-vfs-run-in-sandbox (ctx-or-command command-or-resolve &optional resolve-or-format maybe-format-fn)
-  "Hydrate a VFS sandbox and execute a command asynchronously.
-Manages the output buffer, `make-process', sentinel cleanup, and
-output truncation for `skills/scripts/*.el'.  Accepts CTX-OR-COMMAND,
-COMMAND-OR-RESOLVE, RESOLVE-OR-FORMAT, and MAYBE-FORMAT-FN, supporting
-both `(command resolve-fn &optional format-fn)' and
-`(ctx command resolve-fn &optional format-fn)'.  The command may be a
-shell string or list of program and arguments.  The format function,
-when non-nil, is called as `(funcall format-fn exit-code output)'."
-  (let* ((has-ctx (not (functionp command-or-resolve)))
-         (ctx (if has-ctx ctx-or-command (current-buffer)))
-         (command (if has-ctx command-or-resolve ctx-or-command))
-         (resolve-fn (if has-ctx resolve-or-format command-or-resolve))
-         (format-fn (if has-ctx maybe-format-fn resolve-or-format)))
-    (cl-check-type resolve-fn function)
-    (macher-agent-vfs-call-with-strict-pipeline
-     ctx resolve-fn
-     (lambda (sandbox-dir done)
-       (let* ((default-directory (macher-agent-ensure-trailing-slash sandbox-dir))
-              (out-buf (generate-new-buffer " *macher-sandbox-cmd*"))
-              (cmd-list (if (stringp command)
-                            (list shell-file-name shell-command-switch command)
-                          command))
-              (timeout-secs (bound-and-true-p macher-agent-sandbox-command-timeout))
-              (timed-out nil)
-              (resolved nil)
-              (timeout-timer nil))
-         (condition-case err
-             (let ((proc
-                    (make-process
-                     :name "macher-sandbox-cmd"
-                     :buffer out-buf
-                     :noquery t
-                     :command cmd-list
-                     :sentinel
-                     (lambda (proc event)
-                       (when (and (not resolved)
-                                  (memq (process-status proc) '(exit signal)))
-                         (setq resolved t)
-                         (when (timerp timeout-timer)
-                           (cancel-timer timeout-timer)
-                           (setq timeout-timer nil))
-                         (let ((raw-out (if (buffer-live-p out-buf)
-                                            (with-current-buffer out-buf
-                                              (buffer-string))
-                                          ""))
-                               (status (process-status proc))
-                               (code (process-exit-status proc)))
-                           (when (buffer-live-p out-buf)
-                             (kill-buffer out-buf))
-                           (let ((formatted
-                                  (cond
-                                   (timed-out
-                                    (format "ERROR: Sandbox command timed out after %ss.%s"
-                                            timeout-secs
-                                            (if (string-empty-p (string-trim raw-out))
-                                                ""
-                                              (concat "\n" raw-out))))
-                                   ((functionp format-fn)
-                                    (let ((custom-out (funcall format-fn code raw-out)))
-                                      (if (and (eq status 'signal)
-                                               (string-empty-p (string-trim (or custom-out ""))))
-                                          (format "ERROR: Sandbox process terminated by signal (%s)."
-                                                  (string-trim (or event "killed")))
-                                        custom-out)))
-                                   ((eq status 'signal)
-                                    (format "ERROR: Sandbox process terminated by signal (%s).%s"
-                                            (string-trim (or event "killed"))
-                                            (if (string-empty-p (string-trim raw-out))
-                                                ""
-                                              (concat "\n" raw-out))))
-                                   ((= code 0)
-                                    raw-out)
-                                   (t
-                                    (format "ERROR (exit %d):\n%s" code raw-out)))))
-                             (funcall done (macher-agent-truncate-string formatted)))))))))
-               (when (and (numberp timeout-secs) (> timeout-secs 0))
-                 (setq timeout-timer
-                       (run-at-time
-                        timeout-secs nil
-                        (lambda ()
-                          (when (process-live-p proc)
-                            (setq timed-out t)
-                            (ignore-errors (delete-process proc))))))))
-           (error
-            (when (timerp timeout-timer)
-              (cancel-timer timeout-timer))
-            (when (buffer-live-p out-buf)
-              (kill-buffer out-buf))
-            (funcall done (format "ERROR: Failed to launch sandbox process: %s"
-                                  (error-message-string err))))))))))
+                                        :command (list "rm" "-rf" sandbox-dir)))))
+                     (cleanup-and-resolve
+                      (lambda (result)
+                        (unless cleaned
+                          (setq cleaned t)
+                          (macher-agent-cancel-scope-unregister scope scope-cleanup)
+                          (funcall cleanup-resources)
+                          (unless (macher-agent-cancel-scope-aborted-p scope)
+                            (funcall callback (funcall scrub-output result)))))))
+                (setq scope-cleanup
+                      (lambda ()
+                        (unless cleaned
+                          (setq cleaned t)
+                          (funcall cleanup-resources))))
+                (unless (macher-agent-cancel-scope-register scope scope-cleanup)
+                  (setq cleaned t))
+                (unless cleaned
+                  (setq rsync-proc
+                        (make-process
+                         :name "macher-vfs-rsync"
+                         :noquery t
+                         :command (list shell-file-name shell-command-switch sync-cmd)
+                         :sentinel
+                         (lambda (proc _event)
+                           (when (and (not cleaned)
+                                      (eq proc rsync-proc)
+                                      (memq (process-status proc) '(exit signal)))
+                             (when (timerp rsync-timer)
+                               (cancel-timer rsync-timer)
+                               (setq rsync-timer nil))
+                             (cond
+                              ((macher-agent-cancel-scope-aborted-p scope)
+                               (funcall scope-cleanup))
+                              ((not (and (eq (process-status proc) 'exit)
+                                         (= (process-exit-status proc) 0)))
+                               (funcall cleanup-and-resolve
+                                        (format "ERROR: Macher-Agent VFS requires a git-backed workspace or rsync failed (exit code %d): %s"
+                                                (process-exit-status proc) canonical-root)))
+                              (t
+                               (condition-case overlay-err
+                                   (progn
+                                     (when contents
+                                       (macher-agent-vfs--apply-overlay-stateless contents canonical-root sandbox-dir))
+                                     (let ((default-directory sandbox-dir)
+                                           (macher-agent-active-sandbox-dir sandbox-dir)
+                                           (macher-agent-active-cancel-scope scope)
+                                           (arity (ignore-errors (func-arity body-fn))))
+                                       (if (or (eq (cdr-safe arity) 'many)
+                                               (and (numberp (cdr-safe arity)) (>= (cdr-safe arity) 2)))
+                                           (condition-case _
+                                               (funcall body-fn sandbox-dir cleanup-and-resolve)
+                                             (wrong-number-of-arguments
+                                              (funcall body-fn cleanup-and-resolve)))
+                                         (condition-case _
+                                             (funcall body-fn cleanup-and-resolve)
+                                           (wrong-number-of-arguments
+                                            (funcall body-fn sandbox-dir cleanup-and-resolve))))))
+                                 (error
+                                  (funcall cleanup-and-resolve
+                                           (format "ERROR: VFS overlay failed: %s"
+                                                   (error-message-string overlay-err)))))))))))
+                  (when (and (numberp macher-agent-vfs-rsync-timeout)
+                             (> macher-agent-vfs-rsync-timeout 0))
+                    (setq rsync-timer
+                          (run-at-time
+                           macher-agent-vfs-rsync-timeout nil
+                           (lambda ()
+                             (unless cleaned
+                               (funcall cleanup-and-resolve
+                                        (format "ERROR: VFS sandbox rsync timed out after %ss."
+                                                macher-agent-vfs-rsync-timeout)))))))))
+            (error
+             (unless cleaned
+               (setq cleaned t)
+               (macher-agent-cancel-scope-unregister scope scope-cleanup)
+               (when (timerp rsync-timer) (cancel-timer rsync-timer))
+               (when (and (processp rsync-proc) (process-live-p rsync-proc))
+                 (ignore-errors (delete-process rsync-proc)))
+               (when (and sandbox-dir (file-directory-p sandbox-dir))
+                 (ignore-errors (delete-directory sandbox-dir t)))
+               (funcall callback (format "ERROR: %s" (error-message-string err)))))))))))
 
 (defmacro macher-agent-vfs-with-strict-pipeline (context callback &rest body)
   "Hydrate CONTEXT VFS sandbox with CALLBACK, exposing `done' in BODY."
@@ -2699,7 +2399,7 @@ START-ABS and START-REL) with VFS overlays."
                     ((file-regular-p full)
                      (puthash rel t live))))))))
         (walk walk-root walk-rel)))
-    (dolist (pair (macher-agent-vfs--layer-all-pairs ctx))
+    (dolist (pair (macher-agent-vfs--layer-all-pairs ctx :file))
       (let* ((entry (car pair))
              (raw-path (macher-agent-vfs-entry-path entry))
              (curr (macher-agent-vfs-entry-curr entry))
@@ -2725,7 +2425,7 @@ START-ABS and START-REL) with VFS overlays."
    (t
     (let ((prefix (concat rel "/"))
           (found nil))
-      (dolist (pair (macher-agent-vfs--layer-all-pairs ctx))
+      (dolist (pair (macher-agent-vfs--layer-all-pairs ctx :file))
         (unless found
           (let* ((entry (car pair))
                  (curr (macher-agent-vfs-entry-curr entry)))
@@ -2827,7 +2527,7 @@ Supports optional FULL, MATCH, NOSORT, and COUNT parameters."
               (cond
                ((and pair (null (macher-agent-vfs-entry-curr (car pair)))) nil)
                (t (puthash name t entries)))))))
-      (dolist (pair (macher-agent-vfs--layer-all-pairs ctx))
+      (dolist (pair (macher-agent-vfs--layer-all-pairs ctx :file))
         (let* ((entry (car pair))
                (curr (macher-agent-vfs-entry-curr entry)))
           (when (stringp curr)
@@ -3167,8 +2867,8 @@ When OK-IF-ALREADY-EXISTS is non-nil, overwrite an existing destination."
   (add-hook 'macher-agent-task-flush-hook #'macher-agent-vfs-handle-flush)
   (add-hook 'macher-agent-context-sync-hook #'macher-agent-vfs-auto-sync-context)
   (add-hook 'macher-agent-peer-sync-hook #'macher-agent-vfs-sync-baseline-context)
-  (add-hook 'macher-agent-actor-reap-hook #'macher-agent-vfs-release-actor-locks)
   (add-hook 'macher-agent-wrap-tools-hook #'macher-agent-vfs-wrap-macher-tools)
+  (macher-agent-locks-install)
   (macher-agent-macher-install #'macher-agent-vfs--collect-raw-files
                                #'macher-agent-vfs-wrap-macher-tools))
 
@@ -3192,8 +2892,8 @@ When OK-IF-ALREADY-EXISTS is non-nil, overwrite an existing destination."
   (remove-hook 'macher-agent-task-flush-hook #'macher-agent-vfs-handle-flush)
   (remove-hook 'macher-agent-context-sync-hook #'macher-agent-vfs-auto-sync-context)
   (remove-hook 'macher-agent-peer-sync-hook #'macher-agent-vfs-sync-baseline-context)
-  (remove-hook 'macher-agent-actor-reap-hook #'macher-agent-vfs-release-actor-locks)
   (remove-hook 'macher-agent-wrap-tools-hook #'macher-agent-vfs-wrap-macher-tools)
+  (macher-agent-locks-uninstall)
   (macher-agent-vfs--unwrap-all-tools)
   (macher-agent-vfs--invalidate-raw-files-cache)
   (when (hash-table-p macher-agent-vfs--canon-root-cache)

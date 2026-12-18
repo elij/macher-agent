@@ -22,8 +22,8 @@
                        (macher-agent-resolve-context (current-buffer)))))
          (lambda (resolve-fn)
            (cond
-            ((not (fboundp 'macher-agent-vfs-run-in-sandbox))
-             (funcall resolve-fn "ERROR: Macher-Agent VFS plugin (`macher-agent-vfs') is not loaded."))
+            ((not (fboundp 'macher-agent-sandbox-run-cli))
+             (funcall resolve-fn "ERROR: Macher-Agent Sandbox plugin (`macher-agent-sandbox') is not loaded."))
             ((not (and (stringp regexp) (not (string-empty-p (string-trim regexp)))))
              (funcall resolve-fn "ERROR: Search regexp must be a non-empty string."))
             ((not (executable-find "rg"))
@@ -39,8 +39,11 @@
                                                  (not (string-empty-p (string-trim path)))
                                                  (not (string-match-p "[*?\\[\\]{}]" path)))
                                       (list "--" regexp ".")))))
-               (funcall (symbol-function 'macher-agent-vfs-run-in-sandbox)
-                        ctx rg-args resolve-fn
+               (funcall (symbol-function 'macher-agent-sandbox-run-cli)
+                        rg-args resolve-fn
+                        :context ctx
+                        :label "search_in_workspace"
+                        :format-fn
                         (lambda (exit-code raw-out)
                           (let ((output (string-trim-right raw-out)))
                             (cond
