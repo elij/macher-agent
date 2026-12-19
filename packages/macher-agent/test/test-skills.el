@@ -3008,9 +3008,10 @@ When ONLY-STAGED is non-nil, only return staged entries."
           ;; --------------------------------------------------------------------------
           ;; SKL-45
           ;; --------------------------------------------------------------------------
-          (it "SKL-45: passes server-side allowed-tools to API when disable-local-tools is true without local tool leakage"
+          (it "SKL-45: resolves server-tools and bundled Path B shims alongside local tools, supports mid-turn use_skill and VFS hot-edits"
               (macher-agent-test-with-git-workspace (_root ctx owner-buf)
                                                     (let* ((saved-global-skills macher-agent-global-skills-alist)
+                                                           (saved-server-reg (copy-hash-table macher-agent-server-tools-registry))
                                                            (orig-known-presets (copy-alist (default-value 'gptel--known-presets)))
                                                            (orig-known-tools (copy-tree (default-value 'gptel--known-tools)))
                                                            (orig-directives (copy-alist (default-value 'gptel-directives)))
@@ -3028,15 +3029,24 @@ When ONLY-STAGED is non-nil, only return staged entries."
                                                             (macher-agent-test--stage-ws-file
                                                              ctx "skills/scripts/skl45_local_tool.el"
                                                              "(gptel-make-tool :name \"skl45_local_tool\" :description \"Local workspace tool\" :category \"workspace\" :args nil :function (lambda () \"local-ok\"))\n")
+                                                            ;; Mixed local + server-tools skill
+                                                            (macher-agent-test--stage-ws-file
+                                                             ctx "skills/web-research/SKILL.md"
+                                                             (concat "---\n"
+                                                                     "name: web-research\n"
+                                                                     "description: Combines local workspace tool with server-side search and URL context.\n"
+                                                                     "allowed-tools: [skl45_local_tool]\n"
+                                                                     "server-tools: [google_search, url_context]\n"
+                                                                     "---\n"
+                                                                     "Research using workspace files and live web.\n"))
+                                                            ;; Exclusive server-tools-only skill (also tests custom unbundled server tool)
                                                             (macher-agent-test--stage-ws-file
                                                              ctx "skills/google-search/SKILL.md"
                                                              (concat "---\n"
                                                                      "name: google-search\n"
-                                                                     "description: Grounds responses in live Google Search results via Gemini without local workspace tools.\n"
-                                                                     "model: gemini-flash-latest\n"
+                                                                     "description: Grounds responses in live Google Search via Path B shim.\n"
                                                                      "exclusive: true\n"
-                                                                     "disable-local-tools: true\n"
-                                                                     "allowed-tools: [google_search]\n"
+                                                                     "server-tools: [google_search, code_execution]\n"
                                                                      "---\n"
                                                                      "Ground answers in live search results.\n"))
 
@@ -3047,40 +3057,52 @@ When ONLY-STAGED is non-nil, only return staged entries."
                                                               (macher-agent-register-tool-in-gptel-tables local-tool "workspace")
                                                               (macher-agent-refresh-skills-and-tools ctx)
 
-                                                              ;; 1. Registered preset has API :request-params, nil local :tools, and no extension meta leakage
-                                                              (let ((preset-entry (alist-get 'google-search gptel--known-presets))
-                                                                    (full-spec (macher-agent-lookup-skill-spec 'google-search ctx owner-buf)))
-                                                                (expect preset-entry :not :to-be nil)
-                                                                (expect (plist-get preset-entry :request-params)
-                                                                        :to-equal '(:tools [(:google_search nil)]))
-                                                                (expect (plist-get preset-entry :tools) :to-be nil)
-                                                                (expect (plist-get preset-entry :use-tools) :to-be nil)
-                                                                (expect (plist-member preset-entry :exclusive) :to-be nil)
-                                                                (expect (plist-member preset-entry :disable-local-tools) :to-be nil)
-                                                                (expect (plist-member preset-entry :server-tools) :to-be nil)
-                                                                (expect (plist-get full-spec :disable-local-tools) :to-be t)
-                                                                (expect (plist-get full-spec :server-tools) :to-equal '("google_search"))
-                                                                (expect (plist-get full-spec :tools) :to-be nil)
-                                                                (expect (ignore-errors (gptel-get-tool "google_search")) :to-be nil)
-                                                                (expect (json-serialize (plist-get preset-entry :request-params)
-                                                                                        :null-object :null
-                                                                                        :false-object :json-false)
-                                                                        :to-equal "{\"tools\":[{\"google_search\":{}}]}"))
+                                                              ;; 1. Bundled Path B shims pass macher-agent-secure-ast-p and register under "server"
+                                                              (let ((scripts-dir (expand-file-name "skills/scripts" macher-agent-test-root-dir)))
+                                                                (dolist (spec '(("search_web.el" "search_web" ("query" "urls"))
+                                                                                ("google_search.el" "google_search" ("query"))
+                                                                                ("url_context.el" "url_context" ("urls" "query"))))
+                                                                  (let* ((file (expand-file-name (nth 0 spec) scripts-dir))
+                                                                         (tname (nth 1 spec))
+                                                                         (expected-args (nth 2 spec))
+                                                                         (content (with-temp-buffer
+                                                                                    (insert-file-contents file)
+                                                                                    (buffer-string)))
+                                                                         (forms (macher-agent--parse-and-validate-tool-ast content tname))
+                                                                         (tool (gptel-get-tool tname)))
+                                                                    (expect forms :not :to-be nil)
+                                                                    (expect (macher-agent-tool-valid-p tool) :to-be t)
+                                                                    (expect (gptel-tool-category tool) :to-equal "server")
+                                                                    (expect (gptel-tool-async tool) :to-be t)
+                                                                    (expect (mapcar (lambda (a) (plist-get a :name))
+                                                                                    (gptel-tool-args tool))
+                                                                            :to-equal expected-args))))
 
-                                                              ;; 2. Inline @google-search encodes Gemini server tool, flattens wire tool history, and isolates owner-buf
+                                                              ;; 2. Mixed skill merges local + server shims without mutating :request-params
+                                                              (let ((mix-preset (alist-get 'web-research gptel--known-presets))
+                                                                    (mix-spec (macher-agent-lookup-skill-spec 'web-research ctx owner-buf))
+                                                                    (excl-preset (alist-get 'google-search gptel--known-presets))
+                                                                    (excl-spec (macher-agent-lookup-skill-spec 'google-search ctx owner-buf)))
+                                                                (expect (plist-get mix-preset :request-params) :to-be nil)
+                                                                (expect (plist-member mix-preset :use-tools) :to-be nil)
+                                                                (expect (plist-member mix-preset :server-tools) :to-be nil)
+                                                                (expect (plist-get mix-preset :tools)
+                                                                        :to-equal '("skl45_local_tool" "google_search" "url_context"))
+                                                                (expect (plist-get mix-spec :server-tools)
+                                                                        :to-equal '("google_search" "url_context"))
+                                                                ;; Exclusive server-tools skill + auto-created custom server tool `code_execution'
+                                                                (expect (plist-get excl-preset :request-params) :to-be nil)
+                                                                (expect (plist-get excl-preset :tools)
+                                                                        :to-equal '("google_search" "code_execution"))
+                                                                (expect (plist-get excl-spec :exclusive) :to-be t)
+                                                                (expect (macher-agent-tool-valid-p (gptel-get-tool "code_execution")) :to-be t)
+                                                                (expect (gptel-tool-category (gptel-get-tool "code_execution")) :to-equal "server"))
+
+                                                              ;; 3. Inline @google-search on OpenAI buffer keeps parent backend/request-params clean
                                                               (setq-local gptel-backend openai)
                                                               (setq-local gptel-model 'gpt-4o)
                                                               (setq-local gptel-tools (list local-tool macher-agent-use-skill-tool))
                                                               (erase-buffer)
-                                                              (insert "### Earlier turn\n\n")
-                                                              (let ((tbeg (point)))
-                                                                (insert "```tool (skl45_local_tool)\nlocal-ok\n```\n\n")
-                                                                (put-text-property tbeg (point) 'gptel 'ignore)
-                                                                (put-text-property tbeg (point) 'gptel-tool
-                                                                                   (list :name "skl45_local_tool" :args nil :result "local-ok")))
-                                                              (let ((rbeg (point)))
-                                                                (insert "Earlier assistant reply.\n\n")
-                                                                (put-text-property rbeg (point) 'gptel 'response))
                                                               (insert "### @google-search latest match result\n\n")
                                                               (goto-char (point-max))
                                                               (let* ((fsm (gptel-request nil
@@ -3088,78 +3110,75 @@ When ONLY-STAGED is non-nil, only return staged entries."
                                                                             :stream nil
                                                                             :transforms gptel-prompt-transform-functions))
                                                                      (inf (gptel-fsm-info fsm))
-                                                                     (data (plist-get inf :data)))
-                                                                (expect (plist-get inf :backend) :to-equal gemini)
-                                                                (expect (plist-get inf :model) :to-equal 'gemini-flash-latest)
-                                                                (expect (plist-get inf :tools) :to-be nil)
-                                                                (expect (plist-get inf :disable-local-tools) :to-be t)
-                                                                (expect (plist-get data :tools) :to-equal [(:google_search nil)])
-                                                                (expect (plist-get data :toolConfig) :to-be nil)
-                                                                (let ((serialized (json-serialize data :null-object :null :false-object :json-false)))
-                                                                  (expect serialized :to-match "\"google_search\":{}")
-                                                                  (expect serialized :not :to-match "functionDeclarations")
-                                                                  (expect serialized :not :to-match "functionCall")
-                                                                  (expect serialized :not :to-match "functionResponse")))
-                                                              ;; Main buffer remains untouched
-                                                              (expect gptel-backend :to-equal openai)
-                                                              (expect gptel-model :to-equal 'gpt-4o)
+                                                                     (tool-names (mapcar #'gptel-tool-name (plist-get inf :tools))))
+                                                                (expect (plist-get inf :backend) :to-equal openai)
+                                                                (expect (plist-get inf :model) :to-equal 'gpt-4o)
+                                                                (expect (plist-get inf :request-params) :to-be nil)
+                                                                (expect tool-names :to-equal '("google_search" "code_execution")))
+                                                              ;; Owner buffer stays isolated
                                                               (expect (local-variable-p 'gptel--request-params owner-buf) :to-be nil)
-                                                              (expect macher-agent-disable-local-tools :to-be nil)
                                                               (expect (length gptel-tools) :to-equal 2)
 
-                                                              ;; 3. Mid-turn use_skill rejects disable-local-tools skills
-                                                              (expect (macher-agent-test-invoke-tool macher-agent-use-skill-tool "google-search" nil)
-                                                                      :to-match "^ERROR:.*disables local tools")
+                                                              ;; 4. Mid-turn use_skill activates server-tools skill and restores baseline cleanly
+                                                              (let ((act-res (macher-agent-test-invoke-tool
+                                                                              macher-agent-use-skill-tool "google-search" nil)))
+                                                                (expect act-res :to-match "^SUCCESS: Activated skill 'google-search'")
+                                                                (expect (mapcar #'gptel-tool-name gptel-tools)
+                                                                        :to-contain "google_search")
+                                                                (expect (mapcar #'gptel-tool-name gptel-tools)
+                                                                        :to-contain "use_skill")
+                                                                (expect (local-variable-p 'gptel--request-params owner-buf) :to-be nil))
+                                                              (let ((done-res (macher-agent-test-invoke-tool
+                                                                               macher-agent-use-skill-tool "done" t)))
+                                                                (expect done-res :to-match "^SUCCESS: Restored")
+                                                                (expect (mapcar #'gptel-tool-name gptel-tools)
+                                                                        :to-equal '("skl45_local_tool" "use_skill")))
 
-                                                              ;; 4. Buffer-level activation + VFS hot-edits ([google_search, url_context] -> [] -> local tool)
+                                                              ;; 5. Buffer-level activation + VFS hot-edits ([google_search] -> [google_search, url_context] -> [] -> local tool)
                                                               (macher-agent-use-skill 'google-search owner-buf)
-                                                              (expect gptel--request-params :to-equal '(:tools [(:google_search nil)]))
-                                                              (expect macher-agent-disable-local-tools :to-be t)
-                                                              (expect gptel-tools :to-be nil)
+                                                              (expect (local-variable-p 'gptel--request-params owner-buf) :to-be nil)
+                                                              (expect (mapcar #'gptel-tool-name gptel-tools)
+                                                                      :to-equal '("google_search" "code_execution"))
 
                                                               (let ((live-fsm (gptel-make-fsm
                                                                                :state 'TOOL
                                                                                :info (list :buffer owner-buf
-                                                                                           :backend gemini
-                                                                                           :model 'gemini-flash-latest
+                                                                                           :backend openai
+                                                                                           :model 'gpt-4o
                                                                                            :macher-agent-context ctx
-                                                                                           :data (list :contents [(:role "user" :parts [(:text "hi")])])))))
+                                                                                           :data (list :messages [(:role "user" :content "hi")])))))
                                                                 (setq-local macher-agent-active-fsm live-fsm)
                                                                 (macher-agent-test--stage-ws-file
                                                                  ctx "skills/google-search/SKILL.md"
                                                                  (concat "---\n"
                                                                          "name: google-search\n"
                                                                          "description: Multi server tools\n"
-                                                                         "model: gemini-flash-latest\n"
                                                                          "exclusive: true\n"
-                                                                         "disable-local-tools: true\n"
-                                                                         "allowed-tools: [google_search, url_context]\n"
+                                                                         "server-tools: [google_search, url_context]\n"
                                                                          "---\n"
                                                                          "Use search and URL context.\n"))
-                                                                (expect gptel--request-params
-                                                                        :to-equal '(:tools [(:google_search nil) (:url_context nil)]))
-                                                                (expect (plist-get (plist-get (gptel-fsm-info live-fsm) :data) :tools)
-                                                                        :to-equal [(:google_search nil) (:url_context nil)])
+                                                                (expect (local-variable-p 'gptel--request-params owner-buf) :to-be nil)
+                                                                (expect (mapcar #'gptel-tool-name gptel-tools)
+                                                                        :to-equal '("google_search" "url_context"))
+                                                                (expect (mapcar #'gptel-tool-name
+                                                                                (plist-get (gptel-fsm-info live-fsm) :tools))
+                                                                        :to-equal '("google_search" "url_context"))
 
                                                                 (macher-agent-test--stage-ws-file
                                                                  ctx "skills/google-search/SKILL.md"
                                                                  (concat "---\n"
                                                                          "name: google-search\n"
                                                                          "description: Pure toolless\n"
-                                                                         "model: gemini-flash-latest\n"
                                                                          "exclusive: true\n"
-                                                                         "disable-local-tools: true\n"
-                                                                         "allowed-tools: []\n"
+                                                                         "server-tools: []\n"
                                                                          "---\n"
                                                                          "Pure toolless persona.\n"))
-                                                                (expect (local-variable-p 'gptel--request-params owner-buf) :to-be nil)
-                                                                (expect macher-agent-disable-local-tools :to-be t)
-                                                                (expect (plist-member (plist-get (gptel-fsm-info live-fsm) :data) :tools) :to-be nil)
+                                                                (expect gptel-tools :to-be nil)
+                                                                (expect (plist-get (gptel-fsm-info live-fsm) :tools) :to-be nil)
                                                                 (setq-local macher-agent-active-fsm nil))
 
-                                                              ;; Between-turn edit removing disable-local-tools restores local tool resolution on next turn
+                                                              ;; Hot-editing back from exclusive toolless to a local tool restores tools cleanly
                                                               (macher-agent-use-skill 'google-search owner-buf)
-                                                              (setq-local macher-agent-presets nil)
                                                               (macher-agent-test--stage-ws-file
                                                                ctx "skills/google-search/SKILL.md"
                                                                (concat "---\n"
@@ -3171,16 +3190,37 @@ When ONLY-STAGED is non-nil, only return staged entries."
                                                                        "---\n"
                                                                        "Local tool persona.\n"))
                                                               (let ((tx (macher-agent--compile-transmission-payload
-                                                                         owner-buf nil nil nil ctx)))
-                                                                (expect (macher-agent-transmission-state-disable-local-tools tx) :to-be nil)
+                                                                         owner-buf macher-agent-presets macher-agent-presets nil ctx)))
                                                                 (expect (macher-agent-transmission-state-request-params tx) :to-be nil)
                                                                 (expect (mapcar #'gptel-tool-name (macher-agent-transmission-state-tools tx))
-                                                                        :to-equal '("skl45_local_tool")))))
+                                                                        :to-equal '("skl45_local_tool")))
+                                                              ;; And under gptel--preset (macher-agent-presets nil) with non-nil tools, hot-editing to server-tools updates cleanly
+                                                              (macher-agent-use-skill 'google-search owner-buf)
+                                                              (expect (mapcar #'gptel-tool-name gptel-tools)
+                                                                      :to-equal '("skl45_local_tool"))
+                                                              (setq-local macher-agent-presets nil)
+                                                              (macher-agent-test--stage-ws-file
+                                                               ctx "skills/google-search/SKILL.md"
+                                                               (concat "---\n"
+                                                                       "name: google-search\n"
+                                                                       "description: Back to server tool\n"
+                                                                       "exclusive: true\n"
+                                                                       "server-tools: [google_search]\n"
+                                                                       "---\n"
+                                                                       "Server tool persona.\n"))
+                                                              (let ((tx2 (macher-agent--compile-transmission-payload
+                                                                          owner-buf nil nil nil ctx)))
+                                                                (expect (macher-agent-transmission-state-request-params tx2) :to-be nil)
+                                                                (expect (mapcar #'gptel-tool-name (macher-agent-transmission-state-tools tx2))
+                                                                        :to-equal '("google_search")))))
+                                                        (ignore gemini)
                                                         (setq macher-agent-global-skills-alist saved-global-skills)
+                                                        (setq macher-agent-server-tools-registry saved-server-reg)
                                                         (set-default 'gptel--known-presets orig-known-presets)
                                                         (set-default 'gptel--known-tools orig-known-tools)
                                                         (set-default 'gptel-directives orig-directives)
-                                                        (cl-remprop 'google-search 'macher-agent-preset-meta)))))
+                                                        (cl-remprop 'google-search 'macher-agent-preset-meta)
+                                                        (cl-remprop 'web-research 'macher-agent-preset-meta)))))
 
           ;; --------------------------------------------------------------------------
           ;; SKL-46
@@ -3382,8 +3422,7 @@ When ONLY-STAGED is non-nil, only return staged entries."
                                                                       "description: Server search\n"
                                                                       "model: gemini-flash-latest\n"
                                                                       "exclusive: true\n"
-                                                                      "disable-local-tools: true\n"
-                                                                      "allowed-tools:\n"
+                                                                      "server-tools:\n"
                                                                       "  - google_search\n"
                                                                       "---\n"
                                                                       "Search prompt.\n"))
@@ -3438,13 +3477,14 @@ When ONLY-STAGED is non-nil, only return staged entries."
                                                                 (expect macher-agent-force-boot-directive :to-be nil)
                                                                 (expect (local-variable-p 'gptel--request-params owner-buf) :to-be nil))
 
-                                                              ;; 2. Switch from skl47-search (disable-local-tools) to skl47-reader via gptel-menu with macher-agent-presets nil
+                                                              ;; 2. Switch from skl47-search (server-tools) to skl47-reader via gptel-menu with macher-agent-presets nil
                                                               (erase-buffer)
                                                               (gptel--apply-preset
                                                                'skl47-search
                                                                (lambda (sym val) (set (make-local-variable sym) val)))
-                                                              (expect gptel-use-tools :to-be nil)
-                                                              (expect gptel--request-params :to-equal '(:tools [(:google_search nil)]))
+                                                              (expect gptel-use-tools :to-equal (default-value 'gptel-use-tools))
+                                                              (expect (local-variable-p 'gptel--request-params owner-buf) :to-be nil)
+                                                              (expect (mapcar #'gptel-tool-name gptel-tools) :to-equal '("google_search"))
                                                               (gptel--apply-preset
                                                                'skl47-reader
                                                                (lambda (sym val) (set (make-local-variable sym) val)))
@@ -3463,7 +3503,7 @@ When ONLY-STAGED is non-nil, only return staged entries."
                                                                 (expect (json-serialize data-back :null-object :null :false-object :json-false)
                                                                         :not :to-match "google_search"))
 
-                                                              ;; 3. Manual gptel-use-tools = nil without stale server-tool params keeps tools suppressed; 'force stays 'force
+                                                              ;; 3. Manual gptel-use-tools = nil keeps tools suppressed; 'force stays 'force
                                                               (setq-local gptel--request-params nil)
                                                               (setq-local gptel-use-tools nil)
                                                               (let* ((fsm-sup (gptel-request nil
@@ -3498,11 +3538,10 @@ When ONLY-STAGED is non-nil, only return staged entries."
                                                               (expect gptel--preset :to-equal 'skl47-reader)
                                                               (expect macher-agent-presets :to-be nil)
 
-                                                              ;; 6. Diverging from disable-local-tools preset restores gptel-use-tools across Turn 1 and Turn 2,
+                                                              ;; 6. Diverging from server-tools preset to reader keeps tools working across turns,
                                                               ;;    and nil preset-rp does not kill explicit buffer-local gptel--request-params = nil
                                                               (setq-local gptel-use-tools (default-value 'gptel-use-tools))
                                                               (macher-agent-use-skill 'skl47-search owner-buf)
-                                                              (setq-local gptel-use-tools nil)
                                                               (gptel--apply-preset
                                                                'skl47-reader
                                                                (lambda (sym val) (set (make-local-variable sym) val)))
@@ -3949,7 +3988,264 @@ When ONLY-STAGED is non-nil, only return staged entries."
           (when (boundp 'macher-agent-shared-tool-tool)
             (makunbound 'macher-agent-shared-tool-tool))
           (dolist (d (list user-dir plugin-dir))
-            (when (file-directory-p d) (delete-directory d t))))))))
+            (when (file-directory-p d) (delete-directory d t)))))))
+
+          ;; --------------------------------------------------------------------------
+          ;; SKL-54: Path B stateless server-tool execution, isolation, abort, and timeout
+          ;; --------------------------------------------------------------------------
+          (it "SKL-54: executes provider-agnostic Path B server-tool shims via stateless gptel-request with caller reuse, custom request-params/prompt-fn, error propagation, abort, and timeout cleanup"
+            (require 'gptel-gemini)
+            (macher-agent-test-with-git-workspace (root ctx owner-buf)
+              (ignore root ctx)
+              (let* ((saved-server-reg (copy-hash-table macher-agent-server-tools-registry))
+                     (orig-known-tools (copy-tree (default-value 'gptel--known-tools)))
+                     (gptel--known-backends nil)
+                     (openai (gptel-make-openai "SKL54OpenAI" :models '(gpt-4o) :stream nil))
+                     (gemini (gptel-make-gemini "SKL54Gemini" :models '(gemini-flash-latest gemini-2.5-pro) :stream nil))
+                     (macher-agent-server-tool-backend nil)
+                     (macher-agent-server-tool-model nil)
+                     (macher-agent-server-tool-timeout 30.0)
+                     (macher-agent-server-tool-request-params-function nil))
+                (unwind-protect
+                    (with-current-buffer owner-buf
+                      (markdown-mode)
+                      (gptel-mode 1)
+                      (macher-agent-mode 1)
+                      (setq-local gptel-backend gemini)
+                      (setq-local gptel-model 'gemini-flash-latest)
+                      (setq-local gptel-include-reasoning t)
+                      (setq-local gptel-use-context t)
+                      (setq-local gptel-tools (list macher-agent-use-skill-tool))
+
+                      ;; 1. Stateless search_web invocation on Gemini caller buffer:
+                      ;;    reuses active backend/model, isolates ephemeral fundamental-mode buffer,
+                      ;;    encodes server tools without functionDeclarations, kills tmp-buf
+                      (let ((captured-fsm nil)
+                            (captured-tmp nil)
+                            (captured-tmp-mode nil)
+                            (captured-tmp-gptel-mode nil)
+                            (captured-tmp-tools 'unset)
+                            (captured-tmp-use-tools 'unset)
+                            (captured-tmp-use-ctx 'unset)
+                            (captured-tmp-track-media 'unset)
+                            (captured-tmp-reasoning 'unset)
+                            (captured-tmp-rp nil)
+                            (captured-transforms 'unset)
+                            (captured-stream 'unset)
+                            (result nil))
+                        (cl-letf (((symbol-function 'gptel--url-get-response)
+                                   (lambda (fsm)
+                                     (setq captured-fsm fsm)
+                                     (let* ((inf (gptel-fsm-info fsm))
+                                            (buf (plist-get inf :buffer))
+                                            (cb (plist-get inf :callback)))
+                                       (setq captured-tmp buf
+                                             captured-tmp-mode (buffer-local-value 'major-mode buf)
+                                             captured-tmp-gptel-mode (buffer-local-value 'gptel-mode buf)
+                                             captured-tmp-tools (buffer-local-value 'gptel-tools buf)
+                                             captured-tmp-use-tools (buffer-local-value 'gptel-use-tools buf)
+                                             captured-tmp-use-ctx (buffer-local-value 'gptel-use-context buf)
+                                             captured-tmp-track-media (buffer-local-value 'gptel-track-media buf)
+                                             captured-tmp-reasoning (buffer-local-value 'gptel-include-reasoning buf)
+                                             captured-tmp-rp (buffer-local-value 'gptel--request-params buf)
+                                             captured-transforms (plist-get inf :transforms)
+                                             captured-stream (plist-get inf :stream))
+                                       (funcall cb "Emacs 30.1 released (source: https://example.org)." inf))))
+                                  ((symbol-function 'gptel-curl-get-response)
+                                   (lambda (fsm) (gptel--url-get-response fsm))))
+                          (funcall (gptel-tool-function macher-agent-search-web-tool)
+                                   (lambda (res) (setq result res))
+                                   "latest emacs release"
+                                   ["https://example.org"]))
+                        (expect result :to-equal "Emacs 30.1 released (source: https://example.org).")
+                        (expect (buffer-live-p captured-tmp) :to-be nil)
+                        (expect captured-tmp-mode :to-equal 'fundamental-mode)
+                        (expect captured-tmp-gptel-mode :to-be nil)
+                        (expect captured-tmp-tools :to-be nil)
+                        (expect captured-tmp-use-tools :to-be nil)
+                        (expect captured-tmp-use-ctx :to-be nil)
+                        (expect captured-tmp-track-media :to-be nil)
+                        (expect captured-tmp-reasoning :to-be nil)
+                        (expect captured-tmp-rp :to-equal '(:tools [(:google_search nil) (:url_context nil)]))
+                        (expect captured-transforms :to-be nil)
+                        (expect captured-stream :to-be nil)
+                        (expect macher-agent-active-subagents :to-be nil)
+                        (let* ((inf (gptel-fsm-info captured-fsm))
+                               (data (plist-get inf :data))
+                               (serialized (json-serialize data :null-object :null :false-object :json-false)))
+                          (expect (plist-get inf :backend) :to-equal gemini)
+                          (expect (plist-get inf :model) :to-equal 'gemini-flash-latest)
+                          (expect (plist-get data :tools)
+                                  :to-equal [(:google_search nil) (:url_context nil)])
+                          (expect serialized :to-match "\"google_search\":{}")
+                          (expect serialized :to-match "\"url_context\":{}")
+                          (expect serialized :to-match "https://example\\.org")
+                          (expect serialized :not :to-match "functionDeclarations")
+                          (expect serialized :not :to-match "toolConfig"))
+                        ;; Parent buffer remained completely isolated
+                        (expect gptel-backend :to-equal gemini)
+                        (expect gptel-model :to-equal 'gemini-flash-latest)
+                        (expect (local-variable-p 'gptel--request-params owner-buf) :to-be nil))
+
+                      ;; 2. Default nil backend/model reuses non-Gemini caller backend/model (no Gemini sniffing),
+                      ;;    and custom :request-params (plist & fn), :prompt-fn, and request-params-function hook work cleanly
+                      (setq-local gptel-backend openai)
+                      (setq-local gptel-model 'gpt-4o)
+                      (let* ((custom-oai-tool
+                              (macher-agent-make-server-tool
+                               :name "skl54_oai_web"
+                               :server-tools nil
+                               :request-params '(:tools [(:type "web_search_preview")])
+                               :prompt-fn (lambda (topic) (format "Search docs for: %s" topic))))
+                             (captured-backend nil)
+                             (captured-model nil)
+                             (captured-rp nil)
+                             (captured-data nil)
+                             (custom-res nil))
+                        (expect (gethash "skl54_oai_web" macher-agent-server-tools-registry) :to-be custom-oai-tool)
+                        (expect (gptel-get-tool "skl54_oai_web") :to-be custom-oai-tool)
+                        (cl-letf (((symbol-function 'gptel--url-get-response)
+                                   (lambda (fsm)
+                                     (let* ((inf (gptel-fsm-info fsm))
+                                            (buf (plist-get inf :buffer)))
+                                       (setq captured-backend (plist-get inf :backend)
+                                             captured-model (plist-get inf :model)
+                                             captured-rp (buffer-local-value 'gptel--request-params buf)
+                                             captured-data (plist-get inf :data))
+                                       (funcall (plist-get inf :callback) "OpenAI search ok" inf))))
+                                  ((symbol-function 'gptel-curl-get-response)
+                                   (lambda (fsm) (gptel--url-get-response fsm))))
+                          (funcall (gptel-tool-function custom-oai-tool)
+                                   (lambda (r) (setq custom-res r))
+                                   "emacs 30"))
+                        (expect custom-res :to-equal "OpenAI search ok")
+                        (expect captured-backend :to-equal openai)
+                        (expect captured-model :to-equal 'gpt-4o)
+                        (expect captured-rp :to-equal '(:tools [(:type "web_search_preview")]))
+                        (expect (json-serialize captured-data :null-object :null :false-object :json-false)
+                                :to-match "Search docs for: emacs 30"))
+
+                      ;; Custom :request-params function + global macher-agent-server-tool-request-params-function + API error propagation
+                      (let ((fn-rp nil)
+                            (hook-rp nil)
+                            (err-prop nil)
+                            (err-tmp nil))
+                        (let ((fn-tool (macher-agent-make-server-tool
+                                        :name "skl54_fn_tool"
+                                        :server-tools '("web_search")
+                                        :request-params (lambda (tools _be)
+                                                          (list :tools (vconcat (mapcar (lambda (n) (list :type n)) tools)))))))
+                          (cl-letf (((symbol-function 'gptel--url-get-response)
+                                     (lambda (fsm)
+                                       (let* ((inf (gptel-fsm-info fsm))
+                                              (buf (plist-get inf :buffer)))
+                                         (setq fn-rp (buffer-local-value 'gptel--request-params buf))
+                                         (funcall (plist-get inf :callback) "fn-ok" inf))))
+                                    ((symbol-function 'gptel-curl-get-response)
+                                     (lambda (fsm) (gptel--url-get-response fsm))))
+                            (funcall (gptel-tool-function fn-tool) #'ignore "test fn rp")))
+                        (expect fn-rp :to-equal '(:tools [(:type "web_search")]))
+                        ;; Global macher-agent-server-tool-request-params-function hook + API failure status propagation
+                        (let ((macher-agent-server-tool-request-params-function
+                               (lambda (tools _be)
+                                 (list :custom_tools (vconcat tools)))))
+                          (cl-letf (((symbol-function 'gptel--url-get-response)
+                                     (lambda (fsm)
+                                       (let* ((inf (gptel-fsm-info fsm))
+                                              (buf (plist-get inf :buffer)))
+                                         (setq hook-rp (buffer-local-value 'gptel--request-params buf)
+                                               err-tmp buf)
+                                         (funcall (plist-get inf :callback)
+                                                  nil
+                                                  (plist-put (copy-sequence inf) :status "HTTP/2 400 Bad Request")))))
+                                    ((symbol-function 'gptel-curl-get-response)
+                                     (lambda (fsm) (gptel--url-get-response fsm))))
+                            (funcall (gptel-tool-function macher-agent-google-search-tool)
+                                     (lambda (r) (setq err-prop r))
+                                     "unsupported on openai")))
+                        (expect hook-rp :to-equal '(:custom_tools ["google_search"]))
+                        (expect err-prop :to-equal "ERROR: Server tool request failed (HTTP/2 400 Bad Request).")
+                        (expect (buffer-live-p err-tmp) :to-be nil))
+
+                      ;; 3. url_context missing-input validation + explicit backend/model overrides
+                      (let ((err-res nil)
+                            (ov-backend nil)
+                            (ov-model nil)
+                            (ov-res nil))
+                        (funcall (gptel-tool-function macher-agent-url-context-tool)
+                                 (lambda (r) (setq err-res r))
+                                 [] nil)
+                        (expect err-res :to-match "^ERROR:.*non-empty input")
+                        (let ((macher-agent-server-tool-backend gemini)
+                              (macher-agent-server-tool-model 'gemini-2.5-pro))
+                          (cl-letf (((symbol-function 'gptel--url-get-response)
+                                     (lambda (fsm)
+                                       (let ((inf (gptel-fsm-info fsm)))
+                                         (setq ov-backend (plist-get inf :backend)
+                                               ov-model (plist-get inf :model))
+                                         (funcall (plist-get inf :callback) "42" inf))))
+                                    ((symbol-function 'gptel-curl-get-response)
+                                     (lambda (fsm) (gptel--url-get-response fsm))))
+                            (funcall (gptel-tool-function macher-agent-google-search-tool)
+                                     (lambda (r) (setq ov-res r))
+                                     "override test"))
+                          (expect ov-backend :to-equal gemini)
+                          (expect ov-model :to-equal 'gemini-2.5-pro)
+                          (expect ov-res :to-equal "42")))
+
+                      ;; 4. Cancel-scope abort calls gptel-abort, kills tmp-buf, and settles callback once
+                      (let ((aborted-bufs nil)
+                            (captured-tmp nil)
+                            (late-cb nil)
+                            (late-inf nil)
+                            (results nil))
+                        (cl-letf (((symbol-function 'gptel--url-get-response)
+                                   (lambda (fsm)
+                                     (let ((inf (gptel-fsm-info fsm)))
+                                       (setq captured-tmp (plist-get inf :buffer)
+                                             late-cb (plist-get inf :callback)
+                                             late-inf inf))))
+                                  ((symbol-function 'gptel-curl-get-response)
+                                   (lambda (fsm) (gptel--url-get-response fsm)))
+                                  ((symbol-function 'gptel-abort)
+                                   (lambda (b)
+                                     (push b aborted-bufs)
+                                     (when late-cb (funcall late-cb 'abort late-inf)))))
+                          (funcall (gptel-tool-function macher-agent-google-search-tool)
+                                   (lambda (r) (push r results))
+                                   "hanging search query")
+                          (expect (buffer-live-p captured-tmp) :to-be t)
+                          (macher-agent-cancel-scope-abort-buffer owner-buf)
+                          ;; Late response after abort must be ignored (single resolution)
+                          (funcall late-cb "late answer" late-inf))
+                        (expect (memq captured-tmp aborted-bufs) :to-be-truthy)
+                        (expect (buffer-live-p captured-tmp) :to-be nil)
+                        (expect (length results) :to-equal 1)
+                        (expect (car results) :to-match "^ERROR:.*aborted"))
+
+                      ;; 5. Timeout timer aborts tmp-buf, kills it, and settles callback once
+                      (let ((macher-agent-server-tool-timeout 0.05)
+                            (aborted-bufs nil)
+                            (captured-tmp nil)
+                            (results nil))
+                        (cl-letf (((symbol-function 'gptel--url-get-response)
+                                   (lambda (fsm)
+                                     (setq captured-tmp (plist-get (gptel-fsm-info fsm) :buffer))))
+                                  ((symbol-function 'gptel-curl-get-response)
+                                   (lambda (fsm) (gptel--url-get-response fsm)))
+                                  ((symbol-function 'gptel-abort)
+                                   (lambda (b) (push b aborted-bufs))))
+                          (funcall (gptel-tool-function macher-agent-google-search-tool)
+                                   (lambda (r) (push r results))
+                                   "slow search query")
+                          (expect (buffer-live-p captured-tmp) :to-be t)
+                          (macher-agent-test-wait-until (lambda () results) 2.0))
+                        (expect (memq captured-tmp aborted-bufs) :to-be-truthy)
+                        (expect (buffer-live-p captured-tmp) :to-be nil)
+                        (expect (length results) :to-equal 1)
+                        (expect (car results) :to-match "^ERROR:.*timed out")))
+                  (setq macher-agent-server-tools-registry saved-server-reg)
+                  (set-default 'gptel--known-tools orig-known-tools))))))
 
 (provide 'test-skills)
 ;;; test-skills.el ends here

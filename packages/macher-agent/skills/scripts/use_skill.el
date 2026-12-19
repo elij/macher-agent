@@ -64,9 +64,6 @@
                                    (when (plist-member baseline :preset-request-params)
                                      (setq-local macher-agent-preset-request-params
                                                  (plist-get baseline :preset-request-params)))
-                                   (when (plist-member baseline :disable-local-tools)
-                                     (setq-local macher-agent-disable-local-tools
-                                                 (plist-get baseline :disable-local-tools)))
                                    (macher-agent-clear-cached-presets target-buf)
                                    (kill-local-variable 'macher-agent-cached-presets-set)
                                    (kill-local-variable 'macher-agent-cached-skill-baseline)
@@ -107,9 +104,6 @@
                                  (unless skill-sym
                                    (error "skill_name must be provided to activate a skill, or set done to true"))
                                  (let ((spec (macher-agent-validate-activatable-skill skill-sym ctx target-buf)))
-                                   (when (plist-get spec :disable-local-tools)
-                                     (error "Skill '%s' disables local tools and cannot be activated mid-turn via `use_skill'; delegate via `delegate_tasks_to_subagents' with `:presets [\"%s\"]' instead"
-                                            skill-sym skill-sym))
                                    (unless (or (bound-and-true-p macher-agent-cached-presets-set)
                                                (local-variable-p 'macher-agent-cached-presets target-buf))
                                      (setq-local macher-agent-cached-presets (copy-sequence macher-agent-presets))
@@ -122,7 +116,6 @@
                                                        :request-params (when (local-variable-p 'gptel--request-params target-buf)
                                                                          (buffer-local-value 'gptel--request-params target-buf))
                                                        :preset-request-params (bound-and-true-p macher-agent-preset-request-params)
-                                                       :disable-local-tools (bound-and-true-p macher-agent-disable-local-tools)
                                                        :tools (copy-sequence gptel-tools)))
                                      (run-hook-with-args 'macher-agent-skill-baseline-capture-hook target-buf))
                                    (unless (bound-and-true-p macher-agent-cached-boot-directive-set)

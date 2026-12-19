@@ -67,7 +67,6 @@
   temperature
   max-tokens
   request-params
-  disable-local-tools
   tools
   known-presets
   base-prompt
@@ -922,7 +921,6 @@ ORIG-BUF is optionally used when resolving command prefixes in fallback mode."
       (setq new-info (plist-put new-info :temperature (macher-agent-transmission-state-temperature state)))
       (setq new-info (plist-put new-info :max-tokens (macher-agent-transmission-state-max-tokens state)))
       (setq new-info (plist-put new-info :request-params (macher-agent-transmission-state-request-params state)))
-      (setq new-info (plist-put new-info :disable-local-tools (macher-agent-transmission-state-disable-local-tools state)))
       (setq new-info (plist-put new-info :tools tools))
       (macher-agent-set-fsm-info fsm new-info)
       (macher-agent--sync-fsm-request-data
@@ -1077,32 +1075,6 @@ Resolves TOOL-NAME via CTX, TARGET-BUF `gptel-get-tool', or FALLBACK-VAR."
           (append tools (list tool))
         tools))))
 
-(defun macher-agent--stale-server-tool-request-params-p (request-params &optional context target-buf)
-  "Return non-nil when REQUEST-PARAMS matches a `:disable-local-tools' skill.
-Inspects CONTEXT and TARGET-BUF preset and skill registries."
-  (when request-params
-    (let* ((buf (or (and (bufferp target-buf) (buffer-live-p target-buf) target-buf)
-                    (current-buffer)))
-           (ctx (or (and (macher-agent-valid-context-p context) context)
-                    (macher-agent-resolve-context buf)))
-           (known (if (local-variable-p 'gptel--known-presets buf)
-                      (buffer-local-value 'gptel--known-presets buf)
-                    (bound-and-true-p gptel--known-presets)))
-           (ws-skills (when (macher-agent-valid-context-p ctx)
-                        (ignore-errors (macher-agent-workspace-skills-alist ctx))))
-           (global-skills (bound-and-true-p macher-agent-global-skills-alist)))
-      (cl-some
-       (lambda (entry)
-         (let* ((sym (car-safe entry))
-                (raw-spec (cdr-safe entry))
-                (spec (if (and (symbolp sym) (listp raw-spec))
-                          (macher-agent-merge-preset-meta sym raw-spec)
-                        raw-spec)))
-           (and (listp spec)
-                (plist-get spec :disable-local-tools)
-                (equal request-params (plist-get spec :request-params)))))
-       (append known ws-skills global-skills)))))
-
 (defun macher-agent--reconcile-diverged-presets (orig-buf &optional context)
   "Clear stale `macher-agent-presets' on ORIG-BUF when `gptel--preset' diverges.
 Returns the effective `macher-agent-presets' list for ORIG-BUF in CONTEXT."
@@ -1113,26 +1085,16 @@ Returns the effective `macher-agent-presets' list for ORIG-BUF in CONTEXT."
              (primary (when buffer-presets
                         (macher-agent-primary-preset-symbol buffer-presets context orig-buf))))
         (if (and buffer-presets buf-gptel-preset (not (eq buf-gptel-preset primary)))
-            (let* ((flv (bound-and-true-p file-local-variables-alist))
-                   (preset-rp (bound-and-true-p macher-agent-preset-request-params))
-                   (was-server-tool-disabled
-                    (or (bound-and-true-p macher-agent-disable-local-tools)
-                        (macher-agent--stale-server-tool-request-params-p
-                         (bound-and-true-p gptel--request-params) context orig-buf)))
-                   (new-spec (macher-agent-lookup-skill-spec buf-gptel-preset context orig-buf)))
+            (let ((flv (bound-and-true-p file-local-variables-alist))
+                  (preset-rp (bound-and-true-p macher-agent-preset-request-params)))
               (when (and preset-rp
                          (local-variable-p 'gptel--request-params orig-buf)
                          (equal gptel--request-params preset-rp)
                          (not (assq 'gptel--request-params flv)))
                 (kill-local-variable 'gptel--request-params))
-              (when (and was-server-tool-disabled
-                         (null (bound-and-true-p gptel-use-tools))
-                         (not (plist-get new-spec :disable-local-tools)))
-                (setq-local gptel-use-tools (default-value 'gptel-use-tools)))
               (setq-local macher-agent-presets nil)
               (setq-local macher-agent-boot-directive nil)
               (setq-local macher-agent-force-boot-directive nil)
-              (setq-local macher-agent-disable-local-tools nil)
               (setq-local macher-agent-preset-request-params nil)
               (run-hook-with-args 'macher-agent-preset-cleared-hook orig-buf context)
               nil)
@@ -1160,8 +1122,7 @@ Returns the effective `macher-agent-presets' list for ORIG-BUF in CONTEXT."
                (inherited (macher-agent-transmission-state-tools state))
                (local-p (local-variable-p 'gptel-tools target-buf))
                (buf-tools (when (boundp 'gptel-tools) gptel-tools))
-               (was-toolless (buffer-local-value 'macher-agent-disable-local-tools target-buf))
-               (tools-suppressed (and local-p (null buf-tools) (not was-toolless)))
+               (tools-suppressed (and local-p (null buf-tools)))
                (merged-tools (unless tools-suppressed
                                (macher-agent--merge-tools inherited buf-tools)))
                (refreshed-tools
@@ -1178,25 +1139,11 @@ Returns the effective `macher-agent-presets' list for ORIG-BUF in CONTEXT."
           (setf (macher-agent-transmission-state-request-params state)
                 (when (local-variable-p 'gptel--request-params target-buf)
                   (buffer-local-value 'gptel--request-params target-buf)))
-          (setf (macher-agent-transmission-state-disable-local-tools state)
-                (buffer-local-value 'macher-agent-disable-local-tools target-buf))
           (setf (macher-agent-transmission-state-tools state) refreshed-tools)
           (setf (macher-agent-transmission-state-known-presets state)
                 (when (local-variable-p 'gptel--known-presets target-buf)
                   (buffer-local-value 'gptel--known-presets target-buf)))
-          (when (and (null buf-presets)
-                     (null (macher-agent-transmission-state-presets state))
-                     (not (assq 'gptel--request-params flv))
-                     (not (plist-member preset-spec :request-params))
-                     (not (plist-get preset-spec :disable-local-tools))
-                     (macher-agent--stale-server-tool-request-params-p
-                      (macher-agent-transmission-state-request-params state)
-                      active-context target-buf))
-            (setf (macher-agent-transmission-state-request-params state) nil))
           (when preset-spec
-            (when (and (macher-agent-transmission-state-disable-local-tools state)
-                       (not (plist-get preset-spec :disable-local-tools)))
-              (setf (macher-agent-transmission-state-disable-local-tools state) nil))
             (when (and (not (assq 'gptel--request-params flv))
                        (not (plist-member preset-spec :request-params))
                        (local-variable-p 'macher-agent-preset-request-params target-buf)
@@ -1243,7 +1190,8 @@ Returns the effective `macher-agent-presets' list for ORIG-BUF in CONTEXT."
                 (cl-remf filtered-spec :system-message))
               (when (or tools-suppressed has-flv-tools)
                 (cl-remf filtered-spec :tools)
-                (cl-remf filtered-spec :allowed-tools))
+                (cl-remf filtered-spec :allowed-tools)
+                (cl-remf filtered-spec :server-tools))
               (let ((composed
                      (macher-agent-compose-payload
                       (list :known-presets (macher-agent-transmission-state-known-presets state)
@@ -1252,7 +1200,6 @@ Returns the effective `macher-agent-presets' list for ORIG-BUF in CONTEXT."
                             :temperature (macher-agent-transmission-state-temperature state)
                             :max-tokens (macher-agent-transmission-state-max-tokens state)
                             :request-params (macher-agent-transmission-state-request-params state)
-                            :disable-local-tools (macher-agent-transmission-state-disable-local-tools state)
                             :system (or direct-sys
                                         (macher-agent-transmission-state-base-prompt state))
                             :tools refreshed-tools)
@@ -1264,21 +1211,15 @@ Returns the effective `macher-agent-presets' list for ORIG-BUF in CONTEXT."
                 (unless (assq 'gptel--request-params flv)
                   (setf (macher-agent-transmission-state-request-params state)
                         (plist-get composed :request-params)))
-                (setf (macher-agent-transmission-state-disable-local-tools state)
-                      (plist-get composed :disable-local-tools))
                 (unless has-flv-sys
                   (let ((final-sys (or direct-sys (plist-get composed :system))))
                     (setf (macher-agent-transmission-state-base-prompt state) final-sys)
                     (setf (macher-agent-transmission-state-compiled-prompt state) final-sys)))
-                (if (macher-agent-transmission-state-disable-local-tools state)
-                    (setf (macher-agent-transmission-state-tools state) nil)
-                  (when (and (not tools-suppressed) (not has-flv-tools))
-                    (setf (macher-agent-transmission-state-tools state)
-                          (mapcar (lambda (tl)
-                                    (macher-agent--refresh-tool-struct tl active-context))
-                                  (plist-get composed :tools))))))))
-          (when (macher-agent-transmission-state-disable-local-tools state)
-            (setf (macher-agent-transmission-state-tools state) nil))))))
+                (when (and (not tools-suppressed) (not has-flv-tools))
+                  (setf (macher-agent-transmission-state-tools state)
+                        (mapcar (lambda (tl)
+                                  (macher-agent--refresh-tool-struct tl active-context))
+                                (plist-get composed :tools)))))))))))
   state)
 
 (defun macher-agent-pipe--apply-skills-and-presets (state)
@@ -1295,8 +1236,7 @@ Returns the effective `macher-agent-presets' list for ORIG-BUF in CONTEXT."
                                   :tools (macher-agent-transmission-state-tools state)
                                   :temperature (macher-agent-transmission-state-temperature state)
                                   :max-tokens (macher-agent-transmission-state-max-tokens state)
-                                  :request-params (macher-agent-transmission-state-request-params state)
-                                  :disable-local-tools (macher-agent-transmission-state-disable-local-tools state)))
+                                  :request-params (macher-agent-transmission-state-request-params state)))
              (composed (if (and target-buf (buffer-live-p target-buf))
                            (with-current-buffer target-buf
                              (macher-agent-compose-payload payload-plist combined-modules))
@@ -1313,37 +1253,31 @@ Returns the effective `macher-agent-presets' list for ORIG-BUF in CONTEXT."
           (setf (macher-agent-transmission-state-max-tokens state) (plist-get composed :max-tokens)))
         (when (plist-member composed :request-params)
           (setf (macher-agent-transmission-state-request-params state) (plist-get composed :request-params)))
-        (when (plist-member composed :disable-local-tools)
-          (setf (macher-agent-transmission-state-disable-local-tools state)
-                (plist-get composed :disable-local-tools)))
-        (if (macher-agent-transmission-state-disable-local-tools state)
-            (setf (macher-agent-transmission-state-tools state) nil)
-          (when (plist-member composed :tools)
-            (setf (macher-agent-transmission-state-tools state) (plist-get composed :tools)))))))
+        (when (plist-member composed :tools)
+          (setf (macher-agent-transmission-state-tools state) (plist-get composed :tools))))))
   state)
 
 (defun macher-agent-pipe--inject-dynamic-context-tools (state)
   "Inject dynamic context tools into STATE when buffer exceeds snip budget."
   (cl-check-type state macher-agent-transmission-state)
-  (unless (macher-agent-transmission-state-disable-local-tools state)
-    (let* ((target-buf (or (macher-agent-transmission-state-target-buffer state)
-                           (current-buffer)))
-           (max-chars (macher-agent-get-context-window-chars
-                       target-buf (macher-agent-transmission-state-model state)))
-           (buf-size (if (and target-buf (buffer-live-p target-buf))
-                         (max (with-current-buffer target-buf (buffer-size))
-                              (if (functionp macher-agent-history-chars-function)
-                                  (funcall macher-agent-history-chars-function target-buf)
-                                0))
-                       0)))
-      (when (> buf-size max-chars)
-        (let ((ctx (or (macher-agent-transmission-state-context state)
-                       (macher-agent-resolve-context target-buf))))
-          (setf (macher-agent-transmission-state-tools state)
-                (macher-agent--ensure-tool-in-list
-                 (macher-agent-transmission-state-tools state)
-                 "search_conversation_history" ctx target-buf
-                 'macher-agent-search-conversation-history-tool))))))
+  (let* ((target-buf (or (macher-agent-transmission-state-target-buffer state)
+                         (current-buffer)))
+         (max-chars (macher-agent-get-context-window-chars
+                     target-buf (macher-agent-transmission-state-model state)))
+         (buf-size (if (and target-buf (buffer-live-p target-buf))
+                       (max (with-current-buffer target-buf (buffer-size))
+                            (if (functionp macher-agent-history-chars-function)
+                                (funcall macher-agent-history-chars-function target-buf)
+                              0))
+                     0)))
+    (when (> buf-size max-chars)
+      (let ((ctx (or (macher-agent-transmission-state-context state)
+                     (macher-agent-resolve-context target-buf))))
+        (setf (macher-agent-transmission-state-tools state)
+              (macher-agent--ensure-tool-in-list
+               (macher-agent-transmission-state-tools state)
+               "search_conversation_history" ctx target-buf
+               'macher-agent-search-conversation-history-tool)))))
   state)
 
 (defun macher-agent-pipe--process-hidden-blocks (state)
@@ -1354,34 +1288,35 @@ Returns the effective `macher-agent-presets' list for ORIG-BUF in CONTEXT."
 (defun macher-agent-pipe--auto-retain-use-skill (state)
   "Retain `use_skill' in STATE when target buffer has cached presets."
   (cl-check-type state macher-agent-transmission-state)
-  (unless (macher-agent-transmission-state-disable-local-tools state)
-    (let ((target-buf (or (macher-agent-transmission-state-target-buffer state)
-                          (current-buffer))))
-      (when (macher-agent-has-cached-skill-state-p target-buf)
-        (let ((ctx (or (macher-agent-transmission-state-context state)
-                       (macher-agent-resolve-context target-buf))))
-          (setf (macher-agent-transmission-state-tools state)
-                (macher-agent--ensure-tool-in-list
-                 (macher-agent-transmission-state-tools state)
-                 "use_skill" ctx target-buf 'macher-agent-use-skill-tool))))))
+  (let ((target-buf (or (macher-agent-transmission-state-target-buffer state)
+                        (current-buffer))))
+    (when (macher-agent-has-cached-skill-state-p target-buf)
+      (let ((ctx (or (macher-agent-transmission-state-context state)
+                     (macher-agent-resolve-context target-buf))))
+        (setf (macher-agent-transmission-state-tools state)
+              (macher-agent--ensure-tool-in-list
+               (macher-agent-transmission-state-tools state)
+               "use_skill" ctx target-buf 'macher-agent-use-skill-tool)))))
   state)
 
 (defun macher-agent-pipe--auto-enable-task-tool (state)
   "Auto-enable `submit_task_result' in STATE when a task or route is active."
   (cl-check-type state macher-agent-transmission-state)
-  (unless (macher-agent-transmission-state-disable-local-tools state)
-    (let* ((target-buf (or (macher-agent-transmission-state-target-buffer state)
-                           (current-buffer)))
-           (has-task (when (and target-buf (buffer-live-p target-buf))
-                       (or (buffer-local-value 'macher-agent-routing-stack target-buf)
-                           (buffer-local-value 'macher-agent-current-task-id target-buf)))))
-      (when has-task
-        (let ((ctx (or (macher-agent-transmission-state-context state)
-                       (macher-agent-resolve-context target-buf))))
-          (setf (macher-agent-transmission-state-tools state)
-                (macher-agent--ensure-tool-in-list
-                 (macher-agent-transmission-state-tools state)
-                 "submit_task_result" ctx target-buf 'macher-agent-submit-task-result-tool))))))
+  (let* ((target-buf (or (macher-agent-transmission-state-target-buffer state)
+                         (current-buffer)))
+         (tools-enabled (if (and target-buf (buffer-live-p target-buf))
+                            (buffer-local-value 'gptel-use-tools target-buf)
+                          (bound-and-true-p gptel-use-tools)))
+         (has-task (when (and target-buf (buffer-live-p target-buf))
+                     (or (buffer-local-value 'macher-agent-routing-stack target-buf)
+                         (buffer-local-value 'macher-agent-current-task-id target-buf)))))
+    (when (and has-task tools-enabled)
+      (let ((ctx (or (macher-agent-transmission-state-context state)
+                     (macher-agent-resolve-context target-buf))))
+        (setf (macher-agent-transmission-state-tools state)
+              (macher-agent--ensure-tool-in-list
+               (macher-agent-transmission-state-tools state)
+               "submit_task_result" ctx target-buf 'macher-agent-submit-task-result-tool)))))
   state)
 
 (defun macher-agent-pipe--init-core-directives (state)
@@ -1464,11 +1399,10 @@ Returns the effective `macher-agent-presets' list for ORIG-BUF in CONTEXT."
                              (macher-agent-merge-preset-meta sym base-spec lookup-spec))
                          (or base-spec lookup-spec)))
                  (is-cmd (and (listp spec) (plist-get spec :is-command)))
-                 (toolless (and (listp spec) (plist-get spec :disable-local-tools)))
                  (name (cond ((symbolp sym) (symbol-name sym))
                              ((stringp sym) sym)
                              (t (format "%s" sym)))))
-            (unless (or is-cmd toolless (gethash name seen))
+            (unless (or is-cmd (gethash name seen))
               (puthash name t seen)
               (let ((desc (cond
                            ((and (listp spec) (plist-get spec :description))
@@ -1703,76 +1637,6 @@ Uses optional COUNTS and USED tables from prior buffer tool blocks."
                      (push p acc)))))))))
     (append prompts open-prompts)))
 
-(defun macher-agent--flatten-prompt-tool-regions ()
-  "Convert `(tool . _)' `gptel' properties in prompt buffer to `response'.
-Deletes `'ignore' spans so adjacent `'response' regions coalesce."
-  (let ((inhibit-read-only t)
-        (ignore-ranges nil)
-        (pos (point-min)))
-    (while (< pos (point-max))
-      (let ((prop (get-char-property pos 'gptel))
-            (next (next-single-property-change pos 'gptel nil (point-max))))
-        (cond
-         ((and (consp prop) (eq (car prop) 'tool))
-          (put-text-property pos next 'gptel 'response))
-         ((eq prop 'ignore)
-          (push (cons pos next) ignore-ranges)))
-        (setq pos next)))
-    (dolist (rng ignore-ranges)
-      (delete-region (car rng) (cdr rng)))))
-
-(defun macher-agent-sanitize-prompts-for-toolless (prompts)
-  "Flatten Gemini `:parts' tool structures in PROMPTS to plain text."
-  (when (listp prompts)
-    (macher-agent-merge-parallel-open-prompts
-     (delq nil
-           (mapcar
-            (lambda (msg)
-              (if (and (listp msg) (vectorp (plist-get msg :parts)))
-                  (let* ((parts (plist-get msg :parts))
-                         (changed nil)
-                         (new-parts
-                          (vconcat
-                           (delq nil
-                                 (mapcar
-                                  (lambda (part)
-                                    (cond
-                                     ((and (listp part) (plist-get part :thought))
-                                      (setq changed t)
-                                      nil)
-                                     ((and (listp part) (plist-member part :functionCall))
-                                      (setq changed t)
-                                      (let ((fc (plist-get part :functionCall)))
-                                        (list :text
-                                              (format "[Prior tool call %s(%S)]"
-                                                      (or (plist-get fc :name) "tool")
-                                                      (plist-get fc :args)))))
-                                     ((and (listp part) (plist-member part :functionResponse))
-                                      (setq changed t)
-                                      (let* ((fr (plist-get part :functionResponse))
-                                             (inner (plist-get fr :response))
-                                             (content (if (listp inner)
-                                                          (plist-get inner :content)
-                                                        inner)))
-                                        (list :text
-                                              (format "[Prior tool result %s: %s]"
-                                                      (or (plist-get fr :name) "tool")
-                                                      (or content "")))))
-                                     ((and (listp part) (plist-member part :thoughtSignature))
-                                      (setq changed t)
-                                      (let ((clean (copy-sequence part)))
-                                        (cl-remf clean :thoughtSignature)
-                                        (unless (string-empty-p (or (plist-get clean :text) ""))
-                                          clean)))
-                                     (t part)))
-                                  parts)))))
-                    (if changed
-                        (when (> (length new-parts) 0)
-                          (plist-put (copy-sequence msg) :parts new-parts))
-                      msg))
-                msg))
-            prompts)))))
-
 (defun macher-agent--resolve-backend-url (backend model info)
   "Resolve URL string for BACKEND and MODEL given FSM INFO, or nil."
   (when (and backend (fboundp 'gptel-backend-p) (gptel-backend-p backend))
@@ -1817,10 +1681,9 @@ NORMALIZED-TOOLS, MODEL, and BACKEND, tracking transitions from PREV-BACKEND."
            (effective-prev-backend (or prev-backend info-backend))
            (backend-changed-p (and effective-backend effective-prev-backend
                                    (not (eq effective-backend effective-prev-backend))))
-           (disable-local-tools (and is-plist (plist-get info :disable-local-tools)))
            (has-req-params (and is-plist (plist-member info :request-params)))
            (req-params (when has-req-params (plist-get info :request-params)))
-           (effective-tools (unless disable-local-tools normalized-tools))
+           (effective-tools normalized-tools)
            (info-updated nil))
       (when is-plist
         (when backend-changed-p
@@ -1835,10 +1698,6 @@ NORMALIZED-TOOLS, MODEL, and BACKEND, tracking transitions from PREV-BACKEND."
         (when (and model (not (eq model (plist-get info :model))))
           (unless info-updated (setq info (copy-sequence info)))
           (setq info (plist-put info :model model)
-                info-updated t))
-        (when (and disable-local-tools (plist-get info :tools))
-          (unless info-updated (setq info (copy-sequence info)))
-          (setq info (plist-put info :tools nil)
                 info-updated t))
         (cond
          ((and effective-tools
@@ -1911,24 +1770,19 @@ NORMALIZED-TOOLS, MODEL, and BACKEND, tracking transitions from PREV-BACKEND."
                (rebuild-fn (if (functionp macher-agent-rebuild-prompts-function)
                                macher-agent-rebuild-prompts-function
                              #'macher-agent-build-prompts-from-buffer))
-               (raw-prompts
+               (prompts
                 (if backend-changed-p
                     (funcall rebuild-fn
                              (plist-get info :buffer)
                              effective-backend
-                             (unless disable-local-tools (plist-get info :tool-use))
+                             (plist-get info :tool-use)
                              info)
                   (or (macher-agent-existing-prompts-from-data data)
                       (funcall rebuild-fn
                                (plist-get info :buffer)
                                effective-backend
-                               (unless disable-local-tools (plist-get info :tool-use))
+                               (plist-get info :tool-use)
                                info))))
-               (prompts
-                (if (and disable-local-tools
-                         (eq (type-of effective-backend) 'gptel-gemini))
-                    (macher-agent-sanitize-prompts-for-toolless raw-prompts)
-                  raw-prompts))
                (reencoded (condition-case nil
                               (gptel--request-data effective-backend prompts)
                             (error nil))))
@@ -2025,19 +1879,29 @@ Leaves the buffer prompt unmodified."
                (state (macher-agent--compile-transmission-payload
                        target-buf buffer-presets tx-skills fsm-redirected-skill ctx
                        (if has-live-request-data t :preserve)))
-               (norm-tools (unless (macher-agent-transmission-state-disable-local-tools state)
-                             (macher-agent-normalize-tools
-                              (macher-agent-transmission-state-tools state))))
+               (norm-tools (macher-agent-normalize-tools
+                            (macher-agent-transmission-state-tools state)))
                (resolved-model (macher-agent-transmission-state-model state))
                (resolved-backend (macher-agent-transmission-state-backend state)))
           (setf (macher-agent-transmission-state-tools state) norm-tools)
           (unless has-ephemeral-inline
-            (if (macher-agent-transmission-state-disable-local-tools state)
-                (setq-local gptel-tools nil)
-              (when use-skill-active
+            (let ((has-flv-tools
+                   (or (assq 'gptel--tool-names flv)
+                       (assq 'gptel-tools flv)
+                       (and (derived-mode-p 'org-mode)
+                            (fboundp 'org-entry-get)
+                            (org-entry-get (point-min) "GPTEL_TOOLS" 'selective)))))
+              (cond
+               ((and active-preset-spec (not has-flv-tools))
+                (setq-local gptel-tools
+                            (if use-skill-active
+                                (macher-agent--ensure-tool-in-list
+                                 norm-tools "use_skill" ctx target-buf 'macher-agent-use-skill-tool)
+                              norm-tools)))
+               (use-skill-active
                 (setq-local gptel-tools
                             (macher-agent--ensure-tool-in-list
-                             gptel-tools "use_skill" ctx target-buf 'macher-agent-use-skill-tool))))
+                             gptel-tools "use_skill" ctx target-buf 'macher-agent-use-skill-tool)))))
             (unless (assq 'gptel--request-params flv)
               (let ((rp (macher-agent-transmission-state-request-params state)))
                 (if rp
@@ -2046,8 +1910,6 @@ Leaves the buffer prompt unmodified."
                       (setq-local macher-agent-preset-request-params rp))
                   (kill-local-variable 'gptel--request-params)
                   (setq-local macher-agent-preset-request-params nil))))
-            (setq-local macher-agent-disable-local-tools
-                        (and (macher-agent-transmission-state-disable-local-tools state) t))
             (when (and resolved-model (not (assq 'gptel-model flv)))
               (setq-local gptel-model resolved-model))
             (when (and resolved-backend
@@ -2099,18 +1961,11 @@ Leaves the buffer prompt unmodified."
                                       (plist-get redirected-skill :request-params)
                                     (or (plist-get spec :request-params)
                                         (plist-get redirect-state :request-params))))
-             (redirect-disable-tools (if is-plist
-                                         (plist-get redirected-skill :disable-local-tools)
-                                       (or (plist-get spec :disable-local-tools)
-                                           (plist-get redirect-state :disable-local-tools))))
              (is-command (if is-plist
                              (plist-get redirected-skill :is-command)
                            (plist-get spec :is-command))))
-        (when (or redirect-req-params redirect-disable-tools)
+        (when redirect-req-params
           (setf (macher-agent-transmission-state-request-params state) redirect-req-params))
-        (when redirect-disable-tools
-          (setf (macher-agent-transmission-state-disable-local-tools state) t)
-          (setf (macher-agent-transmission-state-tools state) nil))
         (when (or redirect-model redirect-backend)
           (pcase-let ((`(,resolved-backend . ,resolved-model)
                        (macher-agent-resolve-model-and-backend
@@ -2145,8 +2000,7 @@ Leaves the buffer prompt unmodified."
             (setf (macher-agent-transmission-state-redirect-prompt state) redirect-text)
             (setf (macher-agent-transmission-state-base-prompt state) redirect-text)
             (setf (macher-agent-transmission-state-compiled-prompt state) redirect-text)))
-        (when (and redirect-tools
-                   (not (macher-agent-transmission-state-disable-local-tools state)))
+        (when redirect-tools
           (setf (macher-agent-transmission-state-tools state)
                 (append redirect-tools (macher-agent-transmission-state-tools state)))))))
   state)
@@ -2243,12 +2097,6 @@ Invokes ASYNC-FN when transformation finishes."
                    (macher-agent-unit-ensure orig-buf)))
            (is-wire-push (and (macher-agent-plist-p cur-info)
                               (plist-get cur-info :macher-agent-wire-push-turn)))
-           (had-stale-server-params
-            (when (buffer-live-p orig-buf)
-              (or (buffer-local-value 'macher-agent-disable-local-tools orig-buf)
-                  (macher-agent--stale-server-tool-request-params-p
-                   (buffer-local-value 'gptel--request-params orig-buf)
-                   context orig-buf))))
            (buffer-presets (macher-agent--reconcile-diverged-presets orig-buf context))
            (known (when (buffer-live-p orig-buf)
                     (buffer-local-value 'gptel--known-presets orig-buf)))
@@ -2269,32 +2117,20 @@ Invokes ASYNC-FN when transformation finishes."
            (state (macher-agent--compile-transmission-payload
                    orig-buf buffer-presets transmission-skills redirected-skill context))
            (normalized-tools
-            (unless (macher-agent-transmission-state-disable-local-tools state)
-              (if (buffer-live-p orig-buf)
-                  (with-current-buffer orig-buf
-                    (macher-agent-normalize-tools (macher-agent-transmission-state-tools state)))
-                (macher-agent-normalize-tools (macher-agent-transmission-state-tools state)))))
+            (if (buffer-live-p orig-buf)
+                (with-current-buffer orig-buf
+                  (macher-agent-normalize-tools (macher-agent-transmission-state-tools state)))
+              (macher-agent-normalize-tools (macher-agent-transmission-state-tools state))))
            (payload (list :model (macher-agent-transmission-state-model state)
                           :backend (or (macher-agent-transmission-state-backend state)
                                        (when (buffer-live-p orig-buf) (buffer-local-value 'gptel-backend orig-buf)))
                           :temperature (macher-agent-transmission-state-temperature state)
                           :max-tokens (macher-agent-transmission-state-max-tokens state)
                           :request-params (macher-agent-transmission-state-request-params state)
-                          :disable-local-tools (macher-agent-transmission-state-disable-local-tools state)
                           :tools normalized-tools)))
 
       (setf (macher-agent-transmission-state-tools state) normalized-tools)
       (macher-agent-apply-payload-locally payload)
-      (cond
-       ((and (macher-agent-transmission-state-disable-local-tools state)
-             (not (eq temp-buf orig-buf)))
-        (setq-local gptel-use-tools nil))
-       ((and (not (macher-agent-transmission-state-disable-local-tools state))
-             (macher-agent-transmission-state-tools state)
-             (not (eq temp-buf orig-buf))
-             (null gptel-use-tools)
-             had-stale-server-params)
-        (setq-local gptel-use-tools (default-value 'gptel-use-tools))))
 
       (when-let* ((compiled (macher-agent-transmission-state-compiled-prompt state)))
         (setq-local gptel-system-prompt compiled))
@@ -2321,10 +2157,6 @@ Invokes ASYNC-FN when transformation finishes."
       (run-hook-with-args 'macher-agent-prepare-wire-prompt-hook
                           active-fsm temp-buf orig-buf state payload prompt-start-marker)
       (set-marker prompt-start-marker nil)
-
-      (when (and (macher-agent-transmission-state-disable-local-tools state)
-                 (not (eq temp-buf orig-buf)))
-        (macher-agent--flatten-prompt-tool-regions))
 
       (unless (eq temp-buf orig-buf)
         (setq-local gptel--known-presets nil)))
@@ -2444,9 +2276,15 @@ scope submission and error checks to that task ID."
               (info (and fsm (fboundp 'gptel-fsm-info) (ignore-errors (gptel-fsm-info fsm))))
               (err-data (and info (plist-get info :error)))
               (tool-calls (and info (plist-get info :tool-use)))
-              (disable-local-tools
-               (or (and info (plist-get info :disable-local-tools))
-                   (bound-and-true-p macher-agent-disable-local-tools)))
+              (toolless-subagent
+               (or (null (bound-and-true-p gptel-use-tools))
+                   (and info
+                        (plist-member info :tools)
+                        (not (cl-some
+                              (lambda (tl)
+                                (equal (macher-agent-canonical-tool-name tl)
+                                       "submit_task_result"))
+                              (plist-get info :tools))))))
               (routing-stack (bound-and-true-p macher-agent-routing-stack))
               (top-task-id (or (plist-get (car-safe routing-stack) :task-id)
                                (bound-and-true-p macher-agent-current-task-id)))
@@ -2524,7 +2362,7 @@ scope submission and error checks to that task ID."
           ((and has-routing
                 (not tool-calls)
                 (not finished))
-           (if disable-local-tools
+           (if toolless-subagent
                (let ((turn-res (macher-agent-extract-turn-response-text beg end)))
                  (setq-local macher-agent-submit-recovery-pending nil)
                  (remove-hook 'gptel-post-response-functions hook-fn t)

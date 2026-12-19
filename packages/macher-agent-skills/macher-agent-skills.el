@@ -1,8 +1,8 @@
 ;;; macher-agent-skills.el --- Bundled skill pack for macher-agent -*- lexical-binding: t; -*-
 
 ;; Author: Elijah Charles
-;; Version: 0.8.3.72
-;; Package-Requires: ((emacs "30.1") (gptel "0.9.0") (macher-agent "0.8.3.66") (macher-agent-sandbox "0.8.3.66") (macher-agent-vfs "0.8.3.69"))
+;; Version: 0.8.3.73
+;; Package-Requires: ((emacs "30.1") (gptel "0.9.0") (macher-agent "0.8.3.70") (macher-agent-sandbox "0.8.3.72") (macher-agent-vfs "0.8.3.70"))
 ;; Keywords: convenience, tools
 ;; URL: https://github.com/elij/macher-agent
 ;; SPDX-License-Identifier: GPL-3.0-or-later

@@ -1,8 +1,8 @@
 ;;; macher-agent-locks.el --- Two-pass advisory locks and path watchers -*- lexical-binding: t; -*-
 
 ;; Author: Elijah Charles
-;; Version: 0.8.3.69
-;; Package-Requires: ((emacs "30.1") (macher-agent "0.8.3.66"))
+;; Version: 0.8.3.70
+;; Package-Requires: ((emacs "30.1") (macher-agent "0.8.3.70"))
 ;; Keywords: convenience, gptel, llm
 ;; URL: https://github.com/elij/macher-agent
 ;; SPDX-License-Identifier: GPL-3.0-or-later

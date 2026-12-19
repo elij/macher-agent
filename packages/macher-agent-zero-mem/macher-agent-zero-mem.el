@@ -1,8 +1,8 @@
 ;;; macher-agent-zero-mem.el --- Zero-token memory for Macher Agent -*- lexical-binding: t; -*-
 
 ;; Author: Elijah Charles
-;; Version: 0.8.3.67
-;; Package-Requires: ((emacs "30.1") (gptel "0.9.9.6") (macher-agent "0.8.3.68"))
+;; Version: 0.8.3.68
+;; Package-Requires: ((emacs "30.1") (gptel "0.9.9.6") (macher-agent "0.8.3.70"))
 ;; Keywords: convenience, gptel, llm
 ;; URL: https://github.com/elij/macher-agent
 ;; SPDX-License-Identifier: GPL-3.0-or-later
@@ -1045,70 +1045,68 @@ or nil."
   "Inject memory tools into STATE when buffer exceeds limits or has a horizon.
 Checks the configured character budget and any active event horizon."
   (cl-check-type state macher-agent-transmission-state)
-  (unless (macher-agent-transmission-state-disable-local-tools state)
-    (let* ((target-buf (or (macher-agent-transmission-state-target-buffer state)
-                           (current-buffer)))
-           (ctx (or (macher-agent-transmission-state-context state)
-                    (and target-buf (buffer-live-p target-buf)
-                         (macher-agent-resolve-context target-buf))))
-           (max-chars (macher-agent-get-context-window-chars
-                       target-buf (macher-agent-transmission-state-model state)))
-           (buf-size (if (and target-buf (buffer-live-p target-buf))
-                         (max (with-current-buffer target-buf (buffer-size))
-                              (if (functionp macher-agent-history-chars-function)
-                                  (funcall macher-agent-history-chars-function target-buf)
-                                0))
-                       0))
-           (bounds (when (and target-buf (buffer-live-p target-buf)
-                              (functionp macher-agent-horizon-bounds-function))
-                     (funcall macher-agent-horizon-bounds-function target-buf max-chars)))
-           (local-horizon (when (and target-buf (buffer-live-p target-buf))
-                            (buffer-local-value 'macher-agent-zero-mem--event-horizon target-buf)))
-           (horizon-active-p
-            (or (and (macher-agent-plist-p bounds)
-                     (let ((off (plist-get bounds :offset)))
-                       (and (integerp off) (> off 1))))
-                (and (macher-agent-plist-p local-horizon)
-                     (let ((off (plist-get local-horizon :offset)))
-                       (and (integerp off) (> off 1)))))))
-      (when (or (> buf-size max-chars) horizon-active-p)
-        (let* ((tools (macher-agent-transmission-state-tools state))
-               (already-has-mem (cl-some (lambda (tl)
-                                           (equal (macher-agent-canonical-tool-name tl)
-                                                  "search_conversation_history"))
-                                         tools)))
-          (unless already-has-mem
-            (when-let* ((mem-tool (macher-agent-zero-mem--resolve-valid-tool
-                                   "search_conversation_history"
-                                   'macher-agent-search-conversation-history-tool
-                                   ctx)))
-              (setf (macher-agent-transmission-state-tools state)
-                    (append tools (list mem-tool)))))))))
+  (let* ((target-buf (or (macher-agent-transmission-state-target-buffer state)
+                         (current-buffer)))
+         (ctx (or (macher-agent-transmission-state-context state)
+                  (and target-buf (buffer-live-p target-buf)
+                       (macher-agent-resolve-context target-buf))))
+         (max-chars (macher-agent-get-context-window-chars
+                     target-buf (macher-agent-transmission-state-model state)))
+         (buf-size (if (and target-buf (buffer-live-p target-buf))
+                       (max (with-current-buffer target-buf (buffer-size))
+                            (if (functionp macher-agent-history-chars-function)
+                                (funcall macher-agent-history-chars-function target-buf)
+                              0))
+                     0))
+         (bounds (when (and target-buf (buffer-live-p target-buf)
+                            (functionp macher-agent-horizon-bounds-function))
+                   (funcall macher-agent-horizon-bounds-function target-buf max-chars)))
+         (local-horizon (when (and target-buf (buffer-live-p target-buf))
+                          (buffer-local-value 'macher-agent-zero-mem--event-horizon target-buf)))
+         (horizon-active-p
+          (or (and (macher-agent-plist-p bounds)
+                   (let ((off (plist-get bounds :offset)))
+                     (and (integerp off) (> off 1))))
+              (and (macher-agent-plist-p local-horizon)
+                   (let ((off (plist-get local-horizon :offset)))
+                     (and (integerp off) (> off 1)))))))
+    (when (or (> buf-size max-chars) horizon-active-p)
+      (let* ((tools (macher-agent-transmission-state-tools state))
+             (already-has-mem (cl-some (lambda (tl)
+                                         (equal (macher-agent-canonical-tool-name tl)
+                                                "search_conversation_history"))
+                                       tools)))
+        (unless already-has-mem
+          (when-let* ((mem-tool (macher-agent-zero-mem--resolve-valid-tool
+                                 "search_conversation_history"
+                                 'macher-agent-search-conversation-history-tool
+                                 ctx)))
+            (setf (macher-agent-transmission-state-tools state)
+                  (append tools (list mem-tool))))))))
   state)
 
 (defun macher-agent-zero-mem--pipe-inject-parent-tool (state)
   "Inject parent memory tools into transmission STATE struct."
   (cl-check-type state macher-agent-transmission-state)
-  (unless (macher-agent-transmission-state-disable-local-tools state)
-    (let* ((target-buf (or (macher-agent-transmission-state-target-buffer state)
-                           (current-buffer)))
-           (ctx (or (macher-agent-transmission-state-context state)
-                    (and target-buf (buffer-live-p target-buf)
-                         (macher-agent-resolve-context target-buf))))
-           (parent (macher-agent-zero-mem-resolve-parent-buffer target-buf ctx)))
-      (when (and parent (buffer-live-p parent))
-        (let* ((tools (macher-agent-transmission-state-tools state))
-               (already-has-tool (cl-some (lambda (tl)
-                                            (equal (macher-agent-canonical-tool-name tl)
-                                                   "search_parent_conversation_history"))
-                                          tools)))
-          (unless already-has-tool
-            (when-let* ((parent-tool (macher-agent-zero-mem--resolve-valid-tool
-                                      "search_parent_conversation_history"
-                                      'macher-agent-search-parent-conversation-history-tool
-                                      ctx)))
-              (setf (macher-agent-transmission-state-tools state)
-                    (append tools (list parent-tool)))))))))
+  (let* ((target-buf (or (macher-agent-transmission-state-target-buffer state)
+                         (current-buffer)))
+         (ctx (or (macher-agent-transmission-state-context state)
+                  (and target-buf (buffer-live-p target-buf)
+                       (macher-agent-resolve-context target-buf))))
+         (parent (macher-agent-zero-mem-resolve-parent-buffer target-buf ctx)))
+    (when (and parent (buffer-live-p parent))
+      (let* ((tools (macher-agent-transmission-state-tools state))
+             (already-has-tool (cl-some (lambda (tl)
+                                          (equal (macher-agent-canonical-tool-name tl)
+                                                 "search_parent_conversation_history"))
+                                        tools)))
+        (unless already-has-tool
+          (when-let* ((parent-tool (macher-agent-zero-mem--resolve-valid-tool
+                                    "search_parent_conversation_history"
+                                    'macher-agent-search-parent-conversation-history-tool
+                                    ctx)))
+            (setf (macher-agent-transmission-state-tools state)
+                  (append tools (list parent-tool))))))))
   state)
 
 (defun macher-agent-zero-mem--on-wire-pre-truncate (orig-buf shadow-offset &optional shadow-line)
@@ -1196,11 +1194,8 @@ Optional SHADOW-LINE supplies the precomputed line number at SHADOW-OFFSET."
               (unless same-live-buf-p
                 (delete-region safe-min safe-pt)
                 (goto-char safe-min)
-                (insert (if (macher-agent-transmission-state-disable-local-tools state)
-                            (format "\n[... SYSTEM ALERT: macher-agent truncated %d lines of early history to conserve tokens ...]\n\n"
-                                    lines-deleted)
-                          (format "\n[... SYSTEM ALERT: macher-agent truncated %d lines of early history to conserve tokens. If you need this context, use the `search_conversation_history` tool ...]\n\n"
-                                  lines-deleted)))
+                (insert (format "\n[... SYSTEM ALERT: macher-agent truncated %d lines of early history to conserve tokens. If you need this context, use the `search_conversation_history` tool ...]\n\n"
+                                lines-deleted))
                 (when (looking-at "^[ \t\n\r]+")
                   (replace-match "")))))))))
     state))

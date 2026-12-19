@@ -1614,9 +1614,9 @@ Returns a plist with `:step-snapshot', `:turn1-contents', and `:fsm'."
           (set-default 'gptel--known-tools orig-tools)))))
 
   ;; --------------------------------------------------------------------------
-  ;; WIR-08: macher-agent-wire-rebuild-prompts preserves horizon max-chars & disable-local-tools
+  ;; WIR-08: macher-agent-wire-rebuild-prompts preserves horizon max-chars & tool parts
   ;; --------------------------------------------------------------------------
-  (it "WIR-08: rebuild-prompts preserves horizon truncation (max-chars) and disable-local-tools"
+  (it "WIR-08: rebuild-prompts preserves horizon truncation (max-chars) and Gemini tool parts"
     (let* ((gemini (gptel-make-gemini "WireRebuildGem08"
                                       :models '(gemini-3.1-pro-preview)
                                       :stream t))
@@ -1689,35 +1689,20 @@ Returns a plist with `:step-snapshot', `:turn1-contents', and `:fsm'."
                           '((:role "model" :parts [(:text "RECENT_REPLY_3")])) 40 t))
               (let ((cur-beg (point)))
                 (insert "### CURRENT_PROMPT_DELTA\n")
-                ;; 1. With local tools enabled: horizon truncates old turns while retaining tool calls
+                ;; Horizon truncates old turns, injects search_conversation_history alert, and retains Gemini tool parts
                 (let* ((rebuilt (macher-agent-wire-rebuild-prompts
                                  chat-buf gemini nil
                                  (list :model 'gemini-3.1-pro-preview
-                                       :disable-local-tools nil
                                        :macher-agent-prompt-bounds (cons cur-beg (point-max)))))
                        (printed (prin1-to-string rebuilt)))
                   (expect macher-agent-wire-horizon-turn-id :to-equal 2)
+                  (expect printed :to-match "search_conversation_history")
                   (expect printed :not :to-match "OLD_TURN_1_ALPHA")
                   (expect printed :not :to-match "OLD_TURN_2_BETA")
                   (expect printed :to-match "RECENT_TURN_3_GAMMA")
                   (expect printed :to-match "CURRENT_PROMPT_DELTA")
                   (expect printed :to-match ":functionCall")
-                  (expect printed :to-match ":functionResponse"))
-                ;; 2. With :disable-local-tools t: preserves horizon AND flattens Gemini tool parts
-                (let* ((rebuilt-toolless (macher-agent-wire-rebuild-prompts
-                                          chat-buf gemini nil
-                                          (list :model 'gemini-3.1-pro-preview
-                                                :disable-local-tools t
-                                                :macher-agent-prompt-bounds (cons cur-beg (point-max)))))
-                       (printed-toolless (prin1-to-string rebuilt-toolless)))
-                  (expect printed-toolless :not :to-match "OLD_TURN_1_ALPHA")
-                  (expect printed-toolless :not :to-match "OLD_TURN_2_BETA")
-                  (expect printed-toolless :to-match "RECENT_TURN_3_GAMMA")
-                  (expect printed-toolless :to-match "CURRENT_PROMPT_DELTA")
-                  (expect printed-toolless :not :to-match ":functionCall")
-                  (expect printed-toolless :not :to-match ":functionResponse")
-                  (expect printed-toolless :to-match "\\[Prior tool call wire_read_tool")
-                  (expect printed-toolless :to-match "\\[Prior tool result wire_read_tool"))))
+                  (expect printed :to-match ":functionResponse"))))
                 (put 'gemini-3.1-pro-preview :context-window orig-cw))))
         (when (buffer-live-p chat-buf) (kill-buffer chat-buf)))))
 
