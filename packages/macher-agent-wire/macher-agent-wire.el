@@ -1,8 +1,8 @@
 ;;; macher-agent-wire.el --- Lossless shadow wire buffer for Macher Agent -*- lexical-binding: t; -*-
 
 ;; Author: Elijah Charles
-;; Version: 0.8.3.67
-;; Package-Requires: ((emacs "30.1") (gptel "0.9.9.6") (macher-agent "0.8.3.68"))
+;; Version: 0.8.3.68
+;; Package-Requires: ((emacs "30.1") (gptel "0.9.9.6") (macher-agent "0.8.3.70"))
 ;; Keywords: convenience, gptel, llm
 ;; URL: https://github.com/elij/macher-agent
 ;; SPDX-License-Identifier: GPL-3.0-or-later
@@ -1409,14 +1409,10 @@ Detached or wire-only spans (`:detached' non-nil) are never deleted by
                         (not (eql cur-h old-h))
                         (macher-agent-wire--prompt-slice-empty-p buf b e))))))))
 
-(defun macher-agent-wire--format-truncation-alert-prompt (backend lines-deleted toolless)
-  "Build synthetic user alert prompt for BACKEND after truncating LINES-DELETED.
-Adjusts wording when TOOLLESS is non-nil."
-  (let ((msg (if toolless
-                 (format "[... SYSTEM ALERT: macher-agent truncated %d lines of early history to conserve tokens ...]"
-                         lines-deleted)
-               (format "[... SYSTEM ALERT: macher-agent truncated %d lines of early history to conserve tokens. If you need this context, use the `search_conversation_history` tool ...]"
-                       lines-deleted))))
+(defun macher-agent-wire--format-truncation-alert-prompt (backend lines-deleted)
+  "Build synthetic user alert prompt for BACKEND after truncating LINES-DELETED."
+  (let ((msg (format "[... SYSTEM ALERT: macher-agent truncated %d lines of early history to conserve tokens. If you need this context, use the `search_conversation_history` tool ...]"
+                     lines-deleted)))
     (or (and backend
              (fboundp 'gptel--parse-list)
              (let ((gptel-backend backend)
@@ -2089,14 +2085,12 @@ ORIG-BUF, return the pinned bounds without clearing or mutating them."
               :tick tick
               :wire-managed t)))))
 
-(defun macher-agent-wire--reconcile-history (orig-buf limit-pos effective-backend disable-local-tools &optional max-turns max-chars id-tables-cell)
+(defun macher-agent-wire--reconcile-history (orig-buf limit-pos effective-backend &optional max-turns max-chars id-tables-cell)
   "Reconcile shadow wire history of ORIG-BUF up to LIMIT-POS.
-Formats prompts for EFFECTIVE-BACKEND, flattening tools when
-DISABLE-LOCAL-TOOLS is non-nil, and bounding turns by MAX-TURNS and
+Formats prompts for EFFECTIVE-BACKEND, bounding turns by MAX-TURNS and
 MAX-CHARS.  Stores parsed ID tables in ID-TABLES-CELL when provided."
   (macher-agent-wire-sync-spans orig-buf limit-pos effective-backend id-tables-cell)
   (let* ((wbuf (macher-agent-wire-buffer-for orig-buf nil))
-         (target-btype (and effective-backend (type-of effective-backend)))
          (turn-bundles (and wbuf
                             (macher-agent-wire-build-turn-bundles
                              wbuf orig-buf limit-pos effective-backend id-tables-cell)))
@@ -2111,13 +2105,10 @@ MAX-CHARS.  Stores parsed ID tables in ID-TABLES-CELL when provided."
     (let* ((truncated-alert
             (when (and horizon-send lines-del)
               (macher-agent-wire--format-truncation-alert-prompt
-               effective-backend (max 1 lines-del) disable-local-tools)))
+               effective-backend (max 1 lines-del))))
            (flat (cl-loop for b in retained append (plist-get b :entries))))
-      (when truncated-alert
-        (setq flat (cons truncated-alert flat)))
-      (if (and disable-local-tools
-               (eq target-btype 'gptel-gemini))
-          (macher-agent-sanitize-prompts-for-toolless flat)
+      (if truncated-alert
+          (cons truncated-alert flat)
         flat))))
 
 (defun macher-agent-wire-rebuild-prompts (buf backend tool-use &optional info)
@@ -2140,13 +2131,11 @@ wire spans."
              (limit (or (car-safe pbounds)
                         (with-current-buffer buf
                           (macher-agent-prompt-start-pos (or end-pos (point-max))))))
-             (disable-local-tools (and (macher-agent-plist-p info)
-                                       (plist-get info :disable-local-tools)))
              (max-chars (macher-agent-get-context-window-chars
                          buf (and (macher-agent-plist-p info)
                                   (plist-get info :model))))
              (hist (macher-agent-wire--reconcile-history
-                    buf limit backend disable-local-tools
+                    buf limit backend
                     (with-current-buffer buf (bound-and-true-p gptel--num-messages-to-send))
                     max-chars id-tables-cell))
              (active-tail
@@ -4089,12 +4078,12 @@ with `context-edited'."
                     (setq-local macher-agent-wire--last-api-tokens-stale t)))
                 (run-hook-with-args 'macher-agent-wire-invalidated-hook target-buf 'context-edited)))))))))
 
-(defun macher-agent-wire--on-prepare-prompt (active-fsm temp-buf orig-buf state payload prompt-start-marker)
+(defun macher-agent-wire--on-prepare-prompt (active-fsm temp-buf orig-buf _state payload prompt-start-marker)
   "Reconcile shadow wire prefix and trim TEMP-BUF history for ACTIVE-FSM.
-Uses ORIG-BUF, transmission STATE, PAYLOAD, and PROMPT-START-MARKER.
-Supports wire-only async push turns (`:macher-agent-wire-push-turn') and
-wire-only prompt suffixes (`:macher-agent-wire-prompt-suffix') without
-modifying ORIG-BUF."
+Uses ORIG-BUF, PAYLOAD, and PROMPT-START-MARKER.  Supports wire-only
+async push turns (`:macher-agent-wire-push-turn') and wire-only prompt
+suffixes (`:macher-agent-wire-prompt-suffix') without modifying
+ORIG-BUF."
   (let* ((cur-info (and active-fsm (gptel-fsm-info active-fsm)))
          (wire-ok (and active-fsm
                        (not (eq temp-buf orig-buf))
@@ -4166,7 +4155,6 @@ modifying ORIG-BUF."
                     orig-buf
                     orig-prompt-beg
                     (plist-get payload :backend)
-                    (macher-agent-transmission-state-disable-local-tools state)
                     (with-current-buffer orig-buf
                       (bound-and-true-p gptel--num-messages-to-send))
                     (macher-agent-get-context-window-chars

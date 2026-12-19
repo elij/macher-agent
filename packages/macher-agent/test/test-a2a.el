@@ -1157,11 +1157,12 @@
           ;; --------------------------------------------------------------------------
           ;; A2A-23
           ;; --------------------------------------------------------------------------
-          (it "A2A-23: delegates external server-side allowed-tools skill without submit_task_result injection and completes on plain text"
+          (it "A2A-23: delegates server-tools skill with Path B shim + submit_task_result and supports direct plain-text submit for toolless prose subagents"
               (require 'gptel-gemini)
               (macher-agent-test-with-git-workspace (_root parent-ctx parent-buf)
                                                     (let* ((saved-global-skills macher-agent-global-skills-alist)
                                                            (saved-skill-dirs macher-agent-skill-directories)
+                                                           (saved-server-reg (copy-hash-table macher-agent-server-tools-registry))
                                                            (orig-known-presets (copy-alist (default-value 'gptel--known-presets)))
                                                            (orig-known-tools (copy-tree (default-value 'gptel--known-tools)))
                                                            (orig-directives (copy-alist (default-value 'gptel-directives)))
@@ -1177,11 +1178,10 @@
                                                             (with-temp-file (expand-file-name "google-search/SKILL.md" ext-skills-dir)
                                                               (insert "---\n"
                                                                       "name: google-search\n"
-                                                                      "description: Grounds responses in live Google Search results via Gemini without local workspace tools.\n"
+                                                                      "description: Grounds responses in live Google Search via Path B shim.\n"
                                                                       "model: gemini-flash-latest\n"
                                                                       "exclusive: true\n"
-                                                                      "disable-local-tools: true\n"
-                                                                      "allowed-tools: [google_search]\n"
+                                                                      "server-tools: [google_search]\n"
                                                                       "---\n"
                                                                       "Ground answers in live Google Search results.\n"))
                                                             (setq macher-agent-skill-directories (list ext-skills-dir))
@@ -1192,6 +1192,7 @@
                                                               (gptel-mode 1)
                                                               (macher-agent-mode 1)
                                                               (macher-agent-refresh-skills-and-tools parent-ctx)
+                                                              ;; 1. Delegated server-tools skill gets Path B google_search + submit_task_result
                                                               (cl-letf (((symbol-function 'gptel-send)
                                                                          (lambda ()
                                                                            (setq send-count (1+ send-count))
@@ -1200,10 +1201,15 @@
                                                                                             :stream nil
                                                                                             :transforms gptel-prompt-transform-functions)))
                                                                              (setq captured-info (gptel-fsm-info dry-fsm)))
-                                                                           (let ((beg (point-max)))
+                                                                           (let ((beg (point-max))
+                                                                                 (tid macher-agent-current-task-id)
+                                                                                 (ctx macher-agent-persistent-context))
                                                                              (goto-char beg)
                                                                              (insert "Grounded result: Arsenal 1-0 Hull City (Martin Odegaard).\n")
                                                                              (put-text-property beg (point) 'gptel 'response)
+                                                                             (macher-agent-submit-task-result
+                                                                              "Grounded result: Arsenal 1-0 Hull City (Martin Odegaard)."
+                                                                              tid ctx)
                                                                              (run-hook-with-args 'gptel-post-response-functions beg (point-max))))))
                                                                 (macher-agent-delegate-tasks
                                                                  (vector (list :buffer_name "*a2a-23-search*"
@@ -1221,25 +1227,65 @@
                                                             (expect captured-info :not :to-be nil)
                                                             (expect (plist-get captured-info :backend) :to-equal gemini)
                                                             (expect (plist-get captured-info :model) :to-equal 'gemini-flash-latest)
-                                                            (expect (plist-get captured-info :tools) :to-be nil)
-                                                            (expect (plist-get captured-info :system) :not :to-match "submit_task_result")
-                                                            (let ((data (plist-get captured-info :data)))
-                                                              (expect (plist-get data :tools) :to-equal [(:google_search nil)])
-                                                              (expect (json-serialize data :null-object :null :false-object :json-false)
-                                                                      :not :to-match "functionDeclarations"))
+                                                            (expect (plist-get captured-info :request-params) :to-be nil)
+                                                            (let ((tnames (mapcar #'gptel-tool-name (plist-get captured-info :tools))))
+                                                              (expect tnames :to-contain "google_search")
+                                                              (expect tnames :to-contain "submit_task_result"))
+                                                            (expect (plist-get captured-info :system) :to-match "submit_task_result")
                                                             (let ((flat (if (stringp delegated-result)
                                                                             delegated-result
                                                                           (string-join (append delegated-result nil) "\n"))))
                                                               (expect flat :to-match "Arsenal 1-0 Hull City"))
-                                                            (expect (get-buffer "*a2a-23-search*") :to-be nil))
+                                                            (expect (get-buffer "*a2a-23-search*") :to-be nil)
+
+                                                            ;; 2. Legitimately toolless prose subagent (gptel-use-tools nil) completes on plain text via direct-task-submit
+                                                            (let ((prose-info nil)
+                                                                  (prose-sends 0)
+                                                                  (prose-res nil))
+                                                              (with-current-buffer parent-buf
+                                                                (let ((gptel-use-tools nil))
+                                                                  (cl-letf (((symbol-function 'gptel-send)
+                                                                             (lambda ()
+                                                                               (setq prose-sends (1+ prose-sends))
+                                                                               (setq-local gptel-use-tools nil)
+                                                                               (let ((dry-fsm (gptel-request nil
+                                                                                                :dry-run t
+                                                                                                :stream nil
+                                                                                                :transforms gptel-prompt-transform-functions)))
+                                                                                 (setq prose-info (gptel-fsm-info dry-fsm)))
+                                                                               (let ((beg (point-max)))
+                                                                                 (goto-char beg)
+                                                                                 (insert "Direct prose answer: 42.\n")
+                                                                                 (put-text-property beg (point) 'gptel 'response)
+                                                                                 (run-hook-with-args 'gptel-post-response-functions beg (point-max))))))
+                                                                    (macher-agent-delegate-tasks
+                                                                     (vector (list :buffer_name "*a2a-23-prose*"
+                                                                                   :instructions "Reply in plain prose."))
+                                                                     (lambda (res) (setq prose-res res))
+                                                                     parent-ctx))))
+                                                              (macher-agent-test-wait-until
+                                                               (lambda ()
+                                                                 (and prose-res
+                                                                      (null (get-buffer "*a2a-23-prose*"))))
+                                                               5.0)
+                                                              (expect prose-sends :to-equal 1)
+                                                              (expect (plist-get prose-info :system) :not :to-match "submit_task_result")
+                                                              (expect (if (stringp prose-res)
+                                                                          prose-res
+                                                                        (string-join (append prose-res nil) "\n"))
+                                                                      :to-match "Direct prose answer: 42")
+                                                              (expect (get-buffer "*a2a-23-prose*") :to-be nil)))
                                                         (setq macher-agent-global-skills-alist saved-global-skills)
                                                         (setq macher-agent-skill-directories saved-skill-dirs)
+                                                        (setq macher-agent-server-tools-registry saved-server-reg)
                                                         (set-default 'gptel--known-presets orig-known-presets)
                                                         (set-default 'gptel--known-tools orig-known-tools)
                                                         (set-default 'gptel-directives orig-directives)
                                                         (cl-remprop 'google-search 'macher-agent-preset-meta)
                                                         (when (get-buffer "*a2a-23-search*")
                                                           (kill-buffer "*a2a-23-search*"))
+                                                        (when (get-buffer "*a2a-23-prose*")
+                                                          (kill-buffer "*a2a-23-prose*"))
                                                         (when (and ext-skills-dir (file-directory-p ext-skills-dir))
                                                           (ignore-errors (delete-directory ext-skills-dir t)))))))
 

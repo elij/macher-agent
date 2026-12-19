@@ -3,7 +3,7 @@
 ;;; Commentary:
 ;; Standalone Buttercup specs for `macher-agent-sandbox':
 ;; - SKL-42 workspace `ptc-function' override isolation
-;; - `:ptc-primitives' preset composition, `:exclusive' / `:disable-local-tools' clearing,
+;; - `:ptc-primitives' preset composition, `:exclusive' clearing,
 ;;   `macher-agent-apply-payload-hook', `macher-agent-preset-cleared-hook',
 ;;   and `use_skill' baseline capture/restore
 ;; - Pure `gptel-tool' loading & execution of `ptc_execution.el' and 5 orchestration tools
@@ -100,10 +100,10 @@
           (cl-remprop 'macher-agent-ws-pure-override-tool 'ptc-function)))))
 
   ;; --------------------------------------------------------------------------
-  ;; Preset composition, exclusive/disable-local-tools clearing, apply-payload,
+  ;; Preset composition, exclusive clearing, apply-payload,
   ;; preset-cleared, and use_skill baseline capture/restore
   ;; --------------------------------------------------------------------------
-  (it "SBX-LIFE-01: composes :ptc-primitives, clears on :exclusive/:disable-local-tools, and preserves baseline across use_skill"
+  (it "SBX-LIFE-01: composes :ptc-primitives, clears on :exclusive, and preserves baseline across use_skill"
     (macher-agent-test-with-git-workspace (root ctx owner-buf)
       (with-current-buffer owner-buf
         (unwind-protect
@@ -118,10 +118,6 @@
                 :system "Exclusive Plain Skill"
                 :tools '("read_tool_schema"))
               (macher-agent-set-preset-meta 'sbx-plain-excl :exclusive t)
-              (gptel-make-preset 'sbx-toolless
-                :description "Toolless Skill"
-                :system "Toolless Skill")
-              (macher-agent-set-preset-meta 'sbx-toolless :disable-local-tools t)
 
               ;; 1. Applying PTC skill injects valid ptc_execution tool and populates buffer/ctx primitives via hook
               (let ((payload (macher-agent-apply-preset '(sbx-ptc-skill))))
@@ -135,7 +131,7 @@
                 (expect (plist-get (macher-agent-sandbox-get-state ctx) :ptc-primitives)
                         :to-equal '(spawn_subagent)))
 
-              ;; 2. Exclusive preset clears :ptc-primitives and omits ptc_execution
+              ;; 2. Exclusive preset clears :ptc-primitives, omits ptc_execution, and clears buffer/ctx via apply-payload hook
               (let ((excl-payload (macher-agent-compose-payload
                                    (list :tools gptel-tools
                                          :ptc-primitives '(spawn_subagent))
@@ -145,22 +141,19 @@
                                    (equal (macher-agent-canonical-tool-name tl) "ptc_execution"))
                                  (plist-get excl-payload :tools))
                         :to-be nil))
-
-              ;; 3. :disable-local-tools clears :ptc-primitives and :tools locally via apply-payload hook
-              (let ((tl-payload (macher-agent-apply-preset '(sbx-toolless))))
-                (expect (plist-get tl-payload :ptc-primitives) :to-be nil)
-                (expect (plist-get tl-payload :tools) :to-be nil)
+              (let ((applied-excl (macher-agent-apply-preset '(sbx-plain-excl))))
+                (expect (plist-get applied-excl :ptc-primitives) :to-be nil)
                 (expect macher-agent-sandbox-active-ptc-primitives :to-be nil)
                 (expect (plist-get (macher-agent-sandbox-get-state ctx) :ptc-primitives) :to-be nil))
 
-              ;; 4. Re-apply PTC skill, then fire macher-agent-preset-cleared-hook -> clears both buffer & ctx
+              ;; 3. Re-apply PTC skill, then fire macher-agent-preset-cleared-hook -> clears both buffer & ctx
               (macher-agent-apply-preset '(sbx-ptc-skill))
               (expect macher-agent-sandbox-active-ptc-primitives :to-equal '(spawn_subagent))
               (run-hook-with-args 'macher-agent-preset-cleared-hook owner-buf ctx)
               (expect macher-agent-sandbox-active-ptc-primitives :to-be nil)
               (expect (plist-get (macher-agent-sandbox-get-state ctx) :ptc-primitives) :to-be nil)
 
-              ;; 5. use_skill baseline capture & restore preserves buffer-local PTC primitives even when macher-agent-presets is nil
+              ;; 4. use_skill baseline capture & restore preserves buffer-local PTC primitives even when macher-agent-presets is nil
               (setq-local macher-agent-presets nil)
               (setq-local macher-agent-sandbox-active-ptc-primitives '(custom_baseline_prim))
               (let* ((use-skill-tool (macher-agent-resolve-tool "use_skill" nil nil ctx))
@@ -177,7 +170,7 @@
                     (expect restore-out :to-match "Restored original presets")
                     (expect macher-agent-sandbox-active-ptc-primitives :to-equal '(custom_baseline_prim)))))
 
-              ;; 6. Transmission respects :exclusive t on active gptel preset via macher-agent-current-gptel-preset
+              ;; 5. Transmission respects :exclusive t on active gptel preset via macher-agent-current-gptel-preset
               (macher-agent-apply-preset '(sbx-plain-excl))
               (expect (macher-agent-current-gptel-preset owner-buf) :to-equal 'sbx-plain-excl)
               (setq-local macher-agent-sandbox-active-ptc-primitives '(spawn_subagent))
@@ -189,7 +182,7 @@
                 (expect (plist-get (plist-get (macher-agent-transmission-state-plugins out-state) :sandbox)
                                    :ptc-primitives)
                         :to-be nil)))
-          (dolist (sym '(sbx-ptc-skill sbx-plain-excl sbx-toolless))
+          (dolist (sym '(sbx-ptc-skill sbx-plain-excl))
             (cl-remprop sym 'macher-agent-preset-meta))))))
 
   ;; --------------------------------------------------------------------------
@@ -270,7 +263,7 @@
                   (cl-letf (((symbol-function 'macher-agent-get-active-fsm) (lambda () fsm)))
                     (with-temp-buffer
                       (setq-local macher-agent-persistent-context shared-ctx)
-                      (macher-agent-apply-payload-locally (list :disable-local-tools t))
+                      (macher-agent-apply-payload-locally (list :ptc-primitives nil))
                       (macher-agent-apply-payload-locally (list :ptc-primitives '(transient_only))))))
                 (expect (plist-get (macher-agent-sandbox-get-state shared-ctx (buffer-name sib-a))
                                    :ptc-primitives)
@@ -320,10 +313,10 @@
                 :parents '(sbx-tx-parent)
                 :system "Redirected PTC")
               (macher-agent-set-preset-meta 'sbx-tx-redir :ptc-primitives '(wait_for_message))
-              (gptel-make-preset 'sbx-tx-toolless
-                :description "Active toolless preset"
-                :system "Toolless")
-              (macher-agent-set-preset-meta 'sbx-tx-toolless :disable-local-tools t)
+              (gptel-make-preset 'sbx-tx-excl-plain
+                :description "Active exclusive preset without PTC"
+                :system "Exclusive plain")
+              (macher-agent-set-preset-meta 'sbx-tx-excl-plain :exclusive t)
 
               ;; 1. Active gptel preset :ptc-primitives extracted when :skills and :known-presets are nil
               (macher-agent-apply-preset '(sbx-tx-parent))
@@ -341,8 +334,8 @@
                                    :ptc-primitives)
                         :to-equal '(spawn_subagent)))
 
-              ;; 2. Active gptel preset with :disable-local-tools clears stale buf/ctx prims
-              (macher-agent-apply-preset '(sbx-tx-toolless))
+              ;; 2. Active gptel preset with :exclusive t clears stale buf/ctx prims
+              (macher-agent-apply-preset '(sbx-tx-excl-plain))
               (setq-local macher-agent-sandbox-active-ptc-primitives '(spawn_subagent))
               (let* ((tx-state (make-macher-agent-transmission-state
                                 :target-buffer owner-buf
@@ -427,7 +420,7 @@
                      (doc (macher-agent-sandbox--format-tool-lisp-docstring del-tool)))
                 (expect doc :to-match "(list string)")
                 (expect doc :to-match "(list \"\")")))
-          (dolist (sym '(sbx-tx-parent sbx-tx-child sbx-tx-excl-child sbx-tx-redir sbx-tx-toolless))
+          (dolist (sym '(sbx-tx-parent sbx-tx-child sbx-tx-excl-child sbx-tx-redir sbx-tx-excl-plain))
             (cl-remprop sym 'macher-agent-preset-meta))))))
 
   ;; --------------------------------------------------------------------------
@@ -815,6 +808,83 @@
               (expect pushed :to-be nil)))
         (when (buffer-live-p owner-buf) (kill-buffer owner-buf))
         (when (file-directory-p tmp-ws) (delete-directory tmp-ws t)))))
+
+  ;; --------------------------------------------------------------------------
+  ;; Path B server-tool shims (:category "server") in PTC & PTC-only mode
+  ;; --------------------------------------------------------------------------
+  (it "SBX-SRV-01: exposes and executes :category \"server\" async shims seamlessly in PTC and ptc-only mode"
+    (macher-agent-test-with-git-workspace (_root ctx owner-buf)
+      (let* ((seen-calls nil)
+             (server-shim
+              (gptel-make-tool
+               :name "mock_search_web"
+               :description "Stateless server-tool web search shim."
+               :category "server"
+               :include nil
+               :async t
+               :args '((:name "query" :type "string"
+                        :description "Search query string.")
+                       (:name "urls" :type "array"
+                        :items (:type "string")
+                        :optional t
+                        :description "Optional URLs to ground against."))
+               :function (lambda (callback query &optional urls)
+                           (push (list query urls) seen-calls)
+                           (funcall callback
+                                    (format "GROUNDED:%s:%s"
+                                            query
+                                            (if (vectorp urls)
+                                                (mapconcat #'identity urls ",")
+                                              "none"))))))
+             (local-tool (macher-agent-resolve-tool "read_tool_schema" nil nil ctx)))
+        (with-current-buffer owner-buf
+          ;; 1. Non-PTC-only fallback treats :category "server" as callable (unlike "meta")
+          (let ((macher-agent-sandbox-ptc-only nil)
+                (macher-agent-sandbox-active-ptc-primitives nil)
+                (gptel-tools (list server-shim)))
+            (expect (macher-agent-sandbox--ptc-primitive-p 'mock-search-web) :to-be t)
+            (expect (macher-agent-sandbox--ptc-primitive-p 'mock_search_web) :to-be t))
+
+          ;; 2. PTC-only transmission converts server shim + local tool into ptc_execution + PTC allow-list
+          (let* ((macher-agent-sandbox-ptc-only t)
+                 (tx-state (make-macher-agent-transmission-state
+                            :target-buffer owner-buf
+                            :context ctx
+                            :tools (list local-tool server-shim)))
+                 (out-state (macher-agent-sandbox-apply-ptc-only-to-transmission tx-state))
+                 (tx-tools (macher-agent-transmission-state-tools out-state))
+                 (sb (plist-get (macher-agent-transmission-state-plugins out-state) :sandbox))
+                 (prims (plist-get sb :ptc-primitives))
+                 (ptc-tools (plist-get sb :ptc-tools))
+                 (directives (string-join (macher-agent-transmission-state-directives out-state) "\n")))
+            (expect (length tx-tools) :to-equal 1)
+            (expect (macher-agent-canonical-tool-name (car tx-tools)) :to-equal "ptc_execution")
+            (expect (member "mock_search_web" prims) :to-be-truthy)
+            (expect (member "read_tool_schema" prims) :to-be-truthy)
+            (expect (memq server-shim ptc-tools) :to-be-truthy)
+            (expect directives :to-match "mock-search-web")
+
+            ;; 3. Inside ptc_execution (PTC-only), list-ptc-tools, describe-ptc-tool, and async shim dispatch work
+            (let ((out nil) (err nil))
+              (macher-agent-sandbox-execute-ptc-script
+               "(let* ((listed (list-ptc-tools \"mock-search\"))
+                       (desc (describe-ptc-tool \"mock-search-web\"))
+                       (r1 (mock-search-web \"emacs 30\"))
+                       (r2 (mock-search-web \"release notes\" '(\"https://a.example\" \"https://b.example\"))))
+                  (list :listed listed :desc desc :r1 r1 :r2 r2))"
+               ctx owner-buf
+               (lambda (v) (setq out v))
+               (lambda (e) (setq err e))
+               prims ptc-tools)
+              (expect err :to-be nil)
+              (expect (plist-get out :listed) :to-match "mock-search-web")
+              (expect (plist-get out :desc) :to-match "mock-search-web")
+              (expect (plist-get out :desc) :to-match "urls")
+              (expect (plist-get out :r1) :to-equal "GROUNDED:emacs 30:none")
+              (expect (plist-get out :r2)
+                      :to-equal "GROUNDED:release notes:https://a.example,https://b.example")
+              (expect (length seen-calls) :to-equal 2)
+              (expect (cadr (car seen-calls)) :to-equal ["https://a.example" "https://b.example"])))))))
 )
 
 (provide 'test-sandbox)

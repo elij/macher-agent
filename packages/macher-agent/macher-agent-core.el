@@ -164,6 +164,10 @@ SHARED-STATE, PAYLOAD, and METADATA."
 (defvar macher-agent-direct-task-submit-function nil
   "Function called with (BUF ANSWER TASK-ID CTX) for toolless sub-agents.")
 
+(defvar macher-agent-resolve-server-tool-function nil
+  "Function called with `(NAME &optional BACKEND MODEL REGISTRY)'.
+Resolves or constructs a Path B server-side `gptel-tool' shim for NAME.")
+
 (defvar macher-agent-workspace-read-file-function nil
   "Function called with (CONTEXT PATH &optional ONLY-STAGED) to read a file.")
 
@@ -270,6 +274,9 @@ Expected plist keys include `:line', `:offset', `:dedup-line',
 
 (defvar macher-agent-tools-registry (make-hash-table :test 'equal)
   "Store global hash table for all loaded agent tools.")
+
+(defvar macher-agent-server-tools-registry (make-hash-table :test 'equal)
+  "Global registry mapping server-tool names to Path B `gptel-tool' shims.")
 
 (defvar macher-agent-global-skills-alist nil
   "Store global association list for all loaded agent skills metadata.")
@@ -419,16 +426,12 @@ When nil or non-positive, no timeout timer is armed."
 (defvar-local macher-agent-turn-submission-delivered nil
   "When non-nil, a submission delivery completed during the current turn.")
 
-(defvar-local macher-agent-disable-local-tools nil
-  "Non-nil when active skill disables local tool declarations in current buffer.")
-
 (defvar-local macher-agent-preset-request-params nil
   "Last `gptel--request-params' value installed locally by a skill or preset.")
 
 (put 'macher-agent-unit 'permanent-local t)
 (put 'macher-agent-is-workspace 'permanent-local t)
 (put 'macher-agent-active-fsm 'permanent-local t)
-(put 'macher-agent-disable-local-tools 'permanent-local t)
 (put 'macher-agent-preset-request-params 'permanent-local t)
 (put 'macher-agent-current-task-id 'permanent-local t)
 (put 'macher-agent-task-result 'permanent-local t)

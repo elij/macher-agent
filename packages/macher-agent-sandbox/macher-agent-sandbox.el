@@ -1,8 +1,8 @@
 ;;; macher-agent-sandbox.el --- Sandboxed PTC evaluator for Macher Agent -*- lexical-binding: t; -*-
 
 ;; Author: Elijah Charles
-;; Version: 0.8.3.71
-;; Package-Requires: ((emacs "30.1") (gptel "0.9.9.6") (macher-agent "0.8.3.69"))
+;; Version: 0.8.3.72
+;; Package-Requires: ((emacs "30.1") (gptel "0.9.9.6") (macher-agent "0.8.3.70"))
 ;; Keywords: convenience, gptel, llm
 ;; URL: https://github.com/elij/macher-agent
 ;; SPDX-License-Identifier: GPL-3.0-or-later
@@ -1465,44 +1465,39 @@ Return a valid `gptel-tool' satisfying `macher-agent-tool-valid-p', or nil."
 (defun macher-agent-sandbox--inject-preset-ptc-tool (state)
   "Extract PTC primitives from STATE presets and inject `ptc_execution'."
   (cl-check-type state list)
-  (if (plist-get state :disable-local-tools)
-      (progn
-        (setq state (plist-put state :ptc-primitives nil))
-        (setq state (plist-put state :tools nil))
-        state)
-    (dolist (item (plist-get state :resolved-items))
-      (pcase item
-        ((or `(preset ,_sym ,spec)
-             `(exclusive-reset ,_sym ,spec))
-         (when (plist-get spec :exclusive)
-           (setq state (plist-put state :ptc-primitives nil)))
-         (when-let* ((ptc-spec (plist-get spec :ptc-primitives)))
-           (let ((current-ptc (plist-get state :ptc-primitives))
-                 (ptc-list (cond
-                            ((vectorp ptc-spec) (append ptc-spec nil))
-                            ((listp ptc-spec) ptc-spec)
-                            (t (list ptc-spec)))))
-             (setq state (plist-put state :ptc-primitives
-                                    (cl-delete-duplicates (append current-ptc ptc-list)
-                                                          :test #'equal))))))))
-    (let* ((state-prims (plist-get state :ptc-primitives))
-           (active-prims (if (plist-member state :ptc-primitives)
-                             state-prims
-                           (bound-and-true-p macher-agent-sandbox-active-ptc-primitives)))
-           (ctx (or (let ((c (plist-get state :context)))
-                      (when (macher-agent-valid-context-p c) c))
-                    (macher-agent-resolve-context (current-buffer)))))
-      (when active-prims
-        (let* ((tools (plist-get state :tools))
-               (already-present (cl-some (lambda (tl)
-                                           (let ((name (macher-agent-canonical-tool-name tl)))
-                                             (and name (member name '("ptc_execution" "ptc-execution")))))
-                                         tools))
-               (ptc-tool (unless already-present
-                           (macher-agent-sandbox--resolve-ptc-execution-tool ctx))))
-          (when (and (not already-present) (macher-agent-tool-valid-p ptc-tool))
-            (setq state (plist-put state :tools (append tools (list ptc-tool)))))))
-      state)))
+  (dolist (item (plist-get state :resolved-items))
+    (pcase item
+      ((or `(preset ,_sym ,spec)
+           `(exclusive-reset ,_sym ,spec))
+       (when (plist-get spec :exclusive)
+         (setq state (plist-put state :ptc-primitives nil)))
+       (when-let* ((ptc-spec (plist-get spec :ptc-primitives)))
+         (let ((current-ptc (plist-get state :ptc-primitives))
+               (ptc-list (cond
+                          ((vectorp ptc-spec) (append ptc-spec nil))
+                          ((listp ptc-spec) ptc-spec)
+                          (t (list ptc-spec)))))
+           (setq state (plist-put state :ptc-primitives
+                                  (cl-delete-duplicates (append current-ptc ptc-list)
+                                                        :test #'equal))))))))
+  (let* ((state-prims (plist-get state :ptc-primitives))
+         (active-prims (if (plist-member state :ptc-primitives)
+                           state-prims
+                         (bound-and-true-p macher-agent-sandbox-active-ptc-primitives)))
+         (ctx (or (let ((c (plist-get state :context)))
+                    (when (macher-agent-valid-context-p c) c))
+                  (macher-agent-resolve-context (current-buffer)))))
+    (when active-prims
+      (let* ((tools (plist-get state :tools))
+             (already-present (cl-some (lambda (tl)
+                                         (let ((name (macher-agent-canonical-tool-name tl)))
+                                           (and name (member name '("ptc_execution" "ptc-execution")))))
+                                       tools))
+             (ptc-tool (unless already-present
+                         (macher-agent-sandbox--resolve-ptc-execution-tool ctx))))
+        (when (and (not already-present) (macher-agent-tool-valid-p ptc-tool))
+          (setq state (plist-put state :tools (append tools (list ptc-tool)))))))
+    state))
 
 ;;; Programmatic Tool Calling (PTC) Prompt Generation
 
@@ -1907,10 +1902,10 @@ Optional TOOL-NAMES lists the canonical tool names enabled for this turn."
      vfs-hint
      "Tool functions take positional arguments in schema order (never `:keyword` arguments); call `(describe-ptc-tool \"fn\")` before calling unfamiliar tools.\n"
      "Full parameter schemas are omitted from this prompt. Use `ptc_execution` to inspect them:\n"
-     "- `(list-ptc-tools)` returns all enabled tool function names and short descriptions.\n"
+     "- `(list-ptc-tools)` returns a formatted string listing all enabled tool function names and short descriptions (not a Lisp list; do not pass it to `member`).\n"
      "The list of tools can change between turns.\n"
      "- `(describe-ptc-tool \"function-name\")` or `(describe-ptc-tool '(\"fn1\" \"fn2\"))` "
-     "returns exact parameter signatures, types, and calling rules.\n\n"
+     "returns exact parameter signatures, types, and calling rules as a formatted string.\n\n"
      "Write valid Emacs Lisp inside `ptc_execution`. Use `let*` to sequence calls, "
      "pass vectors `(vector ...)` for array parameters, and construct object plists with "
      "`(list :key \"value\")` or `'(:key \"value\")` (never unquoted `(:key \"value\")`). "
@@ -2864,15 +2859,10 @@ TARGET-BUF, and KNOWN without passing `strict-known' when KNOWN is nil."
                       buf-prims nil
                       ctx-prims nil
                       skill-prims nil))
-              (if (plist-get spec :disable-local-tools)
-                  (setq tx-prims nil
-                        buf-prims nil
-                        ctx-prims nil
-                        skill-prims nil)
-                (when-let* ((p (plist-get spec :ptc-primitives)))
-                  (setq skill-prims
-                        (append skill-prims
-                                (macher-agent-sandbox--normalize-ptc-list p)))))))))
+              (when-let* ((p (plist-get spec :ptc-primitives)))
+                (setq skill-prims
+                      (append skill-prims
+                              (macher-agent-sandbox--normalize-ptc-list p))))))))
     (if skills
         (funcall apply-specs
                  (macher-agent-sandbox--flatten-skill-specs skills ctx target-buf known))
@@ -2930,42 +2920,31 @@ When PTC-TOOLS-SET is non-nil, also update `:ptc-tools' on FSM info."
   (cl-check-type state macher-agent-transmission-state)
   (if (macher-agent-sandbox-ptc-only-p)
       state
-    (let ((target-buf (macher-agent-transmission-state-target-buffer state)))
-      (if (macher-agent-transmission-state-disable-local-tools state)
-          (progn
-            (let* ((tx-plugins (copy-sequence (macher-agent-transmission-state-plugins state)))
-                   (sb (when (macher-agent-plist-p tx-plugins)
-                         (plist-get tx-plugins :sandbox))))
-              (when (and (macher-agent-plist-p sb) (plist-member sb :ptc-primitives))
-                (setf (macher-agent-transmission-state-plugins state)
-                      (plist-put tx-plugins :sandbox
-                                 (plist-put (copy-sequence sb) :ptc-primitives nil)))))
-            (setf (macher-agent-transmission-state-tools state) nil)
-            (macher-agent-sandbox--sync-fsm-ptc-primitives target-buf nil nil t))
-        (let ((prims (macher-agent-sandbox--resolve-transmission-prims state))
-              (ctx (or (macher-agent-transmission-state-context state)
-                       (macher-agent-resolve-context target-buf))))
-          (let ((tx-plugins (copy-sequence (macher-agent-transmission-state-plugins state))))
-            (setf (macher-agent-transmission-state-plugins state)
-                  (plist-put tx-plugins :sandbox (list :ptc-primitives prims :ptc-tools nil))))
-          (macher-agent-sandbox--sync-fsm-ptc-primitives target-buf prims nil t)
-          (when prims
-            (let* ((tools (macher-agent-transmission-state-tools state))
-                   (already-present (cl-some (lambda (tl)
-                                               (let ((name (macher-agent-canonical-tool-name tl)))
-                                                 (and name (member name '("ptc_execution" "ptc-execution")))))
-                                             tools))
-                   (ptc-tool (unless already-present
-                               (macher-agent-sandbox--resolve-ptc-execution-tool ctx))))
-              (when (and (not already-present) (macher-agent-tool-valid-p ptc-tool))
-                (setq tools (append tools (list ptc-tool)))
-                (setf (macher-agent-transmission-state-tools state) tools))
-              (let* ((bypass-p (and (bufferp target-buf) (buffer-live-p target-buf)
-                                    (buffer-local-value 'macher-agent-sandbox-bypass target-buf)))
-                     (compiled-ptc-block (macher-agent-sandbox--inject-ptc-prompt "" prims tools bypass-p)))
-                (unless (string-empty-p compiled-ptc-block)
-                  (push (string-trim compiled-ptc-block)
-                        (macher-agent-transmission-state-directives state))))))))
+    (let* ((target-buf (macher-agent-transmission-state-target-buffer state))
+           (prims (macher-agent-sandbox--resolve-transmission-prims state))
+           (ctx (or (macher-agent-transmission-state-context state)
+                    (macher-agent-resolve-context target-buf))))
+      (let ((tx-plugins (copy-sequence (macher-agent-transmission-state-plugins state))))
+        (setf (macher-agent-transmission-state-plugins state)
+              (plist-put tx-plugins :sandbox (list :ptc-primitives prims :ptc-tools nil))))
+      (macher-agent-sandbox--sync-fsm-ptc-primitives target-buf prims nil t)
+      (when prims
+        (let* ((tools (macher-agent-transmission-state-tools state))
+               (already-present (cl-some (lambda (tl)
+                                           (let ((name (macher-agent-canonical-tool-name tl)))
+                                             (and name (member name '("ptc_execution" "ptc-execution")))))
+                                         tools))
+               (ptc-tool (unless already-present
+                           (macher-agent-sandbox--resolve-ptc-execution-tool ctx))))
+          (when (and (not already-present) (macher-agent-tool-valid-p ptc-tool))
+            (setq tools (append tools (list ptc-tool)))
+            (setf (macher-agent-transmission-state-tools state) tools))
+          (let* ((bypass-p (and (bufferp target-buf) (buffer-live-p target-buf)
+                                (buffer-local-value 'macher-agent-sandbox-bypass target-buf)))
+                 (compiled-ptc-block (macher-agent-sandbox--inject-ptc-prompt "" prims tools bypass-p)))
+            (unless (string-empty-p compiled-ptc-block)
+              (push (string-trim compiled-ptc-block)
+                    (macher-agent-transmission-state-directives state))))))
       state)))
 
 (defun macher-agent-sandbox-apply-ptc-only-to-transmission (state)
@@ -2976,65 +2955,58 @@ All enabled tools in STATE become allow-listed PTC functions while only
   (when (macher-agent-sandbox-ptc-only-p)
     (let* ((target-buf (macher-agent-transmission-state-target-buffer state))
            (ctx (or (macher-agent-transmission-state-context state)
-                    (macher-agent-resolve-context target-buf))))
-      (if (macher-agent-transmission-state-disable-local-tools state)
+                    (macher-agent-resolve-context target-buf)))
+           (tools (macher-agent-transmission-state-tools state))
+           (existing-ptc (cl-find-if
+                          (lambda (tl)
+                            (let ((nm (macher-agent-canonical-tool-name tl)))
+                              (and nm (member nm '("ptc_execution" "ptc-execution")))))
+                          tools))
+           (allowed-tools
+            (cl-loop for tl in tools
+                     for resolved = (if (macher-agent-tool-valid-p tl)
+                                        tl
+                                      (when-let* ((nm (macher-agent-canonical-tool-name tl)))
+                                        (macher-agent-resolve-tool nm nil nil ctx)))
+                     for nm = (when (macher-agent-tool-valid-p resolved)
+                                (macher-agent-canonical-tool-name resolved))
+                     when (and nm (not (member nm '("ptc_execution" "ptc-execution"))))
+                     collect resolved))
+           (allowed-names
+            (delete-dups
+             (delq nil (mapcar #'macher-agent-canonical-tool-name allowed-tools))))
+           (ptc-tool (or (when (macher-agent-tool-valid-p existing-ptc) existing-ptc)
+                         (when tools
+                           (macher-agent-sandbox--resolve-ptc-execution-tool ctx)))))
+      (if (not (and tools (macher-agent-tool-valid-p ptc-tool)))
           (progn
             (let ((tx-plugins (copy-sequence (macher-agent-transmission-state-plugins state))))
               (setf (macher-agent-transmission-state-plugins state)
                     (plist-put tx-plugins :sandbox (list :ptc-primitives nil :ptc-tools nil :ptc-only t))))
-            (setf (macher-agent-transmission-state-tools state) nil)
             (macher-agent-sandbox--sync-fsm-ptc-primitives target-buf nil nil t))
-        (let* ((tools (macher-agent-transmission-state-tools state))
-               (existing-ptc (cl-find-if
-                              (lambda (tl)
-                                (let ((nm (macher-agent-canonical-tool-name tl)))
-                                  (and nm (member nm '("ptc_execution" "ptc-execution")))))
-                              tools))
-               (allowed-tools
-                (cl-loop for tl in tools
-                         for resolved = (if (macher-agent-tool-valid-p tl)
-                                            tl
-                                          (when-let* ((nm (macher-agent-canonical-tool-name tl)))
-                                            (macher-agent-resolve-tool nm nil nil ctx)))
-                         for nm = (when (macher-agent-tool-valid-p resolved)
-                                    (macher-agent-canonical-tool-name resolved))
-                         when (and nm (not (member nm '("ptc_execution" "ptc-execution"))))
-                         collect resolved))
-               (allowed-names
-                (delete-dups
-                 (delq nil (mapcar #'macher-agent-canonical-tool-name allowed-tools))))
-               (ptc-tool (or (when (macher-agent-tool-valid-p existing-ptc) existing-ptc)
-                             (when tools
-                               (macher-agent-sandbox--resolve-ptc-execution-tool ctx)))))
-          (if (not (and tools (macher-agent-tool-valid-p ptc-tool)))
-              (progn
-                (let ((tx-plugins (copy-sequence (macher-agent-transmission-state-plugins state))))
-                  (setf (macher-agent-transmission-state-plugins state)
-                        (plist-put tx-plugins :sandbox (list :ptc-primitives nil :ptc-tools nil :ptc-only t))))
-                (macher-agent-sandbox--sync-fsm-ptc-primitives target-buf nil nil t))
-            (setf (macher-agent-transmission-state-tools state) (list ptc-tool))
-            (let ((tx-plugins (copy-sequence (macher-agent-transmission-state-plugins state))))
-              (setf (macher-agent-transmission-state-plugins state)
-                    (plist-put tx-plugins :sandbox
-                               (list :ptc-primitives allowed-names
-                                     :ptc-tools allowed-tools
-                                     :ptc-only t))))
-            (macher-agent-sandbox--sync-fsm-ptc-primitives target-buf allowed-names allowed-tools t)
-            (when (and (bufferp target-buf) (buffer-live-p target-buf)
-                       (not (macher-agent-sandbox--transient-prompt-buffer-p target-buf ctx)))
-              (with-current-buffer target-buf
-                (setq-local macher-agent-sandbox-active-ptc-primitives allowed-names)
-                (setq-local macher-agent-sandbox-active-ptc-tools allowed-tools))
-              (when (macher-agent-valid-context-p ctx)
-                (let* ((bname (buffer-name target-buf))
-                       (sb (copy-sequence (macher-agent-sandbox-get-state ctx bname))))
-                  (setq sb (plist-put sb :ptc-primitives allowed-names))
-                  (setq sb (plist-put sb :ptc-tools allowed-tools))
-                  (macher-agent-sandbox-set-state ctx sb bname))))
-            (let ((bypass-p (and (bufferp target-buf) (buffer-live-p target-buf)
-                                 (buffer-local-value 'macher-agent-sandbox-bypass target-buf))))
-              (push (macher-agent-sandbox--inject-ptc-only-prompt bypass-p allowed-names)
-                    (macher-agent-transmission-state-directives state))))))))
+        (setf (macher-agent-transmission-state-tools state) (list ptc-tool))
+        (let ((tx-plugins (copy-sequence (macher-agent-transmission-state-plugins state))))
+          (setf (macher-agent-transmission-state-plugins state)
+                (plist-put tx-plugins :sandbox
+                           (list :ptc-primitives allowed-names
+                                 :ptc-tools allowed-tools
+                                 :ptc-only t))))
+        (macher-agent-sandbox--sync-fsm-ptc-primitives target-buf allowed-names allowed-tools t)
+        (when (and (bufferp target-buf) (buffer-live-p target-buf)
+                   (not (macher-agent-sandbox--transient-prompt-buffer-p target-buf ctx)))
+          (with-current-buffer target-buf
+            (setq-local macher-agent-sandbox-active-ptc-primitives allowed-names)
+            (setq-local macher-agent-sandbox-active-ptc-tools allowed-tools))
+          (when (macher-agent-valid-context-p ctx)
+            (let* ((bname (buffer-name target-buf))
+                   (sb (copy-sequence (macher-agent-sandbox-get-state ctx bname))))
+              (setq sb (plist-put sb :ptc-primitives allowed-names))
+              (setq sb (plist-put sb :ptc-tools allowed-tools))
+              (macher-agent-sandbox-set-state ctx sb bname))))
+        (let ((bypass-p (and (bufferp target-buf) (buffer-live-p target-buf)
+                             (buffer-local-value 'macher-agent-sandbox-bypass target-buf))))
+          (push (macher-agent-sandbox--inject-ptc-only-prompt bypass-p allowed-names)
+                (macher-agent-transmission-state-directives state))))))
   state)
 
 ;;;###autoload
@@ -3577,18 +3549,12 @@ filtering, and result formatting."
            (ctx (macher-agent-resolve-context cur-buf))
            (persist-p (and (macher-agent-valid-context-p ctx)
                            (not (macher-agent-sandbox--transient-prompt-buffer-p cur-buf ctx)))))
-      (cond
-       ((plist-get payload :disable-local-tools)
-        (setq-local macher-agent-sandbox-active-ptc-primitives nil)
-        (when persist-p
-          (let ((sb (copy-sequence (macher-agent-sandbox-get-state ctx cur-name))))
-            (macher-agent-sandbox-set-state ctx (plist-put sb :ptc-primitives nil) cur-name))))
-       ((plist-member payload :ptc-primitives)
+      (when (plist-member payload :ptc-primitives)
         (let ((prims (plist-get payload :ptc-primitives)))
           (setq-local macher-agent-sandbox-active-ptc-primitives prims)
           (when persist-p
             (let ((sb (copy-sequence (macher-agent-sandbox-get-state ctx cur-name))))
-              (macher-agent-sandbox-set-state ctx (plist-put sb :ptc-primitives prims) cur-name)))))))))
+              (macher-agent-sandbox-set-state ctx (plist-put sb :ptc-primitives prims) cur-name))))))))
 
 (defun macher-agent-sandbox--on-preset-cleared (buf ctx)
   "Clear buffer-local and CTX cached `:ptc-primitives' after preset reset.

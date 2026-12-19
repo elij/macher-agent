@@ -229,8 +229,7 @@ When SKIP-PEER-SYNC is non-nil, skips baseline sync after a fresh clone."
       (setq-local macher-agent-turn-submission-delivered nil)
       (unless skip-clone
         (kill-local-variable 'gptel--request-params)
-        (setq-local macher-agent-preset-request-params nil)
-        (setq-local macher-agent-disable-local-tools nil))
+        (setq-local macher-agent-preset-request-params nil))
       (if (and (fboundp 'gptel-mode) (not (bound-and-true-p gptel-mode)))
           (macher-agent--configure-subagent-buffer
            buf p-buf (macher-agent-context-project-root parent-ctx))
