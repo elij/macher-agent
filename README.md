@@ -70,7 +70,7 @@ All packages beyond `macher-agent` are optional. See [Installation and Configura
 @swarm Refactor the parser across lexer.rs and ast.rs and verify with cargo test
 ```
 
-Long-running subagents and checks run in the background without blocking Emacs — the header-line shows when a turn is waiting, and the reply streams into your chat automatically when they finish.
+Long-running subagents and checks detach from the LLM turn so the agent can continue parallel work or report progress, resuming automatically once results finish.
 
 2. When a turn finishes with staged workspace edits, the `diff-mode` patch buffer opens automatically — switch into it, review the changes, and apply them to disk (call `M-x macher-agent-vfs-diff-review` only if you closed the diff buffer or want to preview edits mid-turn):
 
