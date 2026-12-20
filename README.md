@@ -72,11 +72,10 @@ All packages beyond `macher-agent` are optional. See [Installation and Configura
 
 Long-running subagents and checks run in the background without blocking Emacs — the header-line shows when a turn is waiting, and the reply streams into your chat automatically when they finish.
 
-2. Review staged workspace edits and apply them to disk from inside the opened diff buffer:
+2. When a turn finishes with staged workspace edits, the `diff-mode` patch buffer opens automatically — switch into it, review the changes, and apply them to disk (call `M-x macher-agent-vfs-diff-review` only if you closed the diff buffer or want to preview edits mid-turn):
 
 ```elisp
-M-x macher-agent-vfs-diff-review
-;; Switch into the opened diff buffer, then:
+;; From inside the opened diff buffer:
 M-x macher-agent-vfs-apply-patch
 ```
 
@@ -119,7 +118,7 @@ You can also wake any chat buffer automatically on schedules or Emacs hooks:
 
 | Command | Purpose |
 | --- | --- |
-| `M-x macher-agent-vfs-diff-review` | Review staged file and buffer diffs |
+| `M-x macher-agent-vfs-diff-review` | Reopen or preview staged file and buffer diffs |
 | `M-x macher-agent-vfs-apply-patch` | Apply the reviewed patch to disk (from inside the diff buffer) |
 | `M-x macher-agent-clear-context` | Discard staged edits and reset to disk |
 | `M-x macher-agent-vfs-add-buffer-to-scope` | Allow agents to read and edit an open Emacs buffer |
