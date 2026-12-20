@@ -1043,36 +1043,62 @@ When IN-WS is non-nil, read and refresh workspace overrides."
       result)))
 
 (defun macher-agent--resolve-backend (backend-spec)
-  "Resolve BACKEND-SPEC to a valid `gptel-backend' struct, or nil."
+  "Resolve BACKEND-SPEC to a valid `gptel-backend' struct, or nil.
+Matches registered `gptel--known-backends' names exactly first, then
+case-insensitively."
   (cond
    ((null backend-spec) nil)
    ((and (fboundp 'gptel-backend-p) (gptel-backend-p backend-spec))
     backend-spec)
-   ((and (stringp backend-spec)
-         (not (string-empty-p (string-trim backend-spec)))
+   ((and (or (stringp backend-spec)
+             (and (symbolp backend-spec) (not (eq backend-spec t))))
          (boundp 'gptel--known-backends))
-    (alist-get (string-trim backend-spec) gptel--known-backends nil nil #'equal))
-   ((and (symbolp backend-spec)
-         (not (eq backend-spec t))
-         (boundp 'gptel--known-backends))
-    (alist-get (symbol-name backend-spec) gptel--known-backends nil nil #'equal))
+    (let ((name (string-trim (if (symbolp backend-spec)
+                                 (symbol-name backend-spec)
+                               backend-spec))))
+      (unless (string-empty-p name)
+        (or (alist-get name gptel--known-backends nil nil #'equal)
+            (cdr (cl-find-if
+                  (lambda (entry)
+                    (and (stringp (car entry))
+                         (string-equal-ignore-case (car entry) name)))
+                  gptel--known-backends))))))
    (t nil)))
+
+(defun macher-agent--resolve-backend-or-model (backend-spec)
+  "Resolve BACKEND-SPEC as a known backend or a misfiled model name.
+Returns `(:backend BACKEND :inferred-model MODEL)' when BACKEND-SPEC
+matches a registered backend (with nil `:inferred-model') or a model
+registered on a known backend, or nil when unresolvable."
+  (when backend-spec
+    (if-let* ((backend (macher-agent--resolve-backend backend-spec)))
+        (list :backend backend :inferred-model nil)
+      (when (or (stringp backend-spec)
+                (and (symbolp backend-spec) (not (eq backend-spec t))))
+        (when-let* ((found (macher-agent-resolve-backend-and-model backend-spec)))
+          (list :backend (car found) :inferred-model (cdr found)))))))
 
 (defun macher-agent-resolve-model-and-backend (cur-backend cur-model new-backend-spec new-model-spec)
   "Resolve `(backend . model)' from buffer and spec parameters.
 Uses CUR-BACKEND and CUR-MODEL as baseline, applying NEW-BACKEND-SPEC
-and NEW-MODEL-SPEC when present."
+and NEW-MODEL-SPEC when present.  If NEW-BACKEND-SPEC names a known
+model instead of a backend, recovers its owning backend and promotes
+the model when NEW-MODEL-SPEC is absent."
   (let* ((resolved-cur-backend (macher-agent--resolve-backend cur-backend))
-         (explicit-backend (macher-agent--resolve-backend new-backend-spec)))
+         (backend-info (macher-agent--resolve-backend-or-model new-backend-spec))
+         (explicit-backend (when (and backend-info (null (plist-get backend-info :inferred-model)))
+                             (plist-get backend-info :backend)))
+         (inferred-model (plist-get backend-info :inferred-model))
+         (effective-model-spec (or new-model-spec inferred-model)))
     (cond
      (explicit-backend
       (let* ((resolved-model
               (cond
-               (new-model-spec
-                (let ((match (macher-agent--find-model-in-backend explicit-backend new-model-spec)))
-                  (if (and match (not (symbolp new-model-spec)))
+               (effective-model-spec
+                (let ((match (macher-agent--find-model-in-backend explicit-backend effective-model-spec)))
+                  (if (and match (not (symbolp effective-model-spec)))
                       (cdr match)
-                    new-model-spec)))
+                    effective-model-spec)))
                ((and (gptel-backend-models explicit-backend)
                      (or (null cur-model)
                          (not (macher-agent--find-model-in-backend explicit-backend cur-model))))
@@ -1080,15 +1106,15 @@ and NEW-MODEL-SPEC when present."
                   (if (consp first-m) (car first-m) first-m)))
                (t cur-model))))
         (cons explicit-backend resolved-model)))
-     (new-model-spec
+     (effective-model-spec
       (let* ((cur-supports (and resolved-cur-backend
-                                (macher-agent--find-model-in-backend resolved-cur-backend new-model-spec)))
+                                (macher-agent--find-model-in-backend resolved-cur-backend effective-model-spec)))
              (found (unless cur-supports
-                      (macher-agent-resolve-backend-and-model new-model-spec)))
+                      (macher-agent-resolve-backend-and-model effective-model-spec)))
              (resolved-backend (or (car found) resolved-cur-backend cur-backend))
-             (resolved-model (if (symbolp new-model-spec)
-                                 new-model-spec
-                               (or (cdr cur-supports) (cdr found) new-model-spec))))
+             (resolved-model (if (symbolp effective-model-spec)
+                                 effective-model-spec
+                               (or (cdr cur-supports) (cdr found) effective-model-spec))))
         (cons resolved-backend resolved-model)))
      (t
       (cons (or resolved-cur-backend cur-backend) cur-model)))))
@@ -1136,22 +1162,27 @@ Also registers resolved tools in `gptel--known-tools'."
           (let ((preset-plist (list :system sys-text)))
             (when-let* ((desc (plist-get spec :description)))
               (setq preset-plist (plist-put preset-plist :description desc)))
-            (when-let* ((mod (plist-get spec :model)))
-              (setq preset-plist (plist-put preset-plist :model mod)))
-            (when-let* ((req-params (plist-get spec :request-params)))
-              (setq preset-plist (plist-put preset-plist :request-params req-params)))
-            (when-let* ((raw-backend (plist-get spec :backend))
-                        (resolved-backend (macher-agent--resolve-backend raw-backend)))
-              (let ((bname (and (fboundp 'gptel-backend-name)
-                                (gptel-backend-name resolved-backend))))
-                (setq preset-plist
-                      (plist-put preset-plist :backend
-                                 (if (and bname
-                                          (boundp 'gptel--known-backends)
-                                          (eq (alist-get bname gptel--known-backends nil nil #'equal)
-                                              resolved-backend))
-                                     bname
-                                   resolved-backend)))))
+            (let* ((explicit-mod (plist-get spec :model))
+                   (raw-backend (plist-get spec :backend))
+                   (backend-info (when raw-backend
+                                   (macher-agent--resolve-backend-or-model raw-backend)))
+                   (resolved-backend (plist-get backend-info :backend))
+                   (effective-mod (or explicit-mod (plist-get backend-info :inferred-model))))
+              (when effective-mod
+                (setq preset-plist (plist-put preset-plist :model effective-mod)))
+              (when-let* ((req-params (plist-get spec :request-params)))
+                (setq preset-plist (plist-put preset-plist :request-params req-params)))
+              (when resolved-backend
+                (let ((bname (and (fboundp 'gptel-backend-name)
+                                  (gptel-backend-name resolved-backend))))
+                  (setq preset-plist
+                        (plist-put preset-plist :backend
+                                   (if (and bname
+                                            (boundp 'gptel--known-backends)
+                                            (eq (alist-get bname gptel--known-backends nil nil #'equal)
+                                                resolved-backend))
+                                       bname
+                                     resolved-backend))))))
             (let ((tool-names
                    (cl-loop for tool in resolved-tools
                             for tname = (cond

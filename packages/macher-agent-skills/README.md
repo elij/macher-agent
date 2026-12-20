@@ -26,8 +26,7 @@ Skills are defined using Markdown files with YAML frontmatter (defining `allowed
 * `ratchet-router/`: Implementation of [Ratchet](https://arxiv.org/abs/2605.22148) for vertical-slice routing and progressive context accumulation.
 * `ratchet-synthesiser/`: Paired metacognitive preset recommender and evolver for `ratchet-router`.
 * `swarm/`: Zero-VFS message-passing swarm coordinator delegating JIT worker skills to `skill-creator` with optional fail-fast escalation.
-* `swarm-verifier/`: Language-agnostic peer verifier composable with domain presets (such as `rust`).
-* `swarm-monitor/`: LLM watchdog backed by `swarm_watch` and `swarm_nudge` tools in `skills/scripts/`.
+* `swarm-verifier/`: Domain-agnostic peer verifier using the 4-verb P2P protocol (`READY`, `DEFECT`, `APPROVED`, `ABORT`), composable with domain presets.
 * `skill-creator/`, `skill-converter/`, `tool-creator/`: Meta-skills for authoring and converting skills and Emacs Lisp tools.
 
 ### Building your own

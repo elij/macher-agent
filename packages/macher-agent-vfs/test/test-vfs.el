@@ -2016,7 +2016,44 @@
         (let ((e2 (car (macher-agent-vfs--layer-lookup-pair parent-ctx "race.el"))))
           (expect (macher-agent-vfs-entry-conflict e2) :to-be t)
           (expect (macher-agent-vfs-entry-curr e2) :to-equal "w2-change\n")
-          (expect (macher-agent-vfs-context-dirty-p parent-ctx) :to-be t))))))
+          (expect (macher-agent-vfs-context-dirty-p parent-ctx) :to-be t)))))
+
+  ;; --------------------------------------------------------------------------
+  ;; VFS-39: Stale secondhand :peer sync never clobbers newer :peer revision
+  ;; --------------------------------------------------------------------------
+  (it "VFS-39: preserves newer :peer revision against stale secondhand :peer and upgrades stale peer cleanly"
+    (macher-agent-test-with-git-workspace (_root parent-ctx _parent-buf '(("shared.rs" . "v0\n")))
+      (let ((w1-ctx (macher-agent-clone-context parent-ctx))
+            (w2-ctx (macher-agent-clone-context parent-ctx))
+            (ver-ctx (macher-agent-clone-context parent-ctx)))
+        ;; 1. Worker1 writes v1 -> syncs to Verifier (:peer) -> Verifier syncs to Worker2 (:peer)
+        (macher-agent-vfs-update-context-file w1-ctx "shared.rs" "v1\n")
+        (macher-agent-vfs-sync-baseline-context w1-ctx ver-ctx)
+        (macher-agent-vfs-sync-baseline-context ver-ctx w2-ctx)
+        (expect (macher-agent-vfs-read-context-file ver-ctx "shared.rs") :to-equal "v1\n")
+        (expect (macher-agent-vfs-read-context-file w2-ctx "shared.rs") :to-equal "v1\n")
+        ;; 2. Worker1 writes v2 -> syncs to Verifier (:peer with higher rev)
+        (macher-agent-vfs-update-context-file w1-ctx "shared.rs" "v2\n")
+        (macher-agent-vfs-sync-baseline-context w1-ctx ver-ctx)
+        (expect (macher-agent-vfs-read-context-file ver-ctx "shared.rs") :to-equal "v2\n")
+        ;; 3. Worker2 (still holding stale secondhand v1 :peer) syncs to Verifier -> must NOT regress Verifier!
+        (macher-agent-vfs-sync-baseline-context w2-ctx ver-ctx)
+        (expect (macher-agent-vfs-read-context-file ver-ctx "shared.rs") :to-equal "v2\n")
+        (expect (macher-agent-vfs-context-dirty-p ver-ctx) :to-be nil)
+        ;; 4. Verifier syncing back to Worker2 MUST upgrade Worker2 from stale v1 to v2
+        (macher-agent-vfs-sync-baseline-context ver-ctx w2-ctx)
+        (expect (macher-agent-vfs-read-context-file w2-ctx "shared.rs") :to-equal "v2\n")
+        (expect (macher-agent-vfs-context-dirty-p w2-ctx) :to-be nil)
+        ;; 5. Same invariant holds for newly-created files (orig = nil)
+        (macher-agent-vfs-update-context-file w1-ctx "brand_new.rs" "new-v1\n")
+        (macher-agent-vfs-sync-baseline-context w1-ctx ver-ctx)
+        (macher-agent-vfs-sync-baseline-context ver-ctx w2-ctx)
+        (macher-agent-vfs-update-context-file w1-ctx "brand_new.rs" "new-v2\n")
+        (macher-agent-vfs-sync-baseline-context w1-ctx ver-ctx)
+        (macher-agent-vfs-sync-baseline-context w2-ctx ver-ctx)
+        (expect (macher-agent-vfs-read-context-file ver-ctx "brand_new.rs") :to-equal "new-v2\n")
+        (macher-agent-vfs-sync-baseline-context ver-ctx w2-ctx)
+        (expect (macher-agent-vfs-read-context-file w2-ctx "brand_new.rs") :to-equal "new-v2\n")))))
 
 (provide 'test-vfs)
 ;;; test-vfs.el ends here

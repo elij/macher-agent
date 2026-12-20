@@ -4245,7 +4245,48 @@ When ONLY-STAGED is non-nil, only return staged entries."
                         (expect (length results) :to-equal 1)
                         (expect (car results) :to-match "^ERROR:.*timed out")))
                   (setq macher-agent-server-tools-registry saved-server-reg)
-                  (set-default 'gptel--known-tools orig-known-tools))))))
+                  (set-default 'gptel--known-tools orig-known-tools)))))
+
+          ;; --------------------------------------------------------------------------
+          ;; SKL-55
+          ;; --------------------------------------------------------------------------
+          (it "SKL-55: resolves case-insensitive backend names and recovers model names misfiled in backend:"
+              (macher-agent-test-with-git-workspace (_root ctx chat-buf)
+                (let* ((saved-global-skills macher-agent-global-skills-alist)
+                       (orig-known-presets (copy-alist (default-value 'gptel--known-presets)))
+                       (orig-directives (copy-alist (default-value 'gptel-directives)))
+                       (gptel--known-backends nil)
+                       (gemini (gptel-make-gemini "Gemini" :models '(gemini-flash-lite-latest gemini-2.5-pro) :stream nil))
+                       (openai (gptel-make-openai "OpenAI" :models '(gpt-4o) :stream nil)))
+                  (unwind-protect
+                      (with-current-buffer chat-buf
+                        (setq-local gptel-backend openai)
+                        (setq-local gptel-model 'gpt-4o)
+                        ;; 1. Case-insensitive backend lookup ("gemini" -> Gemini)
+                        (expect (macher-agent--resolve-backend "gemini") :to-be gemini)
+                        ;; 2. Model name misfiled in backend: without model: recovers both backend & model
+                        (let ((pair (macher-agent-resolve-model-and-backend
+                                     openai 'gpt-4o "gemini-flash-lite-latest" nil)))
+                          (expect (car pair) :to-be gemini)
+                          (expect (cdr pair) :to-equal 'gemini-flash-lite-latest))
+                        ;; 3. SKILL.md with backend: gemini-flash-lite-latest publishes canonical :backend and :model
+                        (macher-agent-test--stage-ws-file
+                         ctx "skills/skl55-misfiled-backend/SKILL.md"
+                         "---\nname: skl55-misfiled-backend\ndescription: Misfiled model in backend\nbackend: gemini-flash-lite-latest\n---\nPersona.\n")
+                        (macher-agent-refresh-skills-and-tools ctx)
+                        (let ((entry (alist-get 'skl55-misfiled-backend gptel--known-presets)))
+                          (expect entry :not :to-be nil)
+                          (expect (plist-get entry :backend) :to-equal "Gemini")
+                          (expect (plist-get entry :model) :to-equal 'gemini-flash-lite-latest))
+                        (macher-agent-apply-preset '(skl55-misfiled-backend))
+                        (expect gptel-backend :to-be gemini)
+                        (expect gptel-model :to-equal 'gemini-flash-lite-latest)
+                        ;; 4. Truly unknown backend: still stays nil without polluting presets
+                        (expect (macher-agent--resolve-backend-or-model "TotallyUnknownProvider") :to-be nil))
+                    (setq macher-agent-global-skills-alist saved-global-skills)
+                    (set-default 'gptel--known-presets orig-known-presets)
+                    (set-default 'gptel-directives orig-directives)
+                    (cl-remprop 'skl55-misfiled-backend 'macher-agent-preset-meta))))))
 
 (provide 'test-skills)
 ;;; test-skills.el ends here

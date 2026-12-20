@@ -1,8 +1,8 @@
 ;;; macher-agent-sandbox.el --- Sandboxed PTC evaluator for Macher Agent -*- lexical-binding: t; -*-
 
 ;; Author: Elijah Charles
-;; Version: 0.8.3.72
-;; Package-Requires: ((emacs "30.1") (gptel "0.9.9.6") (macher-agent "0.8.3.70"))
+;; Version: 0.8.3.73
+;; Package-Requires: ((emacs "30.1") (gptel "0.9.9.6") (macher-agent "0.8.3.71"))
 ;; Keywords: convenience, gptel, llm
 ;; URL: https://github.com/elij/macher-agent
 ;; SPDX-License-Identifier: GPL-3.0-or-later
@@ -682,14 +682,25 @@ Temporarily binds `list-ptc-tools' and `describe-ptc-tool' builtins."
                  'macher-agent-sandbox--save-match-data)
              (macher-agent-sandbox--pure-expr-list-p args))
             ((or 'let 'let*)
-             (and (listp (car args))
+             (and (proper-list-p (car args))
                   (let ((ok t)
                         (bs (car args)))
                     (while (and ok bs)
                       (let ((b (car bs)))
-                        (when (consp b)
-                          (unless (macher-agent-sandbox--pure-expr-p (cadr b))
-                            (setq ok nil))))
+                        (cond
+                         ((symbolp b)
+                          (when (or (keywordp b) (memq b '(nil t)))
+                            (setq ok nil)))
+                         ((and (consp b)
+                               (symbolp (car b))
+                               (not (keywordp (car b)))
+                               (not (memq (car b) '(nil t)))
+                               (or (null (cdr b))
+                                   (and (consp (cdr b))
+                                        (null (cddr b))
+                                        (macher-agent-sandbox--pure-expr-p (cadr b)))))
+                          nil)
+                         (t (setq ok nil))))
                       (setq bs (cdr bs)))
                     ok)
                   (macher-agent-sandbox--pure-expr-list-p (cdr args))))
@@ -796,12 +807,15 @@ Temporarily binds `list-ptc-tools' and `describe-ptc-tool' builtins."
              val))
           ((or 'let 'let*)
            (let ((is-star (eq op 'let*))
+                 (bindings (car args))
                  (new-env env)
                  (res nil))
-             (dolist (b (car args))
+             (unless (proper-list-p bindings)
+               (error "Invalid `let' bindings list %S: expected a proper list of bindings" bindings))
+             (dolist (b bindings)
                (let* ((eval-env (if is-star new-env env))
-                      (var (if (consp b) (car b) b))
-                      (val (when (consp b)
+                      (var (macher-agent-sandbox--validate-let-binding b))
+                      (val (when (and (consp b) (consp (cdr b)))
                              (macher-agent-sandbox--eval-direct (cadr b) eval-env))))
                  (setq new-env (cons (cons var val) new-env))))
              (dolist (f (cdr args) res)
@@ -1008,11 +1022,31 @@ Temporarily binds `list-ptc-tools' and `describe-ptc-tool' builtins."
       (nreverse result)))
    (t args)))
 
+(defun macher-agent-sandbox--validate-let-binding (binding)
+  "Validate a single `let'/`let*' BINDING form and return its variable symbol."
+  (cond
+   ((symbolp binding)
+    (when (or (keywordp binding) (memq binding '(nil t)))
+      (error "Invalid `let' binding variable: %S" binding))
+    binding)
+   ((consp binding)
+    (let ((var (car binding)))
+      (unless (and (symbolp var) (not (keywordp var)) (not (memq var '(nil t))))
+        (error "Malformed `let' binding variable: expected symbol, got %S in %S" var binding))
+      (unless (or (null (cdr binding))
+                  (and (consp (cdr binding)) (null (cddr binding))))
+        (error "Malformed `let' binding %S: expected (var value) with a single value form; move side-effect calls like (%s ...) into the body or bind as (_ (%s ...))"
+               binding var var))
+      var))
+   (t
+    (error "Invalid `let' binding %S: expected symbol or (var value)" binding))))
+
 (iter-defun macher-agent-sandbox--eval-single-binding-iter (binding eval-env)
   "Evaluate a single BINDING specification in EVAL-ENV."
-  (let* ((var (if (consp binding) (car binding) binding))
-         (rhs (when (consp binding) (cadr binding)))
-         (val (when (consp binding)
+  (let* ((var (macher-agent-sandbox--validate-let-binding binding))
+         (has-val (and (consp binding) (consp (cdr binding))))
+         (rhs (when has-val (cadr binding)))
+         (val (when has-val
                 (if (macher-agent-sandbox--pure-expr-p rhs)
                     (macher-agent-sandbox--eval-direct rhs eval-env)
                   (iter-yield-from (macher-agent-sandbox--eval-iter rhs eval-env))))))
@@ -1020,12 +1054,15 @@ Temporarily binds `list-ptc-tools' and `describe-ptc-tool' builtins."
 
 (iter-defun macher-agent-sandbox--bind-iter (bindings env is-star)
   "Process BINDINGS to extend ENV sequentially when IS-STAR is non-nil."
+  (unless (proper-list-p bindings)
+    (error "Invalid `let' bindings list %S: expected a proper list of bindings" bindings))
   (let ((new-env env))
     (dolist (binding bindings new-env)
       (let* ((eval-env (if is-star new-env env))
-             (var (if (consp binding) (car binding) binding))
-             (rhs (when (consp binding) (cadr binding)))
-             (val (when (consp binding)
+             (var (macher-agent-sandbox--validate-let-binding binding))
+             (has-val (and (consp binding) (consp (cdr binding))))
+             (rhs (when has-val (cadr binding)))
+             (val (when has-val
                     (if (macher-agent-sandbox--pure-expr-p rhs)
                         (macher-agent-sandbox--eval-direct rhs eval-env)
                       (iter-yield-from (macher-agent-sandbox--eval-iter rhs eval-env))))))
@@ -1863,11 +1900,25 @@ TARGET may be a string, symbol, list or vector of names, or nil/\"*\" for all."
                            tools)
                    ", "))))))))
 
-(defun macher-agent-sandbox--inject-ptc-only-prompt (&optional bypass tool-names)
+(defconst macher-agent-sandbox--inline-signature-max-tools 18
+  "Maximum number of enabled PTC tools for inlining compact arglists.")
+
+(defun macher-agent-sandbox--inject-ptc-only-prompt (&optional bypass tool-names allowed-tools)
   "Build concise PTC-only mode directive without enumerating tool schemas.
 When BYPASS is non-nil, note that host Emacs Lisp runs directly.
-Optional TOOL-NAMES lists the canonical tool names enabled for this turn."
-  (let* ((lisp-names
+Optional TOOL-NAMES lists the canonical tool names enabled for this turn.
+When optional ALLOWED-TOOLS is provided and fits within
+`macher-agent-sandbox--inline-signature-max-tools', include compact
+1-line argument lists alongside function names."
+  (let* ((valid-tools (cl-remove-if-not #'macher-agent-tool-valid-p allowed-tools))
+         (tool-by-lisp
+          (when (and valid-tools
+                     (<= (length valid-tools)
+                         macher-agent-sandbox--inline-signature-max-tools))
+            (let ((ht (make-hash-table :test 'equal)))
+              (dolist (tl valid-tools ht)
+                (puthash (replace-regexp-in-string "_" "-" (gptel-tool-name tl)) tl ht)))))
+         (lisp-names
           (when tool-names
             (sort
              (delete-dups
@@ -1883,7 +1934,12 @@ Optional TOOL-NAMES lists the canonical tool names enabled for this turn."
          (tools-line
           (if lisp-names
               (format "CURRENTLY ENABLED PTC FUNCTIONS (updated dynamically for THIS turn — supersedes any earlier `list-ptc-tools` output in conversation history): %s\n"
-                      (mapconcat (lambda (fn) (format "`%s`" fn)) lisp-names ", "))
+                      (mapconcat
+                       (lambda (fn)
+                         (if-let* ((tl (and tool-by-lisp (gethash fn tool-by-lisp))))
+                             (format "`%s` %s" fn (macher-agent-sandbox--format-compact-arglist tl))
+                           (format "`%s`" fn)))
+                       lisp-names ", "))
             ""))
          (vfs-hint
           (if (or (member "insert-file-contents" lisp-names)
@@ -1909,8 +1965,9 @@ Optional TOOL-NAMES lists the canonical tool names enabled for this turn."
      "Write valid Emacs Lisp inside `ptc_execution`. Use `let*` to sequence calls, "
      "pass vectors `(vector ...)` for array parameters, and construct object plists with "
      "`(list :key \"value\")` or `'(:key \"value\")` (never unquoted `(:key \"value\")`). "
-     "Return the result value directly; do not use `(message ...)` to inspect values because "
-     "only the script's final return value is sent back to you. "
+     "Return the result value directly (use `(list ...)` to return multiple values — never use "
+     "`(print ...)` or `(message ...)` and do not wrap multiple reads/describes in `(progn ...)`, "
+     "because only the script's final return value is sent back to you). "
      "Do not call `ptc_execution` with an empty or `nil` script; reply in plain text when no tool action is needed.")))
 
 ;;; PTC Execution Handlers
@@ -3005,7 +3062,7 @@ All enabled tools in STATE become allow-listed PTC functions while only
               (macher-agent-sandbox-set-state ctx sb bname))))
         (let ((bypass-p (and (bufferp target-buf) (buffer-live-p target-buf)
                              (buffer-local-value 'macher-agent-sandbox-bypass target-buf))))
-          (push (macher-agent-sandbox--inject-ptc-only-prompt bypass-p allowed-names)
+          (push (macher-agent-sandbox--inject-ptc-only-prompt bypass-p allowed-names allowed-tools)
                 (macher-agent-transmission-state-directives state))))))
   state)
 

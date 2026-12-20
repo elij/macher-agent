@@ -959,11 +959,26 @@
             (expect dir-std :to-match "PROGRAMMATIC TOOL CALLING")
             (expect dir-std :to-match "Sandbox bypass is active"))))))
 
-  (it "PTC-22: calling-convention prompt shows quoted/list plists and warns against message"
-    (let ((prompt (macher-agent-sandbox--inject-ptc-only-prompt nil)))
+  (it "PTC-22: calling-convention prompt shows quoted/list plists, warns against print/message/progn, and inlines compact arglists"
+    (let* ((t1 (gptel-make-tool :name "send_message"
+                                :description "Send peer message"
+                                :args '((:name "buffer_name" :type "string")
+                                        (:name "message" :type "string"))
+                                :function #'ignore))
+           (t2 (gptel-make-tool :name "submit_task_result"
+                                :description "Submit"
+                                :args '((:name "final_answer" :type "string"))
+                                :function #'ignore))
+           (prompt (macher-agent-sandbox--inject-ptc-only-prompt
+                    nil '("send_message" "submit_task_result") (list t1 t2))))
       (expect prompt :to-match "(list :key")
       (expect prompt :to-match "never unquoted")
-      (expect prompt :to-match "(message")))
+      (expect prompt :to-match "(message")
+      (expect prompt :to-match "(print")
+      (expect prompt :to-match "(progn")
+      (expect prompt :to-match "`send-message` (buffer-name message)")
+      (expect prompt :to-match "`submit-task-result` (final-answer)")
+      (expect prompt :not :to-match "defun send-message")))
 
   (it "PTC-23: describe-ptc-tool provides VFS primitive alias hints for replaced macher tools"
     (let* ((write-reg-tool (gptel-make-tool
@@ -1113,6 +1128,48 @@
               (let ((got nil))
                 (funcall fn (lambda (out) (setq got out)) bad)
                 (expect got :to-match "ERROR: Empty or no-op ptc_execution script"))))))))
+
+  ;; --------------------------------------------------------------------------
+  ;; PTC-29: let/let* rejects malformed multi-arg bindings instead of silent drop
+  ;; --------------------------------------------------------------------------
+  (it "PTC-29: rejects malformed let/let* bindings in both direct and iterator evaluators while preserving valid forms"
+    (macher-agent-test-with-git-workspace (_root ctx owner-buf)
+      (let* ((noop-tool (gptel-make-tool
+                         :name "ptc29_ping"
+                         :description "Ping tool."
+                         :args nil
+                         :function (lambda () "pong"))))
+        (with-current-buffer owner-buf
+          ;; 1. Multi-argument call accidentally placed inside let* binding slot (pure + async)
+          (dolist (script '("(let* ((write-region \"x\" nil \"a.txt\")) 'ok)"
+                            "(let ((foo 1 2)) foo)"
+                            "(let* ((write-region \"x\" nil \"a.txt\")) (ptc29-ping))"
+                            "(let ((x . 1)) x)"
+                            "(let ((123 \"val\")) 'ok)"
+                            "(let ((:kw 1)) 'ok)"
+                            "(let 42 'ok)"))
+            (let ((res nil) (err nil))
+              (macher-agent-sandbox-execute-ptc-script
+               script ctx owner-buf
+               (lambda (r) (setq res r))
+               (lambda (e) (setq err e))
+               '("ptc29_ping") (list noop-tool))
+              (expect res :to-be nil)
+              (expect (plist-get err :error) :to-match "let")))
+          ;; 2. Direct evaluator rejects malformed bindings too
+          (expect (macher-agent-sandbox--eval-direct
+                   '(let* ((write-region "x" nil "a.txt")) 'ok) nil)
+                  :to-throw 'error)
+          ;; 3. Valid let/let* forms including bare symbols and 1-element (var) lists still work
+          (let ((res nil) (err nil))
+            (macher-agent-sandbox-execute-ptc-script
+             "(let* ((x) (y 10) z (p (ptc29-ping))) (list x y z p))"
+             ctx owner-buf
+             (lambda (r) (setq res r))
+             (lambda (e) (setq err e))
+             '("ptc29_ping") (list noop-tool))
+            (expect err :to-be nil)
+            (expect res :to-equal '(nil 10 nil "pong")))))))
 )
 
 (provide 'test-ptc)

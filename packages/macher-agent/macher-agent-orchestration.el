@@ -403,7 +403,9 @@ When SKIP-PEER-SYNC is non-nil, skips baseline sync after a fresh clone."
               (setf (macher-agent-transit-payload-metadata msg) effective-meta))
             (unless (or has-wake-cb (eq transit-type :peer-to-peer))
               (when parent-ctx
-                (macher-agent-init-subagent-state existing-buf task-id effective-meta parent-ctx keep-ctx)))
+                (macher-agent-init-subagent-state existing-buf task-id effective-meta parent-ctx keep-ctx))
+              (when-let* ((bref (and (listp effective-meta) (plist-get effective-meta :batch-ref))))
+                (setf (macher-agent-unit-batch-ref (macher-agent-unit-ensure existing-buf)) bref)))
             (when (eq transit-type :peer-to-peer)
               (let ((target-ctx (buffer-local-value 'macher-agent-persistent-context existing-buf)))
                 (when (and (macher-agent-valid-context-p parent-ctx)
@@ -417,6 +419,8 @@ When SKIP-PEER-SYNC is non-nil, skips baseline sync after a fresh clone."
                 (let ((child-buf (macher-agent-add-subagent buf-name presets parent-buf nil parent-ctx)))
                   (when parent-ctx
                     (macher-agent-init-subagent-state child-buf task-id meta parent-ctx t t))
+                  (when-let* ((bref (and (listp meta) (plist-get meta :batch-ref))))
+                    (setf (macher-agent-unit-batch-ref (macher-agent-unit-ensure child-buf)) bref))
                   (plist-put state :child-buf child-buf))
               (error
                (plist-put state :error-payload
@@ -511,6 +515,10 @@ FINAL-CALLBACK inside live PARENT-BUF."
          (final-callback (plist-get shared :final-callback))
          (original-payloads (plist-get shared :original-payloads))
          (child-buf (plist-get state :child-buf))
+         (meta (when (macher-agent-transit-payload-p msg)
+                 (macher-agent-transit-payload-metadata msg)))
+         (sender-name (or (and (listp meta) (plist-get meta :sender-name))
+                          (plist-get state :originator-name)))
          (msg-payload (if (macher-agent-transit-payload-p msg)
                           (macher-agent-transit-payload-payload msg)
                         (plist-get msg :payload)))
@@ -530,13 +538,16 @@ FINAL-CALLBACK inside live PARENT-BUF."
       (when (and child-buf (buffer-live-p child-buf))
         (macher-agent-pop-wake-callback (buffer-name child-buf)))
       (setq state (plist-put state :wake-cb wake-cb))
-      (setq state (plist-put state :wake-msg instructions)))
+      (setq state (plist-put state :wake-msg instructions))
+      (setq state (plist-put state :wake-sender sender-name)))
      ((and (eq transit-type :peer-to-peer)
            child-buf
            (buffer-live-p child-buf))
       (with-current-buffer child-buf
         (setq-local macher-agent-message-queue
                     (append macher-agent-message-queue (list (or instructions ""))))
+        (setq-local macher-agent-message-senders
+                    (append macher-agent-message-senders (list sender-name)))
         (when-let* ((ctx (bound-and-true-p macher-agent-persistent-context))
                     ((macher-agent-context-p ctx)))
           (setf (macher-agent-session-message-queue (macher-agent-context-session ctx))
@@ -630,15 +641,22 @@ FINAL-CALLBACK inside live PARENT-BUF."
     (if-let* ((wake-cb (plist-get state :wake-cb)))
         (when (functionp wake-cb)
           (let ((child-buf (plist-get state :child-buf))
-                (wake-msg (plist-get state :wake-msg)))
+                (wake-msg (plist-get state :wake-msg))
+                (wake-sender (plist-get state :wake-sender)))
             ;; Non-recursive deferred peer wake (`TurnLifecycle.tla' DeliverPeer)
             (run-at-time
              0 nil
              (lambda ()
-               (if (and child-buf (buffer-live-p child-buf))
-                   (with-current-buffer child-buf
-                     (funcall wake-cb wake-msg))
-                 (funcall wake-cb wake-msg))))))
+               (let ((invoke
+                      (lambda ()
+                        (condition-case nil
+                            (funcall wake-cb wake-msg nil wake-sender)
+                          (wrong-number-of-arguments
+                           (funcall wake-cb wake-msg))))))
+                 (if (and child-buf (buffer-live-p child-buf))
+                     (with-current-buffer child-buf
+                       (funcall invoke))
+                   (funcall invoke)))))))
       (when-let* ((child-buf (plist-get state :child-buf)))
         (when (buffer-live-p child-buf)
           (with-current-buffer child-buf
@@ -843,7 +861,9 @@ already being killed."
     (let* ((u (macher-agent-unit-ensure buf))
            (already-disposed (eq (macher-agent-unit-state u) 'disposed))
            (buf-name (buffer-name buf))
+           (bref (macher-agent-unit-batch-ref u))
            (task-id (buffer-local-value 'macher-agent-current-task-id buf)))
+      (setf (macher-agent-unit-batch-ref u) nil)
       (setf (macher-agent-unit-push-timer u)
             (macher-agent-unit--cancel-timer-slot (macher-agent-unit-push-timer u)))
       (setf (macher-agent-unit-wait-timer u)
@@ -855,12 +875,17 @@ already being killed."
             (macher-agent-unit-stop-reasons u) nil
             (macher-agent-unit-pending-push u) nil
             (macher-agent-unit-in-flight-push u) nil)
+      (with-current-buffer buf
+        (setq-local macher-agent-message-queue nil)
+        (setq-local macher-agent-message-senders nil))
       (macher-agent-unit--clear-park-cleanup buf)
       (macher-agent-unit-set-state buf 'disposed)
       (unless already-disposed
         (run-hook-with-args 'macher-agent-actor-reap-hook
                             (delete-dups (delq nil (list buf-name task-id)))))
       (macher-agent-remove-active-subagent-registries buf)
+      (when bref
+        (macher-agent--schedule-batch-deadlock-check bref buf-name))
       (unless is-kill
         (macher-agent-unit--arm-reap-timer buf)))))
 
@@ -885,6 +910,11 @@ already being killed."
     (let ((u (macher-agent-unit-ensure buf)))
       (setf (macher-agent-unit-push-timer u)
             (macher-agent-unit--cancel-timer-slot (macher-agent-unit-push-timer u)))
+      (when-let* ((ab (macher-agent-unit-active-batch u))
+                  ((macher-agent-plist-p ab)))
+        (plist-put ab :deadlock-timer
+                   (macher-agent-unit--cancel-timer-slot
+                    (plist-get ab :deadlock-timer))))
       (setf (macher-agent-unit-pending-push u) nil
             (macher-agent-unit-in-flight-push u) nil
             (macher-agent-unit-active-batch u) nil
@@ -978,7 +1008,10 @@ When FORCE-TERMINAL is non-nil, include `parent-turn' children."
   "Synchronously settle BUF on normal turn completion (`TurnLifecycle.tla')."
   (when (and (bufferp buf) (buffer-live-p buf))
     (with-current-buffer buf
-      (let ((u (macher-agent-unit-ensure buf)))
+      (let* ((u (macher-agent-unit-ensure buf))
+             (buf-name (buffer-name buf))
+             (bref (macher-agent-unit-batch-ref u)))
+        (setf (macher-agent-unit-batch-ref u) nil)
         (setf (macher-agent-unit-push-timer u)
               (macher-agent-unit--cancel-timer-slot (macher-agent-unit-push-timer u)))
         (setf (macher-agent-unit-wait-timer u)
@@ -990,10 +1023,12 @@ When FORCE-TERMINAL is non-nil, include `parent-turn' children."
         ;; Explicit completion (e.g. submit_task_result) cancels abandoned detached work
         (when (macher-agent-unit-has-detached-work-p u)
           (macher-agent-unit--abort-detached buf))
-        (macher-agent-sweep-subagents (buffer-name buf) t)
+        (macher-agent-sweep-subagents buf-name t)
         (if (eq (macher-agent-unit-lifecycle u) 'task)
             (macher-agent-unit--dispose-buffer buf nil)
-          (macher-agent-unit-set-state buf 'idle))))))
+          (macher-agent-unit-set-state buf 'idle))
+        (when bref
+          (macher-agent--schedule-batch-deadlock-check bref buf-name))))))
 
 (defun macher-agent-unit-settle-fail (buf &optional is-kill err-msg force-dispose)
   "Synchronously settle BUF on abort, error, premature halt, or buffer kill.
@@ -1008,9 +1043,11 @@ is `parent-turn'.  Cascades cleanup to owned descendants
       (with-current-buffer buf
         (let* ((u (macher-agent-unit-ensure buf))
                (buf-name (buffer-name buf))
+               (bref (macher-agent-unit-batch-ref u))
                (lc (macher-agent-unit-lifecycle u))
                (was-parked (eq (macher-agent-unit-state u) 'parked))
                (was-disposed (eq (macher-agent-unit-state u) 'disposed)))
+          (setf (macher-agent-unit-batch-ref u) nil)
           (setf (macher-agent-unit-push-timer u)
                 (macher-agent-unit--cancel-timer-slot (macher-agent-unit-push-timer u)))
           (setf (macher-agent-unit-wait-timer u)
@@ -1064,7 +1101,9 @@ is `parent-turn'.  Cascades cleanup to owned descendants
               (when (and was-parked (not is-kill)
                          (bound-and-true-p gptel-mode)
                          (fboundp 'gptel--update-status))
-                (gptel--update-status " Aborted" 'error)))))))))
+                (gptel--update-status " Aborted" 'error))))
+          (when bref
+            (macher-agent--schedule-batch-deadlock-check bref buf-name)))))))
 
 (defun macher-agent-deliver-staged-submission (buf &optional keep-fsm)
   "Deliver any staged `submit_task_result' payload queued on BUF.
@@ -1094,19 +1133,25 @@ When KEEP-FSM is non-nil, leave `macher-agent-active-fsm' untouched."
           ;; Cancel any abandoned detached work on explicit submission
           (when (macher-agent-unit-has-detached-work-p u)
             (macher-agent-unit--abort-detached buf))
-          (if (bound-and-true-p macher-agent-routing-stack)
-              (macher-agent-unit-set-state buf 'idle)
-            (when suppress
-              (setq-local macher-agent-suppress-patch t))
-            (if (eq (macher-agent-unit-lifecycle u) 'task)
-                (macher-agent-unit--dispose-buffer buf nil)
-              (macher-agent-unit-set-state buf 'idle)))
-          (when (and (not keep-fsm)
-                     (bound-and-true-p gptel-mode)
-                     (fboundp 'gptel--update-status))
-            (gptel--update-status " Ready" 'success))
-          (when a2a-payload
-            (macher-agent-a2a-dispatch (list a2a-payload) nil valid-ctx))
+          (let ((exited-bref nil)
+                (exited-name (buffer-name buf)))
+            (if (bound-and-true-p macher-agent-routing-stack)
+                (macher-agent-unit-set-state buf 'idle)
+              (setq exited-bref (macher-agent-unit-batch-ref u))
+              (setf (macher-agent-unit-batch-ref u) nil)
+              (when suppress
+                (setq-local macher-agent-suppress-patch t))
+              (if (eq (macher-agent-unit-lifecycle u) 'task)
+                  (macher-agent-unit--dispose-buffer buf nil)
+                (macher-agent-unit-set-state buf 'idle)))
+            (when (and (not keep-fsm)
+                       (bound-and-true-p gptel-mode)
+                       (fboundp 'gptel--update-status))
+              (gptel--update-status " Ready" 'success))
+            (when a2a-payload
+              (macher-agent-a2a-dispatch (list a2a-payload) nil valid-ctx))
+            (when exited-bref
+              (macher-agent--schedule-batch-deadlock-check exited-bref exited-name)))
           t)))))
 
 (defun macher-agent-submit-direct-task-result (buf final-answer &optional task-id context)
@@ -1354,10 +1399,34 @@ Applies optional PRESETS, PARENT-BUF, DIR, and CONTEXT."
         (cons (cons name target-dir)
               (cl-delete name (macher-agent-context-subagents parent-ctx) :key (lambda (e) (if (consp e) (car e) e)) :test #'equal))))
 
+(defun macher-agent-unit--pending-async-labels (unit)
+  "Return human-readable summary of pending async operations owned by UNIT."
+  (let ((labels nil))
+    (when (macher-agent-unit-active-batch unit)
+      (push "sub-agent batch" labels))
+    (dolist (scope (macher-agent-unit-detached-clis unit))
+      (let ((lbl (and (macher-agent-cancel-scope-p scope)
+                      (macher-agent-cancel-scope-label scope))))
+        (push (if (and (stringp lbl) (not (string-empty-p lbl)))
+                  lbl
+                "background CLI")
+              labels)))
+    (dolist (item (macher-agent-unit-pending-push unit))
+      (let ((lbl (and (listp item) (plist-get item :label))))
+        (push (if (and (stringp lbl) (not (string-empty-p lbl)))
+                  (format "%s (queued)" lbl)
+                "queued async result")
+              labels)))
+    (setq labels (delete-dups (nreverse labels)))
+    (if labels (string-join labels ", ") "background work")))
+
 (defun macher-agent-submit-task-result (final-answer &optional task-id context)
   "Stage or deliver FINAL-ANSWER for the active sub-agent task.
 Resolves target buffer and routing metadata using optional TASK-ID and
-CONTEXT.  Signals an error when no active task ID or routing frame exists."
+CONTEXT.  Signals an error when no active task ID or routing frame exists.
+Rejects premature submission with an error string while the caller still
+owns live detached CLIs, an active sub-agent batch, or undelivered queued
+push results."
   (let* ((explicit-ctx (macher-agent-resolve-context context))
          (caller-fsm (macher-agent-get-active-fsm))
          (target-buf (or (when (and explicit-ctx (fboundp 'macher-agent-context-owner-buffer))
@@ -1374,7 +1443,8 @@ CONTEXT.  Signals an error when no active task ID or routing frame exists."
     (unless (and (bufferp target-buf) (buffer-live-p target-buf))
       (error "Target sub-agent buffer is no longer live"))
     (with-current-buffer target-buf
-      (let* ((route-frame (car-safe (bound-and-true-p macher-agent-routing-stack)))
+      (let* ((unit (macher-agent-unit-ensure target-buf))
+             (route-frame (car-safe (bound-and-true-p macher-agent-routing-stack)))
              (target-name (plist-get route-frame :originator-name))
              (callback-id (or (plist-get route-frame :task-id)
                               (bound-and-true-p macher-agent-current-task-id)
@@ -1384,46 +1454,49 @@ CONTEXT.  Signals an error when no active task ID or routing frame exists."
                          :ephemeral (eq (macher-agent-unit-lifecycle-of target-buf) 'task))))
         (unless callback-id
           (error "STRICT CONTRACT VIOLATION: Payload missing required task-id"))
-        (setq-local macher-agent-current-task-id callback-id)
-        (setq-local macher-agent-task-result final-answer)
-        (when (and suppress (macher-agent-valid-context-p ctx))
-          (setf (macher-agent-context-plugins ctx)
-                (plist-put (copy-sequence (macher-agent-context-plugins ctx))
-                           :suppress-patch t)))
-        (let* ((valid-ctx (when (macher-agent-valid-context-p ctx) ctx))
-               (raw-msg (list :payload final-answer
-                              :child-context valid-ctx
-                              :metadata meta))
-               (msg-payload (macher-agent-run-pipeline 'artifact-compose raw-msg))
-               (a2a-payload (macher-agent-make-a2a-payload
-                             :transit-type :subagent-to-parent
-                             :type 'ARTIFACT_UPDATE
-                             :task-id callback-id
-                             :target-buffer target-name
-                             :target-context valid-ctx
-                             :parent-context valid-ctx
-                             :child-context valid-ctx
-                             :shared-state (list :task-id callback-id)
-                             :payload msg-payload
-                             :metadata meta))
-               (buf-fsm (bound-and-true-p macher-agent-active-fsm))
-               (active-tool-fsm
-                (and buf-fsm
-                     (fboundp 'gptel-fsm-state)
-                     (memq (ignore-errors (gptel-fsm-state buf-fsm)) '(TOOL TPRE))
-                     (let ((inf (ignore-errors (gptel-fsm-info buf-fsm))))
-                       (eq (plist-get inf :buffer) target-buf)))))
-          (setq-local macher-agent-staged-submission
-                      (list :a2a-payload a2a-payload
-                            :context valid-ctx
-                            :suppress suppress
-                            :task-id callback-id))
-          (if active-tool-fsm
-              (progn
-                (macher-agent-turn-request-stop target-buf :submit buf-fsm)
-                "SUCCESS: Result submitted.")
-            (macher-agent-deliver-staged-submission target-buf t)
-            "SUCCESS: Result submitted. STOP NOW."))))))
+        (if (macher-agent-unit-has-async-pending-p unit)
+            (format "ERROR: Cannot call submit_task_result while background operation(s) (%s) are still running or queued for delivery. Do NOT submit yet — stop calling tools and reply with one brief plain-text sentence so your turn ends and the full output is pushed automatically when ready."
+                    (macher-agent-unit--pending-async-labels unit))
+          (setq-local macher-agent-current-task-id callback-id)
+          (setq-local macher-agent-task-result final-answer)
+          (when (and suppress (macher-agent-valid-context-p ctx))
+            (setf (macher-agent-context-plugins ctx)
+                  (plist-put (copy-sequence (macher-agent-context-plugins ctx))
+                             :suppress-patch t)))
+          (let* ((valid-ctx (when (macher-agent-valid-context-p ctx) ctx))
+                 (raw-msg (list :payload final-answer
+                                :child-context valid-ctx
+                                :metadata meta))
+                 (msg-payload (macher-agent-run-pipeline 'artifact-compose raw-msg))
+                 (a2a-payload (macher-agent-make-a2a-payload
+                               :transit-type :subagent-to-parent
+                               :type 'ARTIFACT_UPDATE
+                               :task-id callback-id
+                               :target-buffer target-name
+                               :target-context valid-ctx
+                               :parent-context valid-ctx
+                               :child-context valid-ctx
+                               :shared-state (list :task-id callback-id)
+                               :payload msg-payload
+                               :metadata meta))
+                 (buf-fsm (bound-and-true-p macher-agent-active-fsm))
+                 (active-tool-fsm
+                  (and buf-fsm
+                       (fboundp 'gptel-fsm-state)
+                       (memq (ignore-errors (gptel-fsm-state buf-fsm)) '(TOOL TPRE))
+                       (let ((inf (ignore-errors (gptel-fsm-info buf-fsm))))
+                         (eq (plist-get inf :buffer) target-buf)))))
+            (setq-local macher-agent-staged-submission
+                        (list :a2a-payload a2a-payload
+                              :context valid-ctx
+                              :suppress suppress
+                              :task-id callback-id))
+            (if active-tool-fsm
+                (progn
+                  (macher-agent-turn-request-stop target-buf :submit buf-fsm)
+                  "SUCCESS: Result submitted.")
+              (macher-agent-deliver-staged-submission target-buf t)
+              "SUCCESS: Result submitted. STOP NOW.")))))))
 
 (defun macher-agent--extract-a2a-result-string (item)
   "Format aggregated A2A result ITEM into a plain string."
@@ -1470,6 +1543,13 @@ as a list of strings."
      (t
       (let* ((target-names nil)
              (task-ids nil)
+             (batch-rec (list :id (macher-agent-generate-uuid)
+                              :children nil
+                              :task-ids nil
+                              :cancelled nil
+                              :cleared nil
+                              :deadlock-timer nil
+                              :exited-peers nil))
              (payloads
               (cl-loop for t-spec across tasks
                        for raw-buf = (plist-get t-spec :buffer_name)
@@ -1498,21 +1578,31 @@ as a list of strings."
                         :metadata (append (list :buffer_name buf-name
                                                 :presets presets
                                                 :ephemeral (not (eq lifetime 'parent-turn))
-                                                :suppress-patch t)
+                                                :suppress-patch t
+                                                :batch-ref batch-rec)
                                           (when lifetime (list :lifetime lifetime))))))
              (ordered-names (nreverse target-names))
              (ordered-ids (nreverse task-ids))
-             (batch-rec (list :id (macher-agent-generate-uuid)
-                              :children ordered-names
-                              :task-ids ordered-ids
-                              :cancelled nil))
              (clear-batch
               (lambda ()
+                (plist-put batch-rec :cleared t)
+                (plist-put batch-rec :deadlock-timer
+                           (macher-agent-unit--cancel-timer-slot
+                            (plist-get batch-rec :deadlock-timer)))
+                (dolist (cname ordered-names)
+                  (when-let* ((cbuf (get-buffer cname))
+                              ((buffer-live-p cbuf))
+                              (cu (buffer-local-value 'macher-agent-unit cbuf))
+                              ((macher-agent-unit-p cu))
+                              ((eq (macher-agent-unit-batch-ref cu) batch-rec)))
+                    (setf (macher-agent-unit-batch-ref cu) nil)))
                 (when (eq (macher-agent-unit-active-batch unit) batch-rec)
                   (setf (macher-agent-unit-active-batch unit) nil))
                 (when (and (buffer-live-p parent-buf)
                            (eq (macher-agent-unit-state unit) 'sync-batch))
                   (macher-agent-unit-set-state parent-buf 'running)))))
+        (plist-put batch-rec :children ordered-names)
+        (plist-put batch-rec :task-ids ordered-ids)
         (setf (macher-agent-unit-active-batch unit) batch-rec)
         (when (eq (macher-agent-unit-state unit) 'running)
           (macher-agent-unit-set-state parent-buf 'sync-batch))
@@ -1650,12 +1740,232 @@ Set to nil or non-positive to disable bounded wait timeout."
   :type '(choice (const :tag "No timeout" nil) number)
   :group 'macher-agent)
 
+(defcustom macher-agent-deadlock-check-delay 0.15
+  "Debounce delay in seconds before checking a batch for peer deadlock."
+  :type 'number
+  :group 'macher-agent)
+
+(defun macher-agent--check-batch-deadlock (batch-rec)
+  "Inspect BATCH-REC siblings and wake waiting peers on true deadlock.
+A deadlock exists when zero siblings satisfy
+`macher-agent--unit-actively-working-p' and at least one live sibling is
+in `waiting-msg' with an active wake callback and empty
+`macher-agent-message-queue'."
+  (when (and (consp batch-rec) (macher-agent-plist-p batch-rec))
+    (plist-put batch-rec :deadlock-timer nil)
+    (unless (or (plist-get batch-rec :cancelled)
+                (plist-get batch-rec :cleared))
+      (let ((any-active nil)
+            (waiting-peers nil)
+            (exited-names nil))
+        (dolist (child (plist-get batch-rec :children))
+          (let* ((cname (if (bufferp child) (buffer-name child) (format "%s" child)))
+                 (cbuf (if (bufferp child) child (get-buffer cname))))
+            (cond
+             ((macher-agent--unit-actively-working-p cbuf)
+              (setq any-active t))
+             ((and (bufferp cbuf) (buffer-live-p cbuf)
+                   (let ((u (buffer-local-value 'macher-agent-unit cbuf)))
+                     (and (macher-agent-unit-p u)
+                          (eq (macher-agent-unit-state u) 'waiting-msg)
+                          (macher-agent-get-wake-callback (buffer-name cbuf))
+                          (null (buffer-local-value 'macher-agent-message-queue cbuf)))))
+              (push (cons (buffer-name cbuf) cbuf) waiting-peers))
+             ((or (not (and (bufferp cbuf) (buffer-live-p cbuf)))
+                  (let ((u (buffer-local-value 'macher-agent-unit cbuf)))
+                    (or (not (macher-agent-unit-p u))
+                        (memq (macher-agent-unit-state u) '(disposed idle failed)))))
+              (unless (member cname exited-names)
+                (push cname exited-names))))))
+        (setq waiting-peers (nreverse waiting-peers)
+              exited-names (nreverse exited-names))
+        (dolist (recorded (plist-get batch-rec :exited-peers))
+          (unless (or (member recorded exited-names)
+                      (assoc recorded waiting-peers))
+            (setq exited-names (append exited-names (list recorded)))))
+        (when (and (not any-active) waiting-peers)
+          (let* ((waiting-names (mapcar #'car waiting-peers))
+                 (err-msg
+                  (if exited-names
+                      (format "ERROR: Peer deadlock detected — no sibling is actively working (exited: %s). Do not wait further; call submit_task_result with your current status or failure details."
+                              (string-join exited-names ", "))
+                    (format "ERROR: Peer deadlock detected — all remaining peers (%s) are simultaneously waiting for a message with empty queues. Break the deadlock by sending a message or calling submit_task_result."
+                            (string-join waiting-names ", ")))))
+            (dolist (entry waiting-peers)
+              (unless (or (plist-get batch-rec :cancelled)
+                          (plist-get batch-rec :cleared))
+                (let* ((wname (car entry))
+                       (wbuf (cdr entry))
+                       (cb (macher-agent-pop-wake-callback wname)))
+                  (when (functionp cb)
+                    (if (buffer-live-p wbuf)
+                        (with-current-buffer wbuf
+                          (condition-case nil
+                              (funcall cb err-msg t)
+                            (wrong-number-of-arguments
+                             (funcall cb err-msg))))
+                      (condition-case nil
+                          (funcall cb err-msg t)
+                        (wrong-number-of-arguments
+                         (funcall cb err-msg))))))))))))))
+
+(defun macher-agent--schedule-batch-deadlock-check (batch-rec &optional exited-name)
+  "Schedule a debounced deadlock check for BATCH-REC.
+When optional EXITED-NAME is non-nil, record it on BATCH-REC so the
+deadlock diagnostic names exited siblings."
+  (when (and (consp batch-rec)
+             (macher-agent-plist-p batch-rec)
+             (not (plist-get batch-rec :cancelled))
+             (not (plist-get batch-rec :cleared)))
+    (when (and (stringp exited-name) (not (string-empty-p exited-name)))
+      (let ((exited (plist-get batch-rec :exited-peers)))
+        (unless (member exited-name exited)
+          (plist-put batch-rec :exited-peers (append exited (list exited-name))))))
+    (plist-put batch-rec :deadlock-timer
+               (macher-agent-unit--cancel-timer-slot
+                (plist-get batch-rec :deadlock-timer)))
+    (let ((delay (if (and (numberp macher-agent-deadlock-check-delay)
+                          (>= macher-agent-deadlock-check-delay 0))
+                     macher-agent-deadlock-check-delay
+                   0.15)))
+      (plist-put batch-rec :deadlock-timer
+                 (run-at-time delay nil #'macher-agent--check-batch-deadlock batch-rec)))))
+
+(setq macher-agent-batch-deadlock-check-function
+      #'macher-agent--schedule-batch-deadlock-check)
+
+(defun macher-agent--peer-bare-stem (name)
+  "Return lowercased NAME stripped of leading/trailing asterisks and spaces."
+  (downcase
+   (replace-regexp-in-string
+    "\\`\\*+\\|\\*+\\'" ""
+    (string-trim (or name "")))))
+
+(defun macher-agent--format-peer-message (msg &optional sender-name)
+  "Format peer MSG with optional SENDER-NAME attribution."
+  (if (and (stringp sender-name) (not (string-empty-p sender-name)))
+      (format "SYSTEM: Message received from %s! Waking up.\n\n=== MESSAGE ===\n%s"
+              sender-name msg)
+    (format "SYSTEM: Message received! Waking up.\n\n=== MESSAGE ===\n%s" msg)))
+
+(defun macher-agent--resolve-peer-target (raw-name &optional sender-buf)
+  "Resolve RAW-NAME to a live peer target buffer from optional SENDER-BUF.
+Trims surrounding whitespace, quotes, and backticks.  Prefers exact live
+buffers (not `disposed' or `deactivating'); when absent and SENDER-BUF
+belongs to a live batch, auto-resolves a uniquely matching live batch
+sibling by case-insensitive full name, bare `*'-stripped stem, or unique
+`-w<N>' wave suffix.  Returns a plist with `:target-buf' and
+`:target-name', plus `:live-siblings', `:exited-siblings', and
+`:in-batch' on failure."
+  (let* ((raw-str (macher-agent-resolve-buffer-name raw-name))
+         (cleaned (string-trim raw-str "[ \t\r\n\"'`]+" "[ \t\r\n\"'`]+"))
+         (direct-buf (or (get-buffer raw-str)
+                         (and (not (string-empty-p cleaned))
+                              (get-buffer cleaned))))
+         (direct-live (and direct-buf
+                           (buffer-live-p direct-buf)
+                           (not (memq (let ((du (buffer-local-value 'macher-agent-unit direct-buf)))
+                                        (when (macher-agent-unit-p du) (macher-agent-unit-state du)))
+                                      '(disposed deactivating))))))
+    (if direct-live
+        (list :target-buf direct-buf
+              :target-name (buffer-name direct-buf)
+              :auto-resolved (not (equal raw-str (buffer-name direct-buf))))
+      (let* ((u (and (bufferp sender-buf) (buffer-live-p sender-buf)
+                     (buffer-local-value 'macher-agent-unit sender-buf)))
+             (bref (and (macher-agent-unit-p u)
+                        (macher-agent-unit-batch-ref u)))
+             (in-batch (and (macher-agent-plist-p bref)
+                            (not (plist-get bref :cancelled))
+                            (not (plist-get bref :cleared))
+                            (consp (plist-get bref :children))))
+             (live-siblings nil)
+             (exited-siblings nil))
+        (when in-batch
+          (dolist (child (plist-get bref :children))
+            (let* ((cname (if (bufferp child) (buffer-name child) (format "%s" child)))
+                   (cbuf (if (bufferp child) child (get-buffer cname))))
+              (unless (and (bufferp sender-buf) (eq cbuf sender-buf))
+                (if (and (bufferp cbuf) (buffer-live-p cbuf)
+                         (let ((cu (buffer-local-value 'macher-agent-unit cbuf)))
+                           (not (and (macher-agent-unit-p cu)
+                                     (memq (macher-agent-unit-state cu)
+                                           '(disposed deactivating idle failed))))))
+                    (push (cons (buffer-name cbuf) cbuf) live-siblings)
+                  (push cname exited-siblings)))))
+          (setq live-siblings (nreverse live-siblings)
+                exited-siblings (nreverse exited-siblings))
+          (dolist (rec (plist-get bref :exited-peers))
+            (unless (or (member rec exited-siblings)
+                        (assoc rec live-siblings)
+                        (and (bufferp sender-buf) (buffer-live-p sender-buf)
+                             (equal rec (buffer-name sender-buf))))
+              (setq exited-siblings (append exited-siblings (list rec))))))
+        (let* ((query-down (downcase cleaned))
+               (query-stem (macher-agent--peer-bare-stem cleaned))
+               (matched
+                (when (and in-batch live-siblings (not (string-empty-p query-stem)))
+                  (or
+                   (let ((m (cl-remove-if-not
+                             (lambda (e) (string= (downcase (car e)) query-down))
+                             live-siblings)))
+                     (when (= (length m) 1) (car m)))
+                   (let ((m (cl-remove-if-not
+                             (lambda (e)
+                               (string= (macher-agent--peer-bare-stem (car e)) query-stem))
+                             live-siblings)))
+                     (when (= (length m) 1) (car m)))
+                   (let* ((re (concat "\\`" (regexp-quote query-stem) "-w[0-9]+\\'"))
+                          (m (cl-remove-if-not
+                              (lambda (e)
+                                (string-match-p re (macher-agent--peer-bare-stem (car e))))
+                              live-siblings)))
+                     (when (= (length m) 1) (car m)))))))
+          (if matched
+              (list :target-buf (cdr matched)
+                    :target-name (car matched)
+                    :auto-resolved t)
+            (list :target-buf nil
+                  :target-name (if (string-empty-p cleaned) raw-str cleaned)
+                  :live-siblings (mapcar #'car live-siblings)
+                  :exited-siblings exited-siblings
+                  :in-batch in-batch)))))))
+
 (defun macher-agent-send-peer-message (buffer-name message &optional context)
   "Dispatch peer-to-peer MESSAGE to live BUFFER-NAME using optional CONTEXT."
-  (let* ((actual-name (macher-agent-resolve-buffer-name buffer-name))
-         (target-buf (get-buffer actual-name)))
+  (let* ((ctx (or (when (macher-agent-valid-context-p context) context)
+                  (macher-agent-resolve-context (current-buffer))))
+         (fsm (macher-agent-get-active-fsm))
+         (sender-buf (or (when (and (macher-agent-valid-context-p ctx)
+                                    (fboundp 'macher-agent-context-owner-buffer))
+                           (let ((ob (macher-agent-context-owner-buffer ctx)))
+                             (when (and (bufferp ob) (buffer-live-p ob)) ob)))
+                         (when fsm
+                           (let ((b (ignore-errors (plist-get (gptel-fsm-info fsm) :buffer))))
+                             (when (and (bufferp b) (buffer-live-p b)) b)))
+                         (current-buffer)))
+         (sender-name (when (and (bufferp sender-buf) (buffer-live-p sender-buf))
+                        (buffer-name sender-buf)))
+         (resolved (macher-agent--resolve-peer-target buffer-name sender-buf))
+         (target-buf (plist-get resolved :target-buf))
+         (actual-name (plist-get resolved :target-name)))
     (if (not (and target-buf (buffer-live-p target-buf)))
-        (format "ERROR: Buffer '%s' does not exist." actual-name)
+        (let ((in-batch (plist-get resolved :in-batch))
+              (live-sibs (plist-get resolved :live-siblings))
+              (exited-sibs (plist-get resolved :exited-siblings)))
+          (cond
+           ((and in-batch live-sibs)
+            (format "ERROR: Buffer '%s' does not exist. Live batch siblings: %s. Use one of those exact buffer names."
+                    actual-name
+                    (string-join live-sibs ", ")))
+           (in-batch
+            (format "ERROR: Buffer '%s' does not exist. No live siblings remain in this batch%s. Do not wait further; call submit_task_result."
+                    actual-name
+                    (if exited-sibs
+                        (format " (exited: %s)" (string-join exited-sibs ", "))
+                      "")))
+           (t
+            (format "ERROR: Buffer '%s' does not exist." actual-name))))
       (let* ((task-id (macher-agent-generate-uuid))
              (a2a-payload (macher-agent-make-a2a-payload
                            :schema-version macher-agent-a2a-schema-version
@@ -1667,6 +1977,7 @@ Set to nil or non-positive to disable bounded wait timeout."
                            :shared-state (list :task-id task-id)
                            :payload (list :instructions message)
                            :metadata (list :buffer_name actual-name
+                                           :sender-name sender-name
                                            :background t
                                            :suppress-patch t))))
         (macher-agent-a2a-dispatch (list a2a-payload) nil context)
@@ -1676,7 +1987,9 @@ Set to nil or non-positive to disable bounded wait timeout."
   "Pop next queued peer message or suspend current buffer until one arrives.
 Invokes RESOLVE-FN with the formatted message using optional CONTEXT.
 Applies bounded timeout `macher-agent-wait-message-timeout' and registers
-cancel-scope cleanup so aborting or peer death never hangs."
+cancel-scope cleanup so aborting or peer death never hangs.  Rejects
+blocking waits when the caller still owns live detached CLIs, an active
+sub-agent batch, or undelivered queued push results."
   (let* ((fsm (macher-agent-get-active-fsm))
          (resolved-ctx (or (macher-agent-resolve-context context)
                            (macher-agent-resolve-context (current-buffer))))
@@ -1695,20 +2008,32 @@ cancel-scope cleanup so aborting or peer death never hangs."
              (queue (or (bound-and-true-p macher-agent-message-queue)
                         (when session
                           (macher-agent-session-message-queue session)))))
-        (if (consp queue)
-            (let ((msg (car queue))
-                  (rest-queue (cdr queue)))
-              (setq-local macher-agent-message-queue rest-queue)
-              (when session
-                (setf (macher-agent-session-message-queue session) rest-queue))
-              (macher-agent-unit-set-state target-buf 'running)
-              (funcall resolve-fn
-                       (format "SYSTEM: Message received! Waking up.\n\n=== MESSAGE ===\n%s" msg)))
+        (cond
+         ((consp queue)
+          (let* ((msg (car queue))
+                 (rest-queue (cdr queue))
+                 (senders (bound-and-true-p macher-agent-message-senders))
+                 (sender-name (car-safe senders))
+                 (rest-senders (cdr-safe senders)))
+            (setq-local macher-agent-message-queue rest-queue)
+            (setq-local macher-agent-message-senders rest-senders)
+            (when session
+              (setf (macher-agent-session-message-queue session) rest-queue))
+            (macher-agent-unit-set-state target-buf 'running)
+            (funcall resolve-fn
+                     (macher-agent--format-peer-message msg sender-name))))
+         ((macher-agent-unit-has-async-pending-p unit)
+          (funcall resolve-fn
+                   (format "ERROR: Cannot call wait_for_message while your own background operation(s) (%s) are still running or queued for push. Stop calling tools and reply briefly in plain text so your turn ends and the background result is pushed automatically."
+                           (macher-agent-unit--pending-async-labels unit))))
+         (t
           (let* ((bname (buffer-name target-buf))
                  (resolved nil)
                  (scope (when (macher-agent-cancel-scope-p macher-agent-active-cancel-scope)
                           macher-agent-active-cancel-scope))
                  (cancel-fn nil)
+                 (timeout-secs macher-agent-wait-message-timeout)
+                 (arm-wait-timer nil)
                  (finish-wait
                   (lambda (formatted-msg)
                     (unless resolved
@@ -1736,26 +2061,55 @@ cancel-scope cleanup so aborting or peer death never hangs."
                              (macher-agent-unit-wait-timer unit))))))
             (when scope
               (macher-agent-cancel-scope-register scope cancel-fn))
-            (when (and (numberp macher-agent-wait-message-timeout)
-                       (> macher-agent-wait-message-timeout 0))
-              (setf (macher-agent-unit-wait-timer unit)
-                    (macher-agent-unit--cancel-timer-slot
-                     (macher-agent-unit-wait-timer unit)))
-              (setf (macher-agent-unit-wait-timer unit)
-                    (run-at-time
-                     macher-agent-wait-message-timeout nil
-                     (lambda ()
-                       (funcall finish-wait
-                                (format "ERROR: Timed out after %.1fs waiting for peer message."
-                                        (float macher-agent-wait-message-timeout)))))))
+            (setq arm-wait-timer
+                  (lambda ()
+                    (setf (macher-agent-unit-wait-timer unit)
+                          (macher-agent-unit--cancel-timer-slot
+                           (macher-agent-unit-wait-timer unit)))
+                    (when (and (not resolved)
+                               (numberp timeout-secs)
+                               (> timeout-secs 0))
+                      (setf (macher-agent-unit-wait-timer unit)
+                            (run-at-time
+                             timeout-secs nil
+                             (lambda ()
+                               (setf (macher-agent-unit-wait-timer unit) nil)
+                               (unless resolved
+                                 (let* ((bref (and (buffer-live-p target-buf)
+                                                   (macher-agent-unit-batch-ref unit)))
+                                        (has-active-sibling
+                                         (and (macher-agent-plist-p bref)
+                                              (not (plist-get bref :cancelled))
+                                              (not (plist-get bref :cleared))
+                                              (cl-some
+                                               (lambda (child)
+                                                 (let ((cbuf (if (bufferp child)
+                                                                 child
+                                                               (get-buffer (format "%s" child)))))
+                                                   (and (bufferp cbuf)
+                                                        (buffer-live-p cbuf)
+                                                        (not (eq cbuf target-buf))
+                                                        (macher-agent--unit-actively-working-p cbuf))))
+                                               (plist-get bref :children)))))
+                                   (if has-active-sibling
+                                       (funcall arm-wait-timer)
+                                     (funcall finish-wait
+                                              (format "ERROR: Timed out after %.1fs waiting for peer message."
+                                                      (float timeout-secs))))))))))))
+            (funcall arm-wait-timer)
             (macher-agent-register-wake-callback
              bname
-             (lambda (result)
+             (lambda (result &optional raw sender-name)
                (funcall finish-wait
-                        (if (buffer-live-p target-buf)
-                            (format "SYSTEM: Message received! Waking up.\n\n=== MESSAGE ===\n%s" result)
+                        (cond
+                         ((not (buffer-live-p target-buf))
                           (format "ERROR: Waiting buffer '%s' was closed before message delivery."
-                                  (or bname "unknown"))))))))))))
+                                  (or bname "unknown")))
+                         (raw result)
+                         (t
+                          (macher-agent--format-peer-message result sender-name))))))
+            (when-let* ((bref (macher-agent-unit-batch-ref unit)))
+              (macher-agent--schedule-batch-deadlock-check bref)))))))))
 
 ;;; Hook and Scheduled Triggers
 
