@@ -18,7 +18,7 @@
       (macher-agent-skills-uninstall)
       (expect macher-agent-plugin-skill-directories :to-be nil)))
 
-  (it "SKLP-02: discovers bundled skills, swarm tools, and list_available_presets without removed worker preset"
+  (it "SKLP-02: discovers bundled skills and list_available_presets without removed presets or monitor tools"
     (let ((macher-agent-plugin-skill-directories nil)
           (macher-agent-skill-directories nil)
           (macher-agent-install-hook nil)
@@ -36,7 +36,6 @@
                            plan
                            swarm
                            swarm-verifier
-                           swarm-monitor
                            skill-creator
                            skill-converter
                            tool-creator
@@ -44,10 +43,10 @@
               (expect (assq sym macher-agent-global-skills-alist) :to-be-truthy))
             (dolist (removed '(macher-agent-worker worker
                                macher-agent-plan macher-agent-router macher-agent-synthesiser
-                               compact))
+                               compact swarm-monitor))
               (expect (assq removed macher-agent-global-skills-alist) :to-be nil))
-            (expect (gethash "swarm_watch" macher-agent-tools-registry) :to-be-truthy)
-            (expect (gethash "swarm_nudge" macher-agent-tools-registry) :to-be-truthy)
+            (expect (gethash "swarm_watch" macher-agent-tools-registry) :to-be nil)
+            (expect (gethash "swarm_nudge" macher-agent-tools-registry) :to-be nil)
             (expect (gethash "list_available_presets" macher-agent-tools-registry) :to-be-truthy)
             (let* ((gptel--known-presets
                     (append

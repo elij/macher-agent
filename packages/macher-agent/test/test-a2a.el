@@ -1575,7 +1575,7 @@
           (expect (macher-agent-unit-pending-push u) :to-be nil)
           (expect (length (macher-agent-unit-in-flight-push u)) :to-equal 1)))))
 
-  (it "A2A-31: explicit submit_task_result cancels abandoned detached work and subagent replace-all without submit continues turn"
+  (it "A2A-31: guards submit_task_result while detached work or pending push exists, allows push-wake submit, and settles abandoned scopes cleanly"
     (macher-agent-test-with-git-workspace (_root parent-ctx parent-buf)
       (let* ((child-buf (macher-agent-add-subagent "*a2a-31-worker*" nil parent-buf nil parent-ctx))
              (child-ctx (with-current-buffer child-buf macher-agent-persistent-context))
@@ -1592,16 +1592,45 @@
                 (expect (macher-agent--tret-should-stop-p info) :to-be nil)
                 (expect (memq :replace-all (macher-agent-unit-stop-reasons (macher-agent-unit-ensure child-buf)))
                         :to-be nil))
-              ;; 2. Attach detached CLI cancel scope onto child, then explicitly submit_task_result
+              ;; 2. Live detached CLI blocks premature submit_task_result without aborting the CLI
               (let* ((u (macher-agent-unit-ensure child-buf))
                      (root-scope (macher-agent-cancel-scope-ensure child-buf))
                      (cli-scope (macher-agent-cancel-scope-make-child root-scope)))
+                (setf (macher-agent-cancel-scope-label cli-scope) "long-check")
                 (macher-agent-cancel-scope-register cli-scope (lambda () (setq detached-aborted t)))
                 (push cli-scope (macher-agent-unit-detached-clis u))
-                (macher-agent-submit-task-result "Early final answer" nil child-ctx)
-                (expect detached-aborted :to-be t)
-                (expect (macher-agent-unit-detached-clis u) :to-be nil)
-                (expect parent-received :not :to-be nil)))
+                (let ((reject-res (macher-agent-submit-task-result "Premature final answer" nil child-ctx)))
+                  (expect reject-res :to-match "^ERROR: Cannot call submit_task_result while background operation")
+                  (expect reject-res :to-match "long-check"))
+                (expect detached-aborted :to-be nil)
+                (expect (macher-agent-unit-detached-clis u) :not :to-be nil)
+                (expect parent-received :to-be nil)
+                ;; 3. Queued pending-push also blocks premature submit_task_result
+                (setf (macher-agent-unit-detached-clis u) nil
+                      (macher-agent-unit-pending-push u) (list (list :label "long-check" :kind :cli :result "OK")))
+                (let ((reject-push (macher-agent-submit-task-result "Still premature" nil child-ctx)))
+                  (expect reject-push :to-match "^ERROR: Cannot call submit_task_result while background operation"))
+                (expect parent-received :to-be nil)
+                ;; 4. Once moved to in-flight-push (active push-wake turn), submit_task_result succeeds!
+                (setf (macher-agent-unit-in-flight-push u) (macher-agent-unit-pending-push u)
+                      (macher-agent-unit-pending-push u) nil)
+                (let ((ok-res (macher-agent-submit-task-result "Verified final answer" nil child-ctx)))
+                  (expect ok-res :to-match "^SUCCESS: Result submitted"))
+                (expect parent-received :not :to-be nil)
+                ;; 5. Direct settle-fail / settle-done still atomically aborts any abandoned detached scopes
+                (let* ((child2 (macher-agent-add-subagent "*a2a-31-worker2*" nil parent-buf nil parent-ctx))
+                       (u2 (macher-agent-unit-ensure child2))
+                       (r2 (macher-agent-cancel-scope-ensure child2))
+                       (c2 (macher-agent-cancel-scope-make-child r2))
+                       (c2-aborted nil))
+                  (unwind-protect
+                      (progn
+                        (macher-agent-cancel-scope-register c2 (lambda () (setq c2-aborted t)))
+                        (push c2 (macher-agent-unit-detached-clis u2))
+                        (macher-agent-unit-settle-done child2)
+                        (expect c2-aborted :to-be t)
+                        (expect (macher-agent-unit-detached-clis u2) :to-be nil))
+                    (when (buffer-live-p child2) (kill-buffer child2))))))
           (macher-agent-pop-task-callback "a2a31-tid")
           (when (buffer-live-p child-buf) (kill-buffer child-buf))))))
 

@@ -39,7 +39,8 @@ Models the finite control state from `TurnLifecycle.tla':
   (in-flight-push nil :type list)
   (push-timer nil)
   (reap-timer nil)
-  (wait-timer nil))
+  (wait-timer nil)
+  (batch-ref nil))
 
 (cl-defstruct (macher-agent-session
                (:constructor make-macher-agent-session)
@@ -211,6 +212,9 @@ Expected plist keys include `:line', `:offset', `:dedup-line',
 
 (defvar macher-agent-enqueue-push-function nil
   "Function `(BUF LABEL RESULT &optional KIND)' queuing an async push result.")
+
+(defvar macher-agent-batch-deadlock-check-function nil
+  "Function `(BATCH-REC &optional EXITED-NAME)' scheduling a deadlock check.")
 
 (defvar macher-agent-install-hook nil
   "Hook run by `macher-agent-install' to install plugin integrations.")
@@ -390,6 +394,9 @@ When nil or non-positive, no timeout timer is armed."
 (defvar-local macher-agent-message-queue nil
   "Buffer-local FIFO queue of incoming peer-to-peer messages.")
 
+(defvar-local macher-agent-message-senders nil
+  "Buffer-local FIFO sender names parallel to `macher-agent-message-queue'.")
+
 (defvar-local macher-agent-active-skill-sym nil
   "Store symbol representing the currently active skill preset in buffer.")
 
@@ -439,6 +446,7 @@ When nil or non-positive, no timeout timer is armed."
 (put 'macher-agent-cached-presets 'permanent-local t)
 (put 'macher-agent-routing-stack 'permanent-local t)
 (put 'macher-agent-message-queue 'permanent-local t)
+(put 'macher-agent-message-senders 'permanent-local t)
 (put 'macher-agent-suppress-patch 'permanent-local t)
 (put 'macher-agent-boot-directive 'permanent-local t)
 (put 'macher-agent-force-boot-directive 'permanent-local t)
@@ -695,6 +703,28 @@ Triggered when buffer-local `macher-agent-presets' diverge and are reset.")
 (defun macher-agent-unit-disposed-p (&optional buffer)
   "Return non-nil when BUFFER's unit has been synchronously disposed."
   (eq (macher-agent-unit-state-of buffer) 'disposed))
+
+(defun macher-agent--unit-actively-working-p (buf)
+  "Return non-nil when agent buffer BUF is actively making progress.
+BUF may be a buffer object or buffer name string.  Returns non-nil when
+BUF is live, its unit is not in `disposed', `idle', or `failed', and
+either its state is `running', `sync-batch', `sync-cli', or
+`deactivating'; it owns non-empty `detached-clis', `active-batch',
+`pending-push', or `in-flight-push'; `macher-agent-submit-recovery-pending'
+is non-nil; or `macher-agent-message-queue' is non-empty."
+  (let ((target (if (stringp buf) (get-buffer buf) buf)))
+    (when (and (bufferp target) (buffer-live-p target))
+      (let* ((u (buffer-local-value 'macher-agent-unit target))
+             (u-state (when (macher-agent-unit-p u) (macher-agent-unit-state u))))
+        (and (macher-agent-unit-p u)
+             (not (memq u-state '(disposed idle failed)))
+             (or (memq u-state '(running sync-batch sync-cli deactivating))
+                 (macher-agent-unit-detached-clis u)
+                 (macher-agent-unit-active-batch u)
+                 (macher-agent-unit-pending-push u)
+                 (macher-agent-unit-in-flight-push u)
+                 (buffer-local-value 'macher-agent-submit-recovery-pending target)
+                 (consp (buffer-local-value 'macher-agent-message-queue target))))))))
 
 (defun macher-agent-remove-active-subagent-registries (child-buf &optional fallback-buf)
   "Clear registries tied to CHILD-BUF or optional FALLBACK-BUF."

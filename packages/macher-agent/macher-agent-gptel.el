@@ -1333,7 +1333,46 @@ Returns the effective `macher-agent-presets' list for ORIG-BUF in CONTEXT."
                    tools)
       (let ((directive "CRITICAL DIRECTIVE: Early conversation history has been truncated. You MUST use the `search_conversation_history` tool to retrieve missing context if necessary."))
         (unless (member directive (macher-agent-transmission-state-directives state))
-          (push directive (macher-agent-transmission-state-directives state))))))
+          (push directive (macher-agent-transmission-state-directives state)))))
+    (when-let* ((target-buf (or (macher-agent-transmission-state-target-buffer state)
+                                (current-buffer)))
+                ((buffer-live-p target-buf))
+                (u (buffer-local-value 'macher-agent-unit target-buf))
+                ((macher-agent-unit-p u))
+                (bref (macher-agent-unit-batch-ref u))
+                ((macher-agent-plist-p bref))
+                ((not (plist-get bref :cancelled)))
+                ((not (plist-get bref :cleared)))
+                (children (plist-get bref :children))
+                ((> (length children) 1)))
+      (let* ((plugins (macher-agent-transmission-state-plugins state))
+             (sb (when (macher-agent-plist-p plugins) (plist-get plugins :sandbox)))
+             (p2p-names '("send_message" "wait_for_message"))
+             (has-p2p
+              (or (macher-agent--entries-include-tool-p tools p2p-names)
+                  (and (macher-agent-plist-p sb)
+                       (macher-agent--entries-include-tool-p
+                        (append (plist-get sb :ptc-primitives)
+                                (plist-get sb :ptc-tools))
+                        p2p-names))
+                  (with-current-buffer target-buf
+                    (macher-agent--buffer-has-p2p-tools-p)))))
+        (when has-p2p
+          (let* ((self-name (buffer-name target-buf))
+                 (siblings
+                  (delq nil
+                        (mapcar (lambda (c)
+                                  (let ((nm (if (bufferp c) (buffer-name c) (format "%s" c))))
+                                    (unless (equal nm self-name) nm)))
+                                children)))
+                 (roster-dir
+                  (when siblings
+                    (format "PEER ROSTER: Your buffer name is %S. Exact sibling peer buffer names in this batch (use verbatim in send_message): %s."
+                            self-name
+                            (mapconcat (lambda (s) (format "%S" s)) siblings ", ")))))
+            (when (and roster-dir
+                       (not (member roster-dir (macher-agent-transmission-state-directives state))))
+              (push roster-dir (macher-agent-transmission-state-directives state))))))))
   state)
 
 (defun macher-agent-pipe--append-boot-directive (state)
@@ -2253,6 +2292,56 @@ Also excludes fenced Markdown and Org reasoning blocks even when
          (apply #'concat (nreverse response-parts))
        (apply #'concat (nreverse non-ignored-parts))))))
 
+(defun macher-agent--normalize-tool-identifier (entry)
+  "Return lowercased underscore-normalised tool name for ENTRY, or nil."
+  (when-let* ((raw (macher-agent-canonical-tool-name entry)))
+    (downcase (replace-regexp-in-string "-" "_" raw))))
+
+(defun macher-agent--entries-include-tool-p (entries target-names)
+  "Return non-nil when any element in ENTRIES matches one of TARGET-NAMES."
+  (and (listp entries)
+       (cl-some (lambda (entry)
+                  (let ((norm (macher-agent--normalize-tool-identifier entry)))
+                    (and norm (member norm target-names))))
+                entries)))
+
+(defun macher-agent--buffer-has-p2p-tools-p (&optional info)
+  "Return non-nil when current buffer exposes P2P peer-messaging tools.
+Checks `gptel-tools', FSM INFO tool and primitive plists, context
+`:sandbox' state, and active preset `:ptc-primitives' for
+`send_message' or `wait_for_message'."
+  (let ((p2p-names '("send_message" "wait_for_message")))
+    (or (macher-agent--entries-include-tool-p (bound-and-true-p gptel-tools) p2p-names)
+        (and (macher-agent-plist-p info)
+             (or (macher-agent--entries-include-tool-p (plist-get info :tools) p2p-names)
+                 (macher-agent--entries-include-tool-p (plist-get info :ptc-tools) p2p-names)
+                 (macher-agent--entries-include-tool-p (plist-get info :ptc-primitives) p2p-names)))
+        (when-let* ((ctx (bound-and-true-p macher-agent-persistent-context))
+                    ((macher-agent-context-p ctx))
+                    (plugins (macher-agent-context-plugins ctx))
+                    ((macher-agent-plist-p plugins))
+                    (raw-sb (plist-get plugins :sandbox))
+                    (sb (cond
+                         ((hash-table-p raw-sb)
+                          (gethash (buffer-name (current-buffer)) raw-sb))
+                         ((macher-agent-plist-p raw-sb) raw-sb)
+                         (t nil))))
+          (or (macher-agent--entries-include-tool-p (plist-get sb :ptc-primitives) p2p-names)
+              (macher-agent--entries-include-tool-p (plist-get sb :ptc-tools) p2p-names)))
+        (let* ((ctx (bound-and-true-p macher-agent-persistent-context))
+               (preset-syms
+                (delete-dups
+                 (delq nil
+                       (append (ensure-list (bound-and-true-p macher-agent-presets))
+                               (when-let* ((gp (bound-and-true-p gptel--preset)))
+                                 (list gp)))))))
+          (cl-some (lambda (psym)
+                     (when-let* ((sym (macher-agent-normalise-preset-name psym))
+                                 (spec (macher-agent-lookup-skill-spec sym ctx (current-buffer))))
+                       (macher-agent--entries-include-tool-p
+                        (plist-get spec :ptc-primitives) p2p-names)))
+                   preset-syms)))))
+
 (defun macher-agent-make-transmit-response-hook (on-error &optional on-success expected-task-id)
   "Build response hook invoking ON-ERROR or ON-SUCCESS on turn completion.
 Skips ON-SUCCESS while a routing frame awaits `submit_task_result'.
@@ -2284,7 +2373,11 @@ scope submission and error checks to that task ID."
                               (lambda (tl)
                                 (equal (macher-agent-canonical-tool-name tl)
                                        "submit_task_result"))
-                              (plist-get info :tools))))))
+                              (plist-get info :tools)))
+                        (not (macher-agent--entries-include-tool-p
+                              (append (plist-get info :ptc-tools)
+                                      (plist-get info :ptc-primitives))
+                              '("submit_task_result"))))))
               (routing-stack (bound-and-true-p macher-agent-routing-stack))
               (top-task-id (or (plist-get (car-safe routing-stack) :task-id)
                                (bound-and-true-p macher-agent-current-task-id)))
@@ -2396,7 +2489,17 @@ scope submission and error checks to that task ID."
                                   ((looking-back "\n\n" (max (point-min) (- (point) 2))) "")
                                   ((looking-back "\n" (max (point-min) (- (point) 1))) "\n")
                                   (t "\n\n")))
-                            (msg-body "CRITICAL: You must submit your final answer using the `submit_task_result` tool. Do not reply with plain text. Call `submit_task_result` now.")
+                            (bref (macher-agent-unit-batch-ref unit))
+                            (p2p-batch-p
+                             (and (macher-agent-plist-p bref)
+                                  (not (plist-get bref :cancelled))
+                                  (not (plist-get bref :cleared))
+                                  (> (length (plist-get bref :children)) 1)
+                                  (macher-agent--buffer-has-p2p-tools-p info)))
+                            (msg-body
+                             (if p2p-batch-p
+                                 "CRITICAL: Do not stop with plain text. Continue your delegated workflow using your tools (call send_message / wait_for_message when coordinating with peers, or submit_task_result only when your task is complete)."
+                               "CRITICAL: You must submit your final answer using the `submit_task_result` tool. Do not reply with plain text. Call `submit_task_result` now."))
                             (msg-text (concat sep formatted-prefix msg-body))
                             (ins-beg (point)))
                        (insert msg-text)
@@ -3226,7 +3329,12 @@ enabled (`:auto', t, or nil)."
                     (delq work-scope (macher-agent-unit-detached-clis unit)))
               (when (and (buffer-live-p target-buf)
                          (eq (macher-agent-unit-state unit) 'sync-cli))
-                (macher-agent-unit-set-state target-buf 'running)))))
+                (macher-agent-unit-set-state target-buf 'running))
+              (when-let* ((bref (and (buffer-live-p target-buf)
+                                     (macher-agent-unit-batch-ref unit)))
+                          ((not (macher-agent--unit-actively-working-p target-buf)))
+                          ((functionp macher-agent-batch-deadlock-check-function)))
+                (funcall macher-agent-batch-deadlock-check-function bref)))))
     (macher-agent-cancel-scope-register work-scope abort-cleanup)
     (let ((finish-fn
            (lambda (result)
@@ -3257,7 +3365,12 @@ enabled (`:auto', t, or nil)."
                  (if (buffer-live-p target-buf)
                      (with-current-buffer target-buf
                        (funcall callback result))
-                   (funcall callback result)))))))
+                   (funcall callback result)))
+               (when (and unit (eq kind :cli) (buffer-live-p target-buf))
+                 (when-let* ((bref (macher-agent-unit-batch-ref unit))
+                             ((not (macher-agent--unit-actively-working-p target-buf)))
+                             ((functionp macher-agent-batch-deadlock-check-function)))
+                   (funcall macher-agent-batch-deadlock-check-function bref)))))))
       (when enable-handoff
         (setq handoff-timer
               (run-at-time

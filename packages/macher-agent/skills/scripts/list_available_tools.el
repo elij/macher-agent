@@ -20,9 +20,13 @@
                                (let* ((name (car tool-entry))
                                       (tool (cdr tool-entry))
                                       (name-str (if (stringp name) name (symbol-name name)))
-                                      (desc (if (and (fboundp 'gptel-tool-p) (gptel-tool-p tool))
-                                                (gptel-tool-description tool)
-                                              "")))
+                                      (raw-desc (if (and (fboundp 'gptel-tool-p) (gptel-tool-p tool))
+                                                    (or (gptel-tool-description tool) "")
+                                                  ""))
+                                      (desc (string-trim
+                                             (if (string-match "\n+WORKSPACE DEFINITION:" raw-desc)
+                                                 (substring raw-desc 0 (match-beginning 0))
+                                               raw-desc))))
                                  (push (format "- %s: %s" name-str desc) tools-list)))))))
                      (format "SUCCESS:\n%s"
                              (if tools-list
