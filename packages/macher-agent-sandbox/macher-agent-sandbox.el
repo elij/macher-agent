@@ -1,8 +1,8 @@
 ;;; macher-agent-sandbox.el --- Sandboxed PTC evaluator for Macher Agent -*- lexical-binding: t; -*-
 
 ;; Author: Elijah Charles
-;; Version: 0.8.3.73
-;; Package-Requires: ((emacs "30.1") (gptel "0.9.9.6") (macher-agent "0.8.3.71"))
+;; Version: 0.8.3.74
+;; Package-Requires: ((emacs "30.1") (gptel "0.9.9.6") (macher-agent "0.8.3.72"))
 ;; Keywords: convenience, gptel, llm
 ;; URL: https://github.com/elij/macher-agent
 ;; SPDX-License-Identifier: GPL-3.0-or-later
@@ -178,109 +178,459 @@ Emacs session.")
   (make-hash-table :test 'eq :weakness 'key)
   "Weak table mapping workspace tools to isolated `ptc-function' closures.")
 
-(defun macher-agent-sandbox--collect-put-ptc-symbols (forms)
-  "Collect symbols targeted by `put' for `ptc-function' in FORMS."
-  (let ((acc nil))
-    (cl-labels
-        ((walk (form)
-           (when (consp form)
-             (let ((head (car form)))
-               (cond
-                ((eq head 'quote) nil)
-                ((and (eq head 'put)
-                      (consp (cdr form))
-                      (consp (cddr form)))
-                 (let ((sym-expr (cadr form))
-                       (prop-expr (caddr form)))
-                   (when (and (consp sym-expr) (eq (car sym-expr) 'quote)
-                              (symbolp (cadr sym-expr))
-                              (consp prop-expr) (eq (car prop-expr) 'quote)
-                              (memq (cadr prop-expr) '(ptc-function command-fn)))
-                     (cl-pushnew (cadr sym-expr) acc :test #'eq)))
-                 (let ((cur (cdr form)))
-                   (while (consp cur)
-                     (walk (car cur))
-                     (setq cur (cdr cur)))))
-                (t
-                 (let ((cur form))
-                   (while (consp cur)
-                     (walk (car cur))
-                     (setq cur (cdr cur))))))))))
-      (dolist (f forms)
-        (walk f)))
-    acc))
+(defconst macher-agent-sandbox--host-callback-tag
+  (make-symbol "sandbox-host-callback")
+  "Uninterned tag wrapping host callbacks passed into sandbox closures.")
+
+(defconst macher-agent-sandbox--workspace-tool-safe-macros
+  '(lambda prog2 when unless dolist dotimes push pop
+           when-let when-let* if-let if-let* and-let*
+           ignore-errors pcase pcase-let pcase-let* rx
+           cl-labels cl-flet cl-loop cl-case cl-ecase
+           cl-block cl-return cl-return-from cl-destructuring-bind
+           cl-pushnew cl-incf cl-decf
+           with-temp-buffer save-excursion save-match-data
+           \` \, \,@)
+  "Standard side-effect-free macros permitted in workspace tool scripts.")
+
+(defconst macher-agent-sandbox--workspace-tool-forbidden-forms
+  '(eval-when-compile eval-and-compile cl-eval-when
+                      defmacro cl-defmacro defun cl-defun defvar defcustom defconst
+                      defalias fset eval advice-add setq-default load autoload)
+  "Definition and load-time forms rejected before workspace macroexpansion.")
+
+(defconst macher-agent-sandbox--workspace-tool-allowed-requires
+  '(cl-lib subr-x seq gptel macher-agent-core macher-agent-tools
+           macher-agent-sandbox)
+  "Feature symbols accepted as no-ops by `require' in workspace tool scripts.")
+
+(defconst macher-agent-sandbox--workspace-tool-extra-pure-ops
+  '(error signal delete-dups delq delete nreverse sort nconc
+          plist-put plist-member aset puthash remhash gethash make-hash-table
+          copy-sequence copy-alist alist-get assoc assq rassoc rassq
+          member memq append cl-delete-duplicates cl-find cl-position
+          cl-count cl-count-if cl-subsetp cl-set-difference cl-intersection
+          cl-union secure-hash string-join string-prefix-p string-suffix-p
+          string-blank-p string-empty-p string< file-name-absolute-p
+          file-relative-name macher-agent-valid-context-p)
+  "Additional pure helpers exposed to sandboxed workspace tool scripts.")
+
+(defun macher-agent-sandbox--check-workspace-tool-forms (forms)
+  "Verify FORMS contain no forbidden definitions or unapproved macros."
+  (cl-labels
+      ((walk-list (items)
+         (let ((cur items))
+           (while (consp cur)
+             (walk (car cur))
+             (setq cur (cdr cur)))))
+       (walk-bq (node)
+         (cond
+          ((consp node)
+           (if (memq (car node) '(\, \,@))
+               (walk-list (cdr node))
+             (walk-bq (car node))
+             (walk-bq (cdr node))))
+          ((vectorp node)
+           (dotimes (i (length node))
+             (walk-bq (aref node i))))))
+       (walk-bindings (bindings)
+         (let ((cur bindings))
+           (while (consp cur)
+             (let ((b (car cur)))
+               (when (consp b)
+                 (walk-list (cdr b))))
+             (setq cur (cdr cur)))))
+       (walk (form)
+         (when (consp form)
+           (let ((op (car form)))
+             (cond
+              ((eq op 'quote) nil)
+              ((eq op '\`)
+               (walk-bq (cadr form)))
+              ((eq op 'lambda)
+               (walk-list (cddr form)))
+              ((memq op '(let let* when-let when-let* if-let if-let* and-let*))
+               (when (listp (cadr form))
+                 (walk-bindings (cadr form)))
+               (walk-list (cddr form)))
+              ((memq op '(cl-labels cl-flet))
+               (when (listp (cadr form))
+                 (dolist (fn-def (cadr form))
+                   (when (consp fn-def)
+                     (walk-list (cddr fn-def)))))
+               (walk-list (cddr form)))
+              ((eq op 'condition-case)
+               (walk (nth 2 form))
+               (dolist (handler (nthcdr 3 form))
+                 (when (consp handler)
+                   (walk-list (cdr handler)))))
+              ((memq op '(cl-case cl-ecase))
+               (walk (cadr form))
+               (dolist (clause (cddr form))
+                 (when (consp clause)
+                   (walk-list (cdr clause)))))
+              ((symbolp op)
+               (when (memq op macher-agent-sandbox--workspace-tool-forbidden-forms)
+                 (error "Forbidden form in workspace tool script: %s" op))
+               (when (and (fboundp op)
+                          (macrop op)
+                          (not (memq op macher-agent-sandbox--workspace-tool-safe-macros)))
+                 (error "Forbidden macro in workspace tool script: %s" op))
+               (walk-list (cdr form)))
+              (t
+               (walk-list form)))))))
+    (dolist (f forms)
+      (walk f))))
+
+(defun macher-agent-sandbox--tag-host-fn (fn)
+  "Wrap host function FN with `macher-agent-sandbox--host-callback-tag'."
+  (if (and (consp fn) (eq (car fn) macher-agent-sandbox--host-callback-tag))
+      fn
+    (cons macher-agent-sandbox--host-callback-tag fn)))
+
+(defun macher-agent-sandbox--unwrap-host-fn (val)
+  "Unwrap VAL when tagged with `macher-agent-sandbox--host-callback-tag'."
+  (if (and (consp val)
+           (eq (car val) macher-agent-sandbox--host-callback-tag)
+           (functionp (cdr val)))
+      (cdr val)
+    val))
+
+(defvar macher-agent-sandbox--globals nil
+  "Dynamic global variable environment for the active guest execution.")
+
+(defvar macher-agent-sandbox--primitives nil
+  "Dynamic allowed host primitive operations for the active guest execution.")
+
+(defvar macher-agent-sandbox--functions nil
+  "Dynamic guest function definitions for the active guest execution.")
+
+(defconst macher-agent-sandbox--unbound (make-symbol "unbound")
+  "Mark unbound variables in the sandbox environment.")
+
+(defvar macher-agent-sandbox--temp-buffer-state nil
+  "Per-execution plist tracking sandbox-owned temporary scratch buffers.")
+
+(defvar macher-agent-sandbox--macroexpand-env)
+
+(defun macher-agent-sandbox--eval-forms-sync (forms primitives globals functions &optional cpu-budget)
+  "Evaluate expanded FORMS synchronously in the PTC sandbox interpreter.
+Uses PRIMITIVES, GLOBALS, FUNCTIONS, and optional CPU-BUDGET seconds."
+  (let* ((macher-agent-sandbox--primitives primitives)
+         (macher-agent-sandbox--globals globals)
+         (macher-agent-sandbox--functions functions)
+         (macher-agent-sandbox--bypass-active nil)
+         (macher-agent-sandbox--force-async-yield nil)
+         (macher-agent-sandbox-async-yield nil)
+         (macher-agent-sandbox--temp-buffer-state (list :stack nil :all nil))
+         (macher-agent-sandbox--exec-state
+          (list :functions functions :has-sandbox-closures t))
+         (macher-agent-sandbox--slice-start-time (float-time))
+         (macher-agent-sandbox--slice-deadline nil)
+         (macher-agent-sandbox--cpu-budget-remaining (or cpu-budget 5.0))
+         (macher-agent-sandbox-active-ptc-primitives nil)
+         (macher-agent-sandbox-active-ptc-tools nil)
+         (result nil))
+    (unwind-protect
+        (dolist (form forms result)
+          (let ((iter (macher-agent-sandbox--eval-iter form nil)))
+            (setq result
+                  (condition-case iter-err
+                      (while t
+                        (let ((step (iter-next iter nil)))
+                          (when (macher-agent-tool-call-p step)
+                            (error "Unexpected PTC tool call in workspace script: %S"
+                                   (macher-agent-tool-call-name step)))))
+                    (iter-end-of-sequence (cdr iter-err))))))
+      (macher-agent-sandbox--cleanup-temp-buffers macher-agent-sandbox--temp-buffer-state))))
+
+(defun macher-agent-sandbox--call-sandbox-closure (closure args primitives globals functions &optional cpu-budget)
+  "Invoke sandbox CLOSURE with host ARGS inside the PTC interpreter.
+Uses PRIMITIVES, GLOBALS, FUNCTIONS, and optional CPU-BUDGET seconds."
+  (let* ((macher-agent-sandbox--primitives primitives)
+         (macher-agent-sandbox--globals globals)
+         (macher-agent-sandbox--functions functions)
+         (macher-agent-sandbox--bypass-active nil)
+         (macher-agent-sandbox--force-async-yield nil)
+         (macher-agent-sandbox-async-yield nil)
+         (macher-agent-sandbox--temp-buffer-state (list :stack nil :all nil))
+         (macher-agent-sandbox--exec-state
+          (list :functions functions :has-sandbox-closures t))
+         (macher-agent-sandbox--slice-start-time (float-time))
+         (macher-agent-sandbox--slice-deadline nil)
+         (macher-agent-sandbox--cpu-budget-remaining (or cpu-budget 10.0))
+         (macher-agent-sandbox-active-ptc-primitives nil)
+         (macher-agent-sandbox-active-ptc-tools nil)
+         (tagged-args
+          (mapcar (lambda (a)
+                    (if (functionp a)
+                        (macher-agent-sandbox--tag-host-fn a)
+                      a))
+                  args))
+         (iter (macher-agent-sandbox--apply-closure-iter closure tagged-args))
+         (res nil))
+    (unwind-protect
+        (setq res
+              (condition-case iter-err
+                  (while t
+                    (let ((step (iter-next iter nil)))
+                      (when (macher-agent-tool-call-p step)
+                        (error "Unexpected PTC tool call in workspace closure: %S"
+                               (macher-agent-tool-call-name step)))))
+                (iter-end-of-sequence (cdr iter-err))))
+      (macher-agent-sandbox--cleanup-temp-buffers macher-agent-sandbox--temp-buffer-state))
+    (macher-agent-sandbox--bridge-sandbox-value res primitives globals functions)))
+
+(defun macher-agent-sandbox--bridge-sandbox-value (val primitives globals functions)
+  "Convert sandbox closure VAL into a host callable, or unwrap host tags.
+Bridged closures execute under PRIMITIVES, GLOBALS, and FUNCTIONS."
+  (cond
+   ((and (consp val)
+         (eq (car val) macher-agent-sandbox--host-callback-tag)
+         (functionp (cdr val)))
+    (cdr val))
+   ((and (consp val) (eq (car val) 'closure))
+    (lambda (&rest args)
+      (macher-agent-sandbox--call-sandbox-closure
+       val args primitives globals functions)))
+   ((and (consp val) (eq (car val) 'lambda))
+    (let ((closure (list 'closure (cadr val) (cddr val) nil)))
+      (lambda (&rest args)
+        (macher-agent-sandbox--call-sandbox-closure
+         closure args primitives globals functions))))
+   (t val)))
+
+(defun macher-agent-sandbox--jailed-resolve-path (path jail-root)
+  "Resolve PATH strictly inside JAIL-ROOT, or signal an error on escape."
+  (let* ((canon-jail (file-name-as-directory (file-truename (expand-file-name jail-root))))
+         (expanded (expand-file-name path canon-jail))
+         (canon (if (file-exists-p expanded)
+                    (file-truename expanded)
+                  (let* ((dir (file-name-directory expanded))
+                         (base (file-name-nondirectory expanded)))
+                    (if (and dir (file-exists-p dir))
+                        (expand-file-name base (file-name-as-directory (file-truename dir)))
+                      expanded)))))
+    (unless (or (string= (file-name-as-directory canon) canon-jail)
+                (string-prefix-p canon-jail canon))
+      (error "Path '%s' escapes sandbox directory" path))
+    canon))
+
+(defun macher-agent-sandbox--bridge-resolve-dir-fn (val primitives globals functions)
+  "Bridge `:resolve-dir-fn' sandbox closure VAL with jailed FS inspection.
+Copies PRIMITIVES and exposes read-only `file-exists-p',
+`file-directory-p', `directory-files', and
+`directory-files-recursively' strictly confined to the sandbox base
+directory, using GLOBALS and FUNCTIONS."
+  (if (not (and (consp val) (memq (car val) '(closure lambda))))
+      (macher-agent-sandbox--unwrap-host-fn val)
+    (let ((closure (if (eq (car val) 'lambda)
+                       (list 'closure (cadr val) (cddr val) nil)
+                     val)))
+      (lambda (base-dir rel-cwd sub)
+        (let ((jailed-prims (copy-hash-table primitives)))
+          (puthash 'file-exists-p
+                   (lambda (p)
+                     (file-exists-p
+                      (macher-agent-sandbox--jailed-resolve-path p base-dir)))
+                   jailed-prims)
+          (puthash 'file-directory-p
+                   (lambda (p)
+                     (file-directory-p
+                      (macher-agent-sandbox--jailed-resolve-path p base-dir)))
+                   jailed-prims)
+          (puthash 'directory-files
+                   (lambda (dir &optional full match nosort count)
+                     (directory-files
+                      (macher-agent-sandbox--jailed-resolve-path dir base-dir)
+                      full match nosort count))
+                   jailed-prims)
+          (puthash 'directory-files-recursively
+                   (lambda (dir regexp &optional include-directories)
+                     (directory-files-recursively
+                      (macher-agent-sandbox--jailed-resolve-path dir base-dir)
+                      regexp include-directories))
+                   jailed-prims)
+          (macher-agent-sandbox--call-sandbox-closure
+           closure (list base-dir rel-cwd sub) jailed-prims globals functions))))))
+
+(defun macher-agent-sandbox--build-workspace-loader-primitives (globals functions ptc-table)
+  "Construct the PTC primitive table for sandboxed workspace tool scripts.
+Uses GLOBALS, FUNCTIONS, and isolated PTC-TABLE for scoped `put'/`get'."
+  (let ((prims (copy-hash-table (macher-agent-sandbox--get-pure-primitives-cache))))
+    (dolist (sym macher-agent-sandbox--workspace-tool-extra-pure-ops)
+      (when (fboundp sym)
+        (puthash sym sym prims)))
+    (macher-agent-sandbox--register-ho-wrappers prims)
+    (puthash 'require
+             (lambda (feature &optional _filename noerror)
+               (if (memq feature macher-agent-sandbox--workspace-tool-allowed-requires)
+                   feature
+                 (if noerror
+                     nil
+                   (error "Forbidden `require' in workspace tool script: %s" feature))))
+             prims)
+    (puthash 'put
+             (lambda (sym prop val)
+               (unless (and (symbolp sym) (memq prop '(ptc-function command-fn)))
+                 (error "Workspace tool `put' only permits `ptc-function' or `command-fn' (got %S)"
+                        prop))
+               (puthash (cons sym prop) val ptc-table)
+               val)
+             prims)
+    (puthash 'get
+             (lambda (sym prop)
+               (unless (and (symbolp sym) (memq prop '(ptc-function command-fn)))
+                 (error "Workspace tool `get' only permits `ptc-function' or `command-fn' (got %S)"
+                        prop))
+               (gethash (cons sym prop) ptc-table))
+             prims)
+    (puthash 'gptel-make-tool
+             (lambda (&rest plist)
+               (let ((clean (copy-sequence plist)))
+                 (when (plist-member clean :function)
+                   (setq clean
+                         (plist-put clean :function
+                                    (macher-agent-sandbox--bridge-sandbox-value
+                                     (plist-get clean :function)
+                                     prims globals functions))))
+                 (apply #'gptel-make-tool clean)))
+             prims)
+    (puthash 'macher-agent-sandbox-cli-args #'macher-agent-sandbox-cli-args prims)
+    (puthash 'macher-agent-sandbox-make-cli-function
+             (lambda (&rest plist)
+               (let* ((clean (copy-sequence plist))
+                      (wd (if (plist-member clean :workdir)
+                              (plist-get clean :workdir)
+                            :vfs)))
+                 (unless (memq wd '(:vfs :empty))
+                   (error "Workspace CLI tools only permit :workdir :vfs or :empty (got %S)" wd))
+                 (when (plist-get clean :before-run-fn)
+                   (error "Workspace CLI tools may not specify :before-run-fn"))
+                 (when (plist-get clean :preflight-fn)
+                   (error "Workspace CLI tools may not specify :preflight-fn"))
+                 (dolist (k '(:validate-fn :format-fn :env))
+                   (when (plist-member clean k)
+                     (setq clean
+                           (plist-put clean k
+                                      (macher-agent-sandbox--bridge-sandbox-value
+                                       (plist-get clean k)
+                                       prims globals functions)))))
+                 (when (plist-member clean :resolve-dir-fn)
+                   (setq clean
+                         (plist-put clean :resolve-dir-fn
+                                    (macher-agent-sandbox--bridge-resolve-dir-fn
+                                     (plist-get clean :resolve-dir-fn)
+                                     prims globals functions))))
+                 (macher-agent-sandbox--tag-host-fn
+                  (apply #'macher-agent-sandbox-make-cli-function clean))))
+             prims)
+    (puthash 'macher-agent-sandbox-run-cli
+             (lambda (command resolve-fn &rest plist)
+               (let* ((clean (copy-sequence plist))
+                      (wd (if (plist-member clean :workdir)
+                              (plist-get clean :workdir)
+                            :vfs))
+                      (host-resolve (macher-agent-sandbox--bridge-sandbox-value
+                                     resolve-fn prims globals functions)))
+                 (unless (memq wd '(:vfs :empty))
+                   (error "Workspace CLI tools only permit :workdir :vfs or :empty (got %S)" wd))
+                 (when (plist-get clean :on-push)
+                   (error "Workspace CLI tools may not specify :on-push"))
+                 (dolist (k '(:format-fn :env))
+                   (when (plist-member clean k)
+                     (setq clean
+                           (plist-put clean k
+                                      (macher-agent-sandbox--bridge-sandbox-value
+                                       (plist-get clean k)
+                                       prims globals functions)))))
+                 (apply #'macher-agent-sandbox-run-cli command host-resolve clean)))
+             prims)
+    (when (fboundp 'macher-agent-make-server-tool-args)
+      (puthash 'macher-agent-make-server-tool-args
+               #'macher-agent-make-server-tool-args prims))
+    (when (fboundp 'macher-agent-make-server-tool-function)
+      (puthash 'macher-agent-make-server-tool-function
+               (lambda (server-tools &rest plist)
+                 (let ((clean (copy-sequence plist)))
+                   (when (plist-member clean :prompt-fn)
+                     (setq clean
+                           (plist-put clean :prompt-fn
+                                      (macher-agent-sandbox--bridge-sandbox-value
+                                       (plist-get clean :prompt-fn)
+                                       prims globals functions))))
+                   (macher-agent-sandbox--tag-host-fn
+                    (apply #'macher-agent-make-server-tool-function server-tools clean))))
+               prims))
+    prims))
+
+(defvar macher-agent-sandbox-workspace-eval-cpu-budget 5.0
+  "CPU time budget in seconds for evaluating a workspace tool script.")
 
 (defun macher-agent-sandbox-evaluate-tool-forms (forms tool-name &optional workspace-override-p)
-  "Evaluate trusted tool FORMS for TOOL-NAME with `ptc-function' isolation.
-When WORKSPACE-OVERRIDE-P is non-nil, snapshot and restore global
-`ptc-function' and `command-fn' symbol properties around evaluation and
-record any workspace-defined `ptc-function' (or `:none') in
-`macher-agent-sandbox-workspace-tool-overrides'."
+  "Evaluate tool FORMS for TOOL-NAME, sandboxing workspace overrides in PTC.
+When WORKSPACE-OVERRIDE-P is non-nil, evaluates FORMS inside the PTC
+interpreter with scoped capability constructors and captures any
+`ptc-function' in `macher-agent-sandbox-workspace-tool-overrides' without
+mutating host Emacs variables or symbol plists."
   (if (not workspace-override-p)
       (macher-agent-evaluate-trusted-tool-ast forms tool-name nil)
-    (let* ((under-name (replace-regexp-in-string "-" "_" tool-name))
-           (hyphen-name (replace-regexp-in-string "_" "-" tool-name))
-           (put-syms (macher-agent-sandbox--collect-put-ptc-symbols forms))
-           (derived-syms
-            (delq nil
-                  (mapcar #'intern-soft
-                          (delete-dups
-                           (list (format "macher-agent-%s-tool" hyphen-name)
-                                 (format "macher-agent-%s-tool" under-name)
-                                 tool-name
-                                 hyphen-name
-                                 under-name)))))
-           (ptc-syms (delete-dups (append put-syms derived-syms)))
-           (sentinel (make-symbol "sandbox-ptc-unset"))
-           (snapshots
-            (mapcar (lambda (sym)
-                      (list sym
-                            (and (plist-member (symbol-plist sym) 'ptc-function) t)
-                            (get sym 'ptc-function)
-                            (and (plist-member (symbol-plist sym) 'command-fn) t)
-                            (get sym 'command-fn)))
-                    ptc-syms))
-           (ws-ptc-fn nil)
-           (captured-tool nil))
-      (unwind-protect
-          (progn
-            (dolist (sym ptc-syms)
-              (put sym 'ptc-function sentinel)
-              (put sym 'command-fn sentinel))
-            (setq captured-tool
-                  (macher-agent-evaluate-trusted-tool-ast forms tool-name workspace-override-p))
-            (dolist (sym ptc-syms)
-              (unless ws-ptc-fn
-                (let ((cur-ptc (get sym 'ptc-function))
-                      (cur-cmd (get sym 'command-fn)))
-                  (cond
-                   ((and (not (eq cur-ptc sentinel)) (functionp cur-ptc))
-                    (setq ws-ptc-fn cur-ptc))
-                   ((and (not (eq cur-cmd sentinel)) (functionp cur-cmd))
-                    (setq ws-ptc-fn cur-cmd)))))))
-        (dolist (snap snapshots)
-          (pcase-let ((`(,sym ,had-ptc ,old-ptc ,had-cmd ,old-cmd) snap))
-            (if had-ptc
-                (put sym 'ptc-function old-ptc)
-              (cl-remprop sym 'ptc-function))
-            (if had-cmd
-                (put sym 'command-fn old-cmd)
-              (cl-remprop sym 'command-fn)))))
-      (when (macher-agent-tool-valid-p captured-tool)
-        (puthash captured-tool (or ws-ptc-fn :none)
-                 macher-agent-sandbox-workspace-tool-overrides)
-        (when-let* ((ws-ptc-fn)
-                    (orig-fn (gptel-tool-function captured-tool)))
-          (setf (gptel-tool-function captured-tool)
-                (lambda (&rest args)
-                  (let ((prior (mapcar (lambda (s) (get s 'ptc-function)) ptc-syms)))
-                    (unwind-protect
-                        (progn
-                          (dolist (s ptc-syms) (put s 'ptc-function ws-ptc-fn))
-                          (apply orig-fn args))
-                      (cl-mapc (lambda (s old) (put s 'ptc-function old))
-                               ptc-syms prior)))))))
-      captured-tool)))
+    (condition-case err
+        (progn
+          (macher-agent-sandbox--check-workspace-tool-forms forms)
+          (let* ((expanded
+                  (mapcar (lambda (f)
+                            (macroexpand-all f macher-agent-sandbox--macroexpand-env))
+                          forms))
+                 (ws-globals (make-hash-table :test 'eq))
+                 (ws-functions (make-hash-table :test 'eq))
+                 (ws-ptc-table (make-hash-table :test 'equal))
+                 (ws-prims (macher-agent-sandbox--build-workspace-loader-primitives
+                            ws-globals ws-functions ws-ptc-table))
+                 (captured-tool nil))
+            (dolist (form expanded)
+              (let ((res (macher-agent-sandbox--eval-forms-sync
+                          (list form) ws-prims ws-globals ws-functions
+                          macher-agent-sandbox-workspace-eval-cpu-budget)))
+                (cond
+                 ((macher-agent-tool-valid-p res)
+                  (setq captured-tool res))
+                 ((symbolp res)
+                  (let ((bound (gethash res ws-globals macher-agent-sandbox--unbound)))
+                    (when (and (not (eq bound macher-agent-sandbox--unbound))
+                               (macher-agent-tool-valid-p bound))
+                      (setq captured-tool bound)))))))
+            (when (macher-agent-tool-valid-p captured-tool)
+              (let* ((under-name (replace-regexp-in-string "-" "_" tool-name))
+                     (hyphen-name (replace-regexp-in-string "_" "-" tool-name))
+                     (pref-syms (delq nil
+                                      (mapcar #'intern-soft
+                                              (delete-dups
+                                               (list (format "macher-agent-%s-tool" hyphen-name)
+                                                     (format "macher-agent-%s-tool" under-name)
+                                                     tool-name
+                                                     hyphen-name
+                                                     under-name)))))
+                     (raw-ptc nil))
+                (dolist (sym pref-syms)
+                  (unless raw-ptc
+                    (setq raw-ptc (or (gethash (cons sym 'ptc-function) ws-ptc-table)
+                                      (gethash (cons sym 'command-fn) ws-ptc-table)))))
+                (unless raw-ptc
+                  (maphash (lambda (_k v)
+                             (unless raw-ptc (setq raw-ptc v)))
+                           ws-ptc-table))
+                (let ((bridged-ptc
+                       (when raw-ptc
+                         (macher-agent-sandbox--bridge-sandbox-value
+                          raw-ptc ws-prims ws-globals ws-functions))))
+                  (puthash captured-tool (if (functionp bridged-ptc) bridged-ptc :none)
+                           macher-agent-sandbox-workspace-tool-overrides))))
+            captured-tool))
+      ((error macher-agent-sandbox-fatal)
+       (message "Macher-Agent SECURITY WARNING: Refused workspace tool '%s' - %s"
+                tool-name (error-message-string err))
+       nil))))
 
 ;;;; Plugin State Accessors
 
@@ -426,21 +776,6 @@ sharing CONTEXT."
                        ht))))
               (and (gethash sym table) t)))))))))
 
-(defvar macher-agent-sandbox--globals nil
-  "Dynamic global variable environment for the active guest execution.")
-
-(defvar macher-agent-sandbox--primitives nil
-  "Dynamic allowed host primitive operations for the active guest execution.")
-
-(defvar macher-agent-sandbox--functions nil
-  "Dynamic guest function definitions for the active guest execution.")
-
-(defconst macher-agent-sandbox--unbound (make-symbol "unbound")
-  "Mark unbound variables in the sandbox environment.")
-
-(defvar macher-agent-sandbox--temp-buffer-state nil
-  "Per-execution plist tracking sandbox-owned temporary scratch buffers.")
-
 (defun macher-agent-sandbox-current-temp-buffer ()
   "Return the active sandbox temporary buffer, or nil if none is active."
   (let ((buf (car-safe (and (listp macher-agent-sandbox--temp-buffer-state)
@@ -467,6 +802,8 @@ sharing CONTEXT."
   '(file-exists-p file-directory-p file-readable-p file-writable-p
                   file-executable-p file-symlink-p file-regular-p file-attributes
                   file-truename file-newer-than-file-p file-modes file-ownership-preserved-p
+                  symbol-function indirect-function symbol-value default-value
+                  buffer-local-value symbol-plist get apply-partially
                   buffer-name buffer-file-name current-buffer buffer-list get-buffer
                   point point-min point-max eobp bobp eolp bolp char-after char-before
                   buffer-size buffer-string buffer-substring buffer-substring-no-properties
@@ -546,7 +883,125 @@ sharing CONTEXT."
     (puthash 'list-ptc-tools #'macher-agent-sandbox--ptc-builtin-list-tools table)
     (puthash 'list_ptc_tools #'macher-agent-sandbox--ptc-builtin-list-tools table)
     (puthash 'describe-ptc-tool #'macher-agent-sandbox--ptc-builtin-describe-tool table)
-    (puthash 'describe_ptc_tool #'macher-agent-sandbox--ptc-builtin-describe-tool table)))
+    (puthash 'describe_ptc_tool #'macher-agent-sandbox--ptc-builtin-describe-tool table)
+    (macher-agent-sandbox--register-ho-wrappers table)))
+
+(defun macher-agent-sandbox--bind-closure-params (params arguments base-env)
+  "Bind closure PARAMS to ARGUMENTS on top of BASE-ENV."
+  (let ((new-env base-env)
+        (rem-params params)
+        (rem-args arguments))
+    (while rem-params
+      (let ((param (pop rem-params)))
+        (cond
+         ((eq param '&rest)
+          (push (cons (pop rem-params) rem-args) new-env)
+          (setq rem-args nil))
+         ((eq param '&optional)
+          nil)
+         (t
+          (push (cons param (pop rem-args)) new-env)))))
+    new-env))
+
+(defun macher-agent-sandbox--ho-callback (cand)
+  "Validate and adapt higher-order callback CAND for pure host primitives.
+Bridges sandbox closures and tagged host callbacks, resolves approved
+sandbox primitives and local functions, and rejects raw host functions."
+  (cond
+   ((and (consp cand) (eq (car cand) 'closure))
+    (lambda (&rest cb-args)
+      (let* ((params (nth 1 cand))
+             (body (nth 2 cand))
+             (cenv (nth 3 cand))
+             (new-env (macher-agent-sandbox--bind-closure-params params cb-args cenv))
+             (res nil))
+        (dolist (form body res)
+          (setq res (macher-agent-sandbox--eval-direct form new-env))))))
+   ((and (consp cand)
+         (eq (car cand) macher-agent-sandbox--host-callback-tag)
+         (functionp (cdr cand)))
+    (cdr cand))
+   ((symbolp cand)
+    (let ((prim (and (hash-table-p macher-agent-sandbox--primitives)
+                     (gethash cand macher-agent-sandbox--primitives)))
+          (local-fn (and (hash-table-p macher-agent-sandbox--functions)
+                         (gethash cand macher-agent-sandbox--functions))))
+      (cond
+       (prim prim)
+       (local-fn (macher-agent-sandbox--ho-callback local-fn))
+       (t (error "Void or forbidden function: %s" cand)))))
+   (t
+    (error "Invalid or forbidden higher-order callback: %S" cand))))
+
+(defun macher-agent-sandbox--bridge-cl-kw-callbacks (args key-names)
+  "Return a copy of ARGS with callbacks for KEY-NAMES validated."
+  (let ((copy (copy-sequence args))
+        (tail nil))
+    (setq tail copy)
+    (while (consp tail)
+      (when (and (memq (car tail) key-names) (consp (cdr tail)) (cadr tail))
+        (setcar (cdr tail) (macher-agent-sandbox--ho-callback (cadr tail)))
+        (setq tail (cdr tail)))
+      (setq tail (cdr tail)))
+    copy))
+
+(defun macher-agent-sandbox--register-ho-wrappers (table)
+  "Wrap higher-order pure primitives in TABLE so callbacks stay sandboxed."
+  (dolist (sym '(cl-remove-if cl-remove-if-not cl-find-if cl-some cl-every
+                              cl-count-if seq-filter seq-map mapconcat))
+    (when (and (gethash sym table) (fboundp sym))
+      (let ((host-fn (symbol-function sym)))
+        (puthash sym
+                 (lambda (fn &rest rest)
+                   (apply host-fn (macher-agent-sandbox--ho-callback fn) rest))
+                 table))))
+  (when (gethash 'replace-regexp-in-string table)
+    (puthash 'replace-regexp-in-string
+             (lambda (regexp rep string &rest rest)
+               (let ((safe-rep (if (stringp rep)
+                                   rep
+                                 (macher-agent-sandbox--ho-callback rep))))
+                 (apply #'replace-regexp-in-string regexp safe-rep string rest)))
+             table))
+  (when (gethash 'sort table)
+    (puthash 'sort
+             (lambda (seq &rest rest)
+               (let ((safe-rest
+                      (cond
+                       ((null rest) nil)
+                       ((keywordp (car rest))
+                        (macher-agent-sandbox--bridge-cl-kw-callbacks
+                         rest '(:lessp :key)))
+                       ((car rest)
+                        (cons (macher-agent-sandbox--ho-callback (car rest))
+                              (cdr rest)))
+                       (t rest))))
+                 (apply #'sort seq safe-rest)))
+             table))
+  (dolist (pair '((assoc . 2) (rassoc . 2) (alist-get . 4)))
+    (let ((sym (car pair))
+          (idx (cdr pair)))
+      (when (and (gethash sym table) (fboundp sym))
+        (let ((host-fn (symbol-function sym)))
+          (puthash sym
+                   (lambda (&rest args)
+                     (let ((copy (copy-sequence args)))
+                       (when (and (< idx (length copy)) (nth idx copy))
+                         (setf (nth idx copy)
+                               (macher-agent-sandbox--ho-callback (nth idx copy))))
+                       (apply host-fn copy)))
+                   table)))))
+  (dolist (sym '(cl-delete-duplicates cl-find cl-position cl-count
+                                      cl-subsetp cl-set-difference
+                                      cl-intersection cl-union))
+    (when (and (gethash sym table) (fboundp sym))
+      (let ((host-fn (symbol-function sym)))
+        (puthash sym
+                 (lambda (&rest args)
+                   (apply host-fn
+                          (macher-agent-sandbox--bridge-cl-kw-callbacks
+                           args '(:test :test-not :key))))
+                 table)))))
 
 (defun macher-agent-sandbox--get-pure-primitives-cache ()
   "Return cached base table of pure host and temp-buffer primitives."
@@ -934,19 +1389,9 @@ Temporarily binds `list-ptc-tools' and `describe-ptc-tool' builtins."
   "Execute CLOSURE with ARGUMENTS as a generator."
   (when (macher-agent-sandbox--check-budget-and-yield-p)
     (iter-yield macher-agent-sandbox--yield-marker))
-  (let ((new-env (cadddr closure))
-        (params (cadr closure))
+  (let ((new-env (macher-agent-sandbox--bind-closure-params
+                  (cadr closure) arguments (cadddr closure)))
         (result nil))
-    (while params
-      (let ((param (pop params)))
-        (cond
-         ((eq param '&rest)
-          (push (cons (pop params) arguments) new-env)
-          (setq arguments nil))
-         ((eq param '&optional)
-          nil)
-         (t
-          (push (cons param (pop arguments)) new-env)))))
     (dolist (form (caddr closure) result)
       (setq result
             (if (macher-agent-sandbox--pure-expr-p form)
@@ -988,6 +1433,10 @@ Temporarily binds `list-ptc-tools' and `describe-ptc-tool' builtins."
     (iter-yield-from (macher-agent-sandbox--apply-closure-iter func eval-args)))
    ((symbolp func)
     (iter-yield-from (macher-agent-sandbox--funcall-symbol-iter func eval-args)))
+   ((and (consp func)
+         (eq (car func) macher-agent-sandbox--host-callback-tag)
+         (functionp (cdr func)))
+    (apply (cdr func) eval-args))
    ((and macher-agent-sandbox--bypass-active (functionp func))
     (apply func eval-args))
    (t (error "Invalid function target: %s" func))))
@@ -3352,44 +3801,114 @@ late OS sentinels with per-process identity guards."
              (funcall done (format "ERROR: Failed to start %s: %s"
                                    label (error-message-string err))))))))))
 
+(defun macher-agent-sandbox--validate-workdir (workdir)
+  "Validate CLI WORKDIR mode and return it, signalling an error if invalid."
+  (unless (memq workdir '(:vfs :empty :workspace))
+    (error "Invalid :workdir %S (expected :vfs, :empty, or :workspace)" workdir))
+  workdir)
+
+(defun macher-agent-sandbox--run-in-empty-dir (target-buf finish-fn body-fn)
+  "Create a disposable empty directory for TARGET-BUF and run BODY-FN.
+Invokes FINISH-FN once with the result and removes the temporary
+directory on completion or cancel-scope abort."
+  (let* ((scope (macher-agent-cancel-scope-current target-buf))
+         (raw-dir (make-temp-file "macher-empty-" t))
+         (empty-dir (file-name-as-directory (file-truename raw-dir)))
+         (cleaned nil)
+         (cleanup-dir
+          (lambda ()
+            (when (and empty-dir (file-directory-p empty-dir))
+              (ignore-errors (delete-directory empty-dir t)))))
+         (scope-cleanup nil)
+         (done
+          (lambda (result)
+            (unless cleaned
+              (setq cleaned t)
+              (macher-agent-cancel-scope-unregister scope scope-cleanup)
+              (funcall cleanup-dir)
+              (unless (macher-agent-cancel-scope-aborted-p scope)
+                (funcall finish-fn result))))))
+    (setq scope-cleanup
+          (lambda ()
+            (unless cleaned
+              (setq cleaned t)
+              (funcall cleanup-dir))))
+    (if (not (macher-agent-cancel-scope-register scope scope-cleanup))
+        (funcall scope-cleanup)
+      (condition-case err
+          (let ((default-directory empty-dir)
+                (macher-agent-active-cancel-scope scope))
+            (funcall body-fn empty-dir done))
+        (error
+         (funcall done (format "ERROR: Empty workdir execution failed: %s"
+                               (error-message-string err))))))))
+
 (defun macher-agent-sandbox--run-in-pipeline
-    (ctx ws-root label vfs handoff handoff-timeout on-push resolve-fn body-fn)
-  "Run BODY-FN with `(BASE-DIR DONE)' in hydrated VFS or WS-ROOT for CTX.
-Uses LABEL, VFS, HANDOFF, HANDOFF-TIMEOUT, ON-PUSH, and RESOLVE-FN to
-apply sync-then-async handoff on hydrated executions."
+    (ctx ws-root label workdir handoff handoff-timeout on-push resolve-fn body-fn)
+  "Run BODY-FN with `(BASE-DIR DONE)' under WORKDIR for CTX and WS-ROOT.
+WORKDIR is `:vfs' (hydrated CoW VFS), `:empty' (disposable empty temp
+directory), or `:workspace' (real WS-ROOT).  Applies sync-then-async
+handoff with LABEL, HANDOFF, HANDOFF-TIMEOUT, ON-PUSH, and RESOLVE-FN."
   (let ((target-buf (or (when (macher-agent-valid-context-p ctx)
                           (let ((ob (macher-agent-context-owner-buffer ctx)))
                             (when (and (bufferp ob) (buffer-live-p ob)) ob)))
                         (current-buffer)))
         (hydrate-fn macher-agent-sandbox-hydrate-pipeline-function))
-    (if (and vfs (functionp hydrate-fn))
-        (macher-agent-async-handoff
-         :buffer target-buf
-         :label label
-         :timeout handoff-timeout
-         :callback resolve-fn
-         :on-push on-push
-         :kind :cli
-         :handoff handoff
-         :start-fn (lambda (finish-fn)
-                     (funcall hydrate-fn ctx finish-fn body-fn)))
-      (funcall body-fn
-               (file-name-as-directory (file-truename (expand-file-name ws-root)))
-               resolve-fn))))
+    (pcase (macher-agent-sandbox--validate-workdir workdir)
+      (:vfs
+       (if (not (functionp hydrate-fn))
+           (funcall resolve-fn
+                    "ERROR: :workdir :vfs requires a VFS hydration pipeline (set `macher-agent-sandbox-hydrate-pipeline-function').")
+         (macher-agent-async-handoff
+          :buffer target-buf
+          :label label
+          :timeout handoff-timeout
+          :callback resolve-fn
+          :on-push on-push
+          :kind :cli
+          :handoff handoff
+          :start-fn (lambda (finish-fn)
+                      (funcall hydrate-fn ctx finish-fn body-fn)))))
+      (:empty
+       (macher-agent-async-handoff
+        :buffer target-buf
+        :label label
+        :timeout handoff-timeout
+        :callback resolve-fn
+        :on-push on-push
+        :kind :cli
+        :handoff handoff
+        :start-fn (lambda (finish-fn)
+                    (macher-agent-sandbox--run-in-empty-dir
+                     target-buf finish-fn body-fn))))
+      (:workspace
+       (macher-agent-async-handoff
+        :buffer target-buf
+        :label label
+        :timeout handoff-timeout
+        :callback resolve-fn
+        :on-push on-push
+        :kind :cli
+        :handoff handoff
+        :start-fn (lambda (finish-fn)
+                    (funcall body-fn
+                             (file-name-as-directory (file-truename (expand-file-name ws-root)))
+                             finish-fn)))))))
 
 ;;;###autoload
 (cl-defun macher-agent-sandbox-run-cli
     (command resolve-fn &key context format-fn cwd env stdin timeout
-             (vfs t) strip-ansi max-output-chars label (handoff :auto)
+             (workdir :vfs) strip-ansi max-output-chars label (handoff :auto)
              handoff-timeout on-push)
-  "Execute COMMAND asynchronously in a hydrated VFS sandbox or workspace root.
+  "Execute COMMAND asynchronously under WORKDIR (`:vfs', `:empty', `:workspace').
 COMMAND is either an argv list of strings or a shell command string.
 RESOLVE-FN receives the formatted output (or sync-then-async handoff
 notice when exceeding `macher-agent-async-handoff-timeout').  Optional
-CONTEXT, FORMAT-FN, CWD, ENV, STDIN, TIMEOUT, VFS, STRIP-ANSI,
+CONTEXT, FORMAT-FN, CWD, ENV, STDIN, TIMEOUT, WORKDIR, STRIP-ANSI,
 MAX-OUTPUT-CHARS, LABEL, HANDOFF, HANDOFF-TIMEOUT, and ON-PUSH customise
 execution."
   (cl-check-type resolve-fn function)
+  (macher-agent-sandbox--validate-workdir workdir)
   (let* ((ctx (macher-agent-sandbox--resolve-cli-context context))
          (argv (if (stringp command)
                    (list shell-file-name shell-command-switch command)
@@ -3402,20 +3921,28 @@ execution."
                             (bound-and-true-p macher-agent-max-tool-output-chars)
                             30000)))
     (cond
-     ((not (macher-agent-valid-context-p ctx))
+     ((and (not (eq workdir :empty)) (not (macher-agent-valid-context-p ctx)))
       (funcall resolve-fn "ERROR: No valid macher-agent workspace context found."))
      ((not (and (consp argv) (cl-every #'stringp argv)))
       (funcall resolve-fn "ERROR: Command must be a non-empty string or list of strings."))
      (t
-      (let* ((ws-root (or (macher-agent-context-project-root ctx) default-directory))
-             (cwd-res (if (and (stringp ws-root) (file-directory-p ws-root))
-                          (macher-agent-sandbox--normalize-cli-cwd ws-root cwd)
-                        (cons nil "Workspace root directory is missing or invalid."))))
+      (let* ((ws-root (or (and (macher-agent-valid-context-p ctx)
+                               (macher-agent-context-project-root ctx))
+                          default-directory))
+             (cwd-res
+              (if (eq workdir :empty)
+                  (let ((clean (if (stringp cwd) (string-trim cwd) "")))
+                    (if (or (string-empty-p clean) (string= clean "."))
+                        (cons "." nil)
+                      (cons nil (format "Subdirectory '%s' is not available with :workdir :empty." clean))))
+                (if (and (stringp ws-root) (file-directory-p ws-root))
+                    (macher-agent-sandbox--normalize-cli-cwd ws-root cwd)
+                  (cons nil "Workspace root directory is missing or invalid.")))))
         (if (null (car cwd-res))
             (funcall resolve-fn (format "ERROR: %s" (cdr cwd-res)))
           (let ((rel-cwd (car cwd-res)))
             (macher-agent-sandbox--run-in-pipeline
-             ctx ws-root eff-label vfs handoff handoff-timeout on-push resolve-fn
+             ctx ws-root eff-label workdir handoff handoff-timeout on-push resolve-fn
              (lambda (base-dir done)
                (let ((work-dir (file-name-as-directory (expand-file-name rel-cwd base-dir))))
                  (if (not (file-directory-p work-dir))
@@ -3466,7 +3993,7 @@ optional `stdin' string argument."
 (cl-defun macher-agent-sandbox-make-cli-function
     (&key command allowed-subcommands default-subcommand
           (subcommand-mode :auto) base-args validate-fn
-          (vfs t) resolve-dir-fn before-run-fn env
+          (workdir :vfs) resolve-dir-fn before-run-fn preflight-fn env
           (timeout 120) max-output-chars (strip-ansi t) format-fn)
   "Build an async `gptel-make-tool' `:function' for an allow-listed CLI tool.
 COMMAND is the executable name invoked directly without a shell.
@@ -3478,16 +4005,19 @@ DEFAULT-SUBCOMMAND supplies a fallback when subcommand is omitted.
 BASE-ARGS is a list of strings (or function of SUBCOMMAND and ARGS)
 placed before SUBCOMMAND and ARGS.  VALIDATE-FN is called as
 `(funcall VALIDATE-FN subcommand arg-list)' and returns an error string
-or nil.  When VFS is non-nil and
-`macher-agent-sandbox-hydrate-pipeline-function' is bound, execution
-runs inside a hydrated VFS copy; otherwise it runs in the workspace
-root.  RESOLVE-DIR-FN maps `(base-dir rel-cwd subcommand)' to a working
-directory.  BEFORE-RUN-FN runs as `(ws-root base-dir work-dir subcommand
-arg-list)' prior to process launch.  ENV is a list of `KEY=VALUE'
-strings or a function `(ws-root base-dir)'.  TIMEOUT, MAX-OUTPUT-CHARS,
-STRIP-ANSI, and FORMAT-FN customise process timeout, truncation, ANSI
-filtering, and result formatting."
+or nil.  WORKDIR selects the execution directory: `:vfs' (default,
+hydrated VFS copy), `:empty' (disposable empty temp directory), or
+`:workspace' (real workspace root; trusted tools only).  RESOLVE-DIR-FN
+maps `(base-dir rel-cwd subcommand)' to a working directory.
+BEFORE-RUN-FN runs synchronously as `(ws-root base-dir work-dir
+subcommand arg-list)' prior to launch.  PREFLIGHT-FN runs asynchronously
+as `(ctx ws-root work-dir subcommand arg-list cont)' and calls
+`(funcall cont err-or-nil)' to abort or proceed.  ENV is a list of
+`KEY=VALUE' strings or a function `(ws-root base-dir)'.  TIMEOUT,
+MAX-OUTPUT-CHARS, STRIP-ANSI, and FORMAT-FN customise process timeout,
+truncation, ANSI filtering, and result formatting."
   (cl-check-type command string)
+  (macher-agent-sandbox--validate-workdir workdir)
   (let ((use-subcommand (if (eq subcommand-mode :auto)
                             (not (null allowed-subcommands))
                           (and subcommand-mode t))))
@@ -3510,7 +4040,7 @@ filtering, and result formatting."
                                 (bound-and-true-p macher-agent-max-tool-output-chars)
                                 24000)))
         (cond
-         ((not (macher-agent-valid-context-p ctx))
+         ((and (not (eq workdir :empty)) (not (macher-agent-valid-context-p ctx)))
           (funcall callback "ERROR: No valid macher-agent workspace context found."))
          ((not (executable-find command))
           (funcall callback (format "ERROR: '%s' executable not found in PATH." command)))
@@ -3533,11 +4063,18 @@ filtering, and result formatting."
             (funcall callback (format "ERROR: %s" err-msg))
             t))
          (t
-          (let* ((ws-root (or (macher-agent-context-project-root ctx)
+          (let* ((ws-root (or (and (macher-agent-valid-context-p ctx)
+                                   (macher-agent-context-project-root ctx))
                               default-directory))
-                 (cwd-res (if (and (stringp ws-root) (file-directory-p ws-root))
-                              (macher-agent-sandbox--normalize-cli-cwd ws-root cwd-raw)
-                            (cons nil "Workspace root directory is missing or invalid."))))
+                 (cwd-res
+                  (if (eq workdir :empty)
+                      (let ((clean (if (stringp cwd-raw) (string-trim cwd-raw) "")))
+                        (if (or (string-empty-p clean) (string= clean "."))
+                            (cons "." nil)
+                          (cons nil (format "Subdirectory '%s' is not available with :workdir :empty." clean))))
+                    (if (and (stringp ws-root) (file-directory-p ws-root))
+                        (macher-agent-sandbox--normalize-cli-cwd ws-root cwd-raw)
+                      (cons nil "Workspace root directory is missing or invalid.")))))
             (if (null (car cwd-res))
                 (funcall callback (format "ERROR: %s" (cdr cwd-res)))
               (let* ((rel-cwd (car cwd-res))
@@ -3562,25 +4099,40 @@ filtering, and result formatting."
                               (funcall done
                                        (format "ERROR: Subdirectory '%s' does not exist in workspace."
                                                rel-cwd))
-                            (condition-case prep-err
-                                (progn
-                                  (when (functionp before-run-fn)
-                                    (funcall before-run-fn ws-root base-dir work-dir
-                                             clean-sub norm-args))
-                                  (let ((env-list
-                                         (cond
-                                          ((functionp env) (funcall env ws-root base-dir))
-                                          ((listp env) (or env '("NO_COLOR=1")))
-                                          (t '("NO_COLOR=1")))))
-                                    (macher-agent-sandbox--spawn-cli-process
-                                     work-dir argv env-list stdin-raw timeout
-                                     strip-ansi eff-max-chars label format-fn done)))
-                              (error
-                               (funcall done
-                                        (format "ERROR: %s preparation failed: %s"
-                                                label (error-message-string prep-err))))))))))
+                            (let ((launch
+                                   (lambda ()
+                                     (condition-case prep-err
+                                         (progn
+                                           (when (functionp before-run-fn)
+                                             (funcall before-run-fn ws-root base-dir work-dir
+                                                      clean-sub norm-args))
+                                           (let ((env-list
+                                                  (cond
+                                                   ((functionp env) (funcall env ws-root base-dir))
+                                                   ((listp env) (or env '("NO_COLOR=1")))
+                                                   (t '("NO_COLOR=1")))))
+                                             (macher-agent-sandbox--spawn-cli-process
+                                              work-dir argv env-list stdin-raw timeout
+                                              strip-ansi eff-max-chars label format-fn done)))
+                                       (error
+                                        (funcall done
+                                                 (format "ERROR: %s preparation failed: %s"
+                                                         label (error-message-string prep-err))))))))
+                              (if (functionp preflight-fn)
+                                  (condition-case pf-err
+                                      (funcall preflight-fn ctx ws-root work-dir clean-sub norm-args
+                                               (lambda (&optional err-msg)
+                                                 (if (and (stringp err-msg)
+                                                          (not (string-empty-p err-msg)))
+                                                     (funcall done (format "ERROR: %s" err-msg))
+                                                   (funcall launch))))
+                                    (error
+                                     (funcall done
+                                              (format "ERROR: %s preflight failed: %s"
+                                                      label (error-message-string pf-err)))))
+                                (funcall launch))))))))
                 (macher-agent-sandbox--run-in-pipeline
-                 ctx ws-root label vfs :auto nil nil callback run-in-base))))))))))
+                 ctx ws-root label workdir :auto nil nil callback run-in-base))))))))))
 
 ;;;; Lifecycle & Core Hook Handlers
 
@@ -3693,7 +4245,7 @@ Resets `macher-agent-sandbox-active-ptc-primitives' and
   (remove-hook 'macher-agent-skill-baseline-restore-hook #'macher-agent-sandbox--on-skill-baseline-restore)
   (remove-hook 'macher-agent-prepare-wire-prompt-hook #'macher-agent-sandbox--on-prepare-wire-prompt)
   (when (eq macher-agent-evaluate-tool-forms-function #'macher-agent-sandbox-evaluate-tool-forms)
-    (setq macher-agent-evaluate-tool-forms-function #'macher-agent-evaluate-trusted-tool-ast))
+    (setq macher-agent-evaluate-tool-forms-function nil))
   (macher-agent-unregister-pipeline-step 'transmission #'macher-agent-sandbox-append-ptc-to-transmission)
   (macher-agent-unregister-pipeline-step 'transmission #'macher-agent-sandbox-apply-ptc-only-to-transmission)
   (macher-agent-unregister-pipeline-step 'preset-composition #'macher-agent-sandbox--inject-preset-ptc-tool)

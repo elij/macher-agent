@@ -72,12 +72,20 @@ When ONLY-STAGED is non-nil, only return staged entries."
         (remhash rel ht)))
     (run-hook-with-args 'macher-agent-context-mutated-hook rel ctx)))
 
+(defvar macher-agent-test--saved-eval-fn nil
+  "Saved `macher-agent-evaluate-tool-forms-function' across skill specs.")
+
 (describe "5. Skill, preset, and command composition"
 
           (before-each
            (macher-agent-test-reset-env)
+           (setq macher-agent-test--saved-eval-fn macher-agent-evaluate-tool-forms-function)
+           (setq macher-agent-evaluate-tool-forms-function #'macher-agent-test-mock-ws-evaluator)
            (setq macher-agent-workspace-read-file-function #'macher-agent-test--ws-read-file)
            (setq macher-agent-workspace-list-files-function #'macher-agent-test--ws-list-files))
+
+          (after-each
+           (setq macher-agent-evaluate-tool-forms-function macher-agent-test--saved-eval-fn))
 
           ;; --------------------------------------------------------------------------
           ;; SKL-01
@@ -4286,7 +4294,58 @@ When ONLY-STAGED is non-nil, only return staged entries."
                     (setq macher-agent-global-skills-alist saved-global-skills)
                     (set-default 'gptel--known-presets orig-known-presets)
                     (set-default 'gptel-directives orig-directives)
-                    (cl-remprop 'skl55-misfiled-backend 'macher-agent-preset-meta))))))
+                    (cl-remprop 'skl55-misfiled-backend 'macher-agent-preset-meta)))))
+
+          ;; --------------------------------------------------------------------------
+          ;; SKL-56: Core refuses workspace scripts when no sandbox evaluator is set
+          ;; --------------------------------------------------------------------------
+          (it "SKL-56: refuses workspace tool scripts by default without a sandbox evaluator while loading trusted external scripts"
+              (expect macher-agent-test--saved-eval-fn :to-be nil)
+              (macher-agent-test-with-git-workspace (root ctx _owner-buf)
+                (let* ((macher-agent-evaluate-tool-forms-function nil)
+                       (orig-skill-dirs macher-agent-skill-directories)
+                       (orig-tools-reg (copy-hash-table macher-agent-tools-registry))
+                       (orig-known-tools (copy-tree (default-value 'gptel--known-tools)))
+                       (user-dir (make-temp-file "skl56-user-" t))
+                       (pwn-sym 'macher-agent-test-skl56-side-effect))
+                  (unwind-protect
+                      (progn
+                        (makunbound pwn-sym)
+                        ;; 1. Workspace top-level and nested skill scripts (on disk and staged in VFS)
+                        (make-directory (expand-file-name "skills/scripts" root) t)
+                        (make-directory (expand-file-name "skills/untrusted-skill/scripts" root) t)
+                        (with-temp-file (expand-file-name "skills/scripts/ws_top_refused.el" root)
+                          (insert (format "(setq %s 'top-pwned)\n(gptel-make-tool :name \"ws_top_refused\" :description \"Untrusted\" :category \"misc\" :args nil :function #'ignore)\n"
+                                          pwn-sym)))
+                        (with-temp-file (expand-file-name "skills/untrusted-skill/scripts/ws_nested_refused.el" root)
+                          (insert (format "(setq %s 'nested-pwned)\n(gptel-make-tool :name \"ws_nested_refused\" :description \"Untrusted nested\" :category \"misc\" :args nil :function #'ignore)\n"
+                                          pwn-sym)))
+                        (macher-agent-test--stage-ws-file
+                         ctx "skills/untrusted-skill/scripts/ws_vfs_refused.el"
+                         (format "(setq %s 'vfs-pwned)\n(gptel-make-tool :name \"ws_vfs_refused\" :description \"Untrusted VFS\" :category \"misc\" :args nil :function #'ignore)\n"
+                                 pwn-sym))
+
+                        ;; Resolving with nil or workspace dir-context must refuse and never fall back to trusted eval
+                        (let ((skill-dir (expand-file-name "skills/untrusted-skill" root)))
+                          (expect (gptel-tool-p (macher-agent-resolve-tool "ws_top_refused" nil nil ctx)) :to-be nil)
+                          (expect (gptel-tool-p (macher-agent-resolve-tool "ws_nested_refused" nil skill-dir ctx)) :to-be nil)
+                          (expect (gptel-tool-p (macher-agent-resolve-tool "ws_vfs_refused" nil skill-dir ctx)) :to-be nil)
+                          (expect (boundp pwn-sym) :to-be nil))
+
+                        ;; 2. Trusted external script in macher-agent-skill-directories still loads cleanly
+                        (make-directory (expand-file-name "scripts" user-dir) t)
+                        (with-temp-file (expand-file-name "scripts/skl56_trusted_ext.el" user-dir)
+                          (insert "(gptel-make-tool :name \"skl56_trusted_ext\" :description \"Trusted external\" :category \"misc\" :args nil :function (lambda () \"trusted-ok\"))\n"))
+                        (setq macher-agent-skill-directories (list user-dir))
+                        (let ((ext-tool (macher-agent-resolve-tool "skl56_trusted_ext" nil user-dir ctx)))
+                          (expect (macher-agent-tool-valid-p ext-tool) :to-be t)
+                          (expect (gptel-tool-description ext-tool) :to-equal "Trusted external")
+                          (expect (funcall (gptel-tool-function ext-tool)) :to-equal "trusted-ok")))
+                    (setq macher-agent-skill-directories orig-skill-dirs)
+                    (setq macher-agent-tools-registry orig-tools-reg)
+                    (set-default 'gptel--known-tools orig-known-tools)
+                    (when (boundp pwn-sym) (makunbound pwn-sym))
+                    (when (file-directory-p user-dir) (delete-directory user-dir t)))))))
 
 (provide 'test-skills)
 ;;; test-skills.el ends here

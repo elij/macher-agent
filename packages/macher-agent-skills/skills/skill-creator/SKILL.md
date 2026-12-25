@@ -92,11 +92,11 @@ Supported YAML frontmatter keys:
 
 ### Creating a Tool (`skills/scripts/<name>.el`)
 Place custom Emacs Lisp tools in `skills/scripts/` and keep the filename (`<name>.el`), `:name "<name>"`, and `(setq macher-agent-<name>-tool ...)` aligned:
-- **Pure Emacs Lisp tools**: define with `gptel-make-tool` (`:async t` wrapped in `macher-agent-with-presentation-context` when accessing `context` / async callbacks, or a plain `:function` for synchronous pure Elisp).
-- **VFS-hydrated CLI tools**: pair `gptel-make-tool` with `:args (macher-agent-sandbox-cli-args ...)` and `:function (macher-agent-sandbox-make-cli-function :command "..." :allowed-subcommands '(...) :vfs t)` for allow-listed, non-blocking, cancel-scope-safe CLI commands over temporary VFS-hydrated copies (automatic 10s async handoff).
-- **Stateless provider server-side tools**: define with `macher-agent-make-server-tool` or `gptel-make-tool` (`:category "server"`, `:async t`, `:args (macher-agent-make-server-tool-args)` or custom `:args`, `:function (macher-agent-make-server-tool-function '(...) :prompt-fn ... :request-params ...)`). Server-tool shims reuse the caller's active `gptel-backend` and `gptel-model` by default (`macher-agent-server-tool-backend` / `macher-agent-server-tool-model` default to `nil`) and execute via a single stateless `gptel-request` with zero subagent spawning.
+- **Pure Emacs Lisp tools**: define with `gptel-make-tool` using pure Elisp helpers and `let`-bound `lambda` / `cl-labels`.
+- **Sandboxed CLI tools**: pair `gptel-make-tool` with `:args (macher-agent-sandbox-cli-args ...)` and `:function (macher-agent-sandbox-make-cli-function :command "..." :allowed-subcommands '(...) :workdir :vfs)` (or `:workdir :empty` for stateless queries that do not read project files) for allow-listed, non-blocking, cancel-scope-safe CLI commands with automatic 10s async handoff.
+- **Stateless provider server-side tools**: define with `gptel-make-tool` (`:category "server"`, `:async t`, `:args (macher-agent-make-server-tool-args)` or custom `:args`, `:function (macher-agent-make-server-tool-function '(...) :prompt-fn ... :request-params ...)`). Server-tool shims reuse the caller's active `gptel-backend` and `gptel-model` by default and execute via a single stateless `gptel-request` with zero subagent spawning.
 
-### AST Security Rules (`macher-agent-secure-ast-p`)
-All `skills/scripts/*.el` files are validated by `macher-agent-secure-ast-p` before evaluation:
-- Do NOT use `defun`, `cl-defun`, `defvar`, `defcustom`, `defmacro`, `defalias`, `fset`, `eval`, `advice-add`, or `setq-default` anywhere in a script file.
-- Define any internal helpers with `let`-bound `lambda`s or `cl-labels` inside the top-level `(setq macher-agent-<name>-tool ...)` form.
+### Sandbox Rules for Workspace Scripts
+Workspace `skills/scripts/*.el` files execute inside the PTC sandbox interpreter (`macher-agent-sandbox-evaluate-tool-forms`) with a strict allowlist of pure primitives and scoped capability constructors:
+- Do NOT use `defun`, `cl-defun`, `defvar`, `defcustom`, `defconst`, `defmacro`, `defalias`, `fset`, `eval`, `advice-add`, `setq-default`, `make-process`, `call-process`, `load`, or `:workdir :workspace` in workspace tool scripts.
+- Define internal helpers with `let`-bound `lambda`s or `cl-labels` inside the top-level `(setq macher-agent-<name>-tool ...)` form.

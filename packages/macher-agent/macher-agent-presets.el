@@ -388,9 +388,11 @@
        (setq captured-tool nil)))
     captured-tool))
 
-(defvar macher-agent-evaluate-tool-forms-function #'macher-agent-evaluate-trusted-tool-ast
-  "Function called with `(FORMS TOOL-NAME &optional WORKSPACE-OVERRIDE-P)'.
-Evaluates validated tool AST FORMS and returns the resulting `gptel-tool'.")
+(defvar macher-agent-evaluate-tool-forms-function nil
+  "Sandboxed evaluator `(FORMS TOOL-NAME &optional WORKSPACE-OVERRIDE-P)'.
+Installed by `macher-agent-sandbox' to evaluate workspace-local tool
+scripts inside the PTC sandbox.  When nil, workspace-local tool scripts
+are refused.")
 
 (defun macher-agent--read-first-existing-file (paths)
   "Read content string from the first existing file path in PATHS."
@@ -724,24 +726,30 @@ Evaluates validated tool AST FORMS and returns the resulting `gptel-tool'.")
 (defun macher-agent--locate-tool-source (tool-name context dir-context script-paths _workspace &optional workspace-only-p)
   "Locate source content for TOOL-NAME across SCRIPT-PATHS.
 Searches workspace storage and disk using CONTEXT and DIR-CONTEXT.
-When WORKSPACE-ONLY-P is non-nil, restrict the fallback lookup to paths
-inside the workspace root of CONTEXT."
-  (or (when script-paths
-        (catch 'found
-          (dolist (cand script-paths)
-            (when cand
-              (let ((content (if (macher-agent-valid-context-p context)
-                                 (macher-agent--read-workspace-or-disk context cand)
-                               (macher-agent--read-first-existing-file (list cand)))))
-                (when content
-                  (throw 'found content)))))
-          nil))
-      (let ((ws-root (macher-agent--context-workspace-root context)))
+When WORKSPACE-ONLY-P is non-nil, restrict the lookup to paths inside
+the workspace root of CONTEXT; when nil, exclude all paths inside the
+workspace root."
+  (let ((ws-root (macher-agent--context-workspace-root context)))
+    (or (when script-paths
+          (catch 'found
+            (dolist (cand script-paths)
+              (when (and cand
+                         (or workspace-only-p
+                             (not (and ws-root
+                                       (macher-agent--path-in-workspace-p cand ws-root)))))
+                (let ((content (if (macher-agent-valid-context-p context)
+                                   (macher-agent--read-workspace-or-disk context cand)
+                                 (macher-agent--read-first-existing-file (list cand)))))
+                  (when content
+                    (throw 'found content)))))
+            nil))
         (when (and (macher-agent-valid-context-p context)
                    dir-context
-                   (or (not workspace-only-p)
+                   (if workspace-only-p
                        (and ws-root
-                            (macher-agent--path-in-workspace-p dir-context ws-root))))
+                            (macher-agent--path-in-workspace-p dir-context ws-root))
+                     (not (and ws-root
+                               (macher-agent--path-in-workspace-p dir-context ws-root)))))
           (let* ((script-path (expand-file-name (format "scripts/%s.el" tool-name) dir-context))
                  (workspace-root (macher-agent-context-workspace-root context))
                  (rel-to-workspace (when workspace-root
@@ -754,105 +762,47 @@ inside the workspace root of CONTEXT."
                                          rel-to-dir visiting-buf-name))))
             (macher-agent--resolve-skill-workspace-content candidates context))))))
 
-(defun macher-agent--collect-setq-symbols (forms)
-  "Recursively collect symbols assigned by `setq' or `setq-local' in FORMS."
-  (let ((acc nil))
-    (cl-labels
-        ((walk (form)
-           (when (consp form)
-             (let ((head (car form)))
-               (cond
-                ((eq head 'quote) nil)
-                ((memq head '(setq setq-local setq-default))
-                 (let ((tail (cdr form)))
-                   (while (consp tail)
-                     (let ((sym (car tail)))
-                       (when (and (symbolp sym)
-                                  (not (keywordp sym))
-                                  (not (memq sym '(nil t))))
-                         (cl-pushnew sym acc :test #'eq)))
-                     (when (consp (cdr tail))
-                       (walk (cadr tail)))
-                     (setq tail (cddr tail)))))
-                (t
-                 (let ((cur form))
-                   (while (consp cur)
-                     (walk (car cur))
-                     (setq cur (cdr cur))))))))))
-      (dolist (f forms)
-        (walk f)))
-    acc))
-
 (defun macher-agent--load-tool-from-source (canonical-name context dir-context script-paths workspace &optional workspace-override-p)
   "Load tool structure from source for CANONICAL-NAME.
 Resolves source in CONTEXT, DIR-CONTEXT, SCRIPT-PATHS, and WORKSPACE.
-When WORKSPACE-OVERRIDE-P is non-nil, isolate variable bindings assigned
-by `setq' or `setq-local' and delegate evaluation to
-`macher-agent-evaluate-tool-forms-function'."
+When WORKSPACE-OVERRIDE-P is non-nil, requires
+`macher-agent-evaluate-tool-forms-function' to evaluate the script inside
+the sandboxed interpreter; bundled and user-configured scripts evaluate
+as trusted Emacs Lisp."
   (when canonical-name
     (when-let* ((content (macher-agent--locate-tool-source
                           canonical-name context dir-context script-paths workspace
-                          workspace-override-p))
-                (forms (macher-agent--parse-and-validate-tool-ast content canonical-name)))
-      (let* ((ws-root (macher-agent--context-workspace-root context))
-             (bdir (macher-agent-resolve-bundled-skills-dir))
-             (isolate-gptel (or workspace-override-p
-                                ws-root
-                                (and dir-context
-                                     (not (and bdir (macher-agent--path-in-workspace-p dir-context bdir))))))
-             (gptel--known-tools (if isolate-gptel
-                                     (and (boundp 'gptel--known-tools)
-                                          (copy-tree gptel--known-tools))
-                                   (bound-and-true-p gptel--known-tools)))
-             (under-name (replace-regexp-in-string "-" "_" canonical-name))
-             (hyphen-name (replace-regexp-in-string "_" "-" canonical-name))
-             (top-setq-syms
-              (when workspace-override-p
-                (macher-agent--collect-setq-symbols forms)))
-             (extra-syms
-              (when workspace-override-p
-                (delq nil
-                      (mapcar #'intern-soft
-                              (delete-dups
-                               (list (format "macher-agent-%s-tool" hyphen-name)
-                                     (format "macher-agent-%s-tool" under-name)
-                                     canonical-name
-                                     hyphen-name
-                                     under-name))))))
-             (assigned-syms
-              (when workspace-override-p
-                (delete-dups (append top-setq-syms extra-syms))))
-             (var-snapshots
-              (mapcar (lambda (sym)
-                        (list sym
-                              (default-boundp sym)
-                              (when (default-boundp sym) (default-value sym))
-                              (local-variable-p sym)
-                              (when (local-variable-p sym) (symbol-value sym))))
-                      assigned-syms))
-             (eval-fn (if (functionp macher-agent-evaluate-tool-forms-function)
-                          macher-agent-evaluate-tool-forms-function
-                        #'macher-agent-evaluate-trusted-tool-ast))
-             (tool
-              (unwind-protect
-                  (funcall eval-fn forms canonical-name workspace-override-p)
-                (dolist (snap var-snapshots)
-                  (pcase-let ((`(,sym ,had-default ,old-default ,had-local ,old-local) snap))
-                    (if had-local
-                        (when (or (not (local-variable-p sym))
-                                  (not (eq (symbol-value sym) old-local)))
-                          (set (make-local-variable sym) old-local))
-                      (when (local-variable-p sym)
-                        (kill-local-variable sym)))
-                    (if had-default
-                        (when (or (not (default-boundp sym))
-                                  (not (eq (default-value sym) old-default)))
-                          (set-default sym old-default))
-                      (when (default-boundp sym)
-                        (makunbound sym))))))))
-        (when (and workspace-override-p (macher-agent-tool-valid-p tool))
-          (puthash tool t macher-agent--workspace-tool-markers))
-        tool))))
+                          workspace-override-p)))
+      (if workspace-override-p
+          (if (not (functionp macher-agent-evaluate-tool-forms-function))
+              (progn
+                (message "Macher-Agent SECURITY WARNING: Refused workspace tool '%s' because no sandboxed evaluator is installed."
+                         canonical-name)
+                nil)
+            (when-let* ((forms (condition-case err
+                                   (macher-agent--parse-safe-forms content)
+                                 (error
+                                  (message "Macher-Agent: Failed to parse workspace tool %s - %s"
+                                           canonical-name err)
+                                  nil))))
+              (let* ((gptel--known-tools (and (boundp 'gptel--known-tools)
+                                              (copy-tree gptel--known-tools)))
+                     (tool (funcall macher-agent-evaluate-tool-forms-function
+                                    forms canonical-name t)))
+                (when (macher-agent-tool-valid-p tool)
+                  (puthash tool t macher-agent--workspace-tool-markers))
+                tool)))
+        (when-let* ((forms (macher-agent--parse-and-validate-tool-ast content canonical-name)))
+          (let* ((ws-root (macher-agent--context-workspace-root context))
+                 (bdir (macher-agent-resolve-bundled-skills-dir))
+                 (isolate-gptel (or ws-root
+                                    (and dir-context
+                                         (not (and bdir (macher-agent--path-in-workspace-p dir-context bdir))))))
+                 (gptel--known-tools (if isolate-gptel
+                                         (and (boundp 'gptel--known-tools)
+                                              (copy-tree gptel--known-tools))
+                                       (bound-and-true-p gptel--known-tools))))
+            (macher-agent-evaluate-trusted-tool-ast forms canonical-name nil)))))))
 
 (defun macher-agent--resolve-fallback-tool (tool-sym canonical-name)
   "Resolve TOOL-SYM or CANONICAL-NAME from loaded variables or gptel tables."
@@ -927,7 +877,7 @@ Caches resolved tools in the workspace-local registry."
                (loaded-tool
                 (or (when ext-script-paths
                       (macher-agent--load-tool-from-source
-                       canonical-name context dir-context ext-script-paths workspace))
+                       canonical-name context ext-dir ext-script-paths workspace))
                     (macher-agent--resolve-fallback-tool (intern tool-name) canonical-name))))
           (when (macher-agent-tool-valid-p loaded-tool)
             (cond

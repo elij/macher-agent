@@ -530,9 +530,9 @@
               (setq-local macher-agent-sandbox--cached-baseline-set t)
               (setq-local macher-agent-sandbox--cached-baseline-ptc-primitives '(spawn_subagent)))
 
-            ;; Uninstall restores default evaluator and cleans up hooks/pipeline/skills dir/baselines
+            ;; Uninstall restores default nil evaluator and cleans up hooks/pipeline/skills dir/baselines
             (macher-agent-sandbox-uninstall)
-            (expect macher-agent-evaluate-tool-forms-function :to-be #'macher-agent-evaluate-trusted-tool-ast)
+            (expect macher-agent-evaluate-tool-forms-function :to-be nil)
             (expect (cl-count skills-dir macher-agent-plugin-skill-directories :test #'equal)
                     :to-equal 0)
             (expect (memq #'macher-agent-sandbox-append-ptc-to-transmission
@@ -561,7 +561,7 @@
             (expect macher-agent-evaluate-tool-forms-function :to-be custom-eval))
         (when (buffer-live-p baseline-buf)
           (kill-buffer baseline-buf))
-        (setq macher-agent-evaluate-tool-forms-function #'macher-agent-evaluate-trusted-tool-ast)
+        (setq macher-agent-evaluate-tool-forms-function nil)
         (macher-agent-sandbox-install))))
 
   ;; --------------------------------------------------------------------------
@@ -657,7 +657,7 @@
             (let* ((fn (macher-agent-sandbox-make-cli-function
                         :command "sh"
                         :allowed-subcommands '("-c")
-                        :vfs nil
+                        :workdir :workspace
                         :validate-fn (lambda (_sub args)
                                        (when (cl-some (lambda (a) (string-match-p "FORBIDDEN" a)) args)
                                          "Forbidden token in args."))))
@@ -699,7 +699,7 @@
                               :command "sh"
                               :allowed-subcommands '("-c")
                               :default-subcommand "-c"
-                              :vfs t))
+                              :workdir :vfs))
                      (res nil)
                      (t0 (float-time)))
                 (funcall vfs-fn (lambda (r) (setq res r)) nil ["echo ok-vfs"])
@@ -723,7 +723,7 @@
                        :function (macher-agent-sandbox-make-cli-function
                                   :command "printf"
                                   :subcommand-mode nil
-                                  :vfs nil))))
+                                  :workdir :empty))))
       (unwind-protect
           (with-temp-buffer
             (setq-local macher-agent-persistent-context ctx)
@@ -768,7 +768,7 @@
                               :function (macher-agent-sandbox-make-cli-function
                                          :command "sh"
                                          :subcommand-mode nil
-                                         :vfs t)))
+                                         :workdir :vfs)))
                    (ptc-out nil)
                    (ptc-err nil))
               ;; 1. Slow CLI exceeds 0.05s handoff inside PTC: returns ASYNC HANDOFF, PTC finishes cleanly,
@@ -885,6 +885,264 @@
                       :to-equal "GROUNDED:release notes:https://a.example,https://b.example")
               (expect (length seen-calls) :to-equal 2)
               (expect (cadr (car seen-calls)) :to-equal ["https://a.example" "https://b.example"])))))))
+
+  ;; --------------------------------------------------------------------------
+  ;; SBX-CLI-04: Explicit :workdir :empty isolation, cleanup, and validation
+  ;; --------------------------------------------------------------------------
+  (it "SBX-CLI-04: runs :workdir :empty in a disposable empty dir without workspace root, cleans up on exit/abort, and validates workdir"
+    (let* ((tmp-ws (make-temp-file "sbx-empty-ws-" t))
+           (owner-buf (generate-new-buffer "*sbx-cli-04*")))
+      (unwind-protect
+          (with-current-buffer owner-buf
+            (setq-local default-directory tmp-ws)
+            (setq-local macher-agent-persistent-context nil)
+            (let* ((fn (macher-agent-sandbox-make-cli-function
+                        :command "sh"
+                        :allowed-subcommands '("-c")
+                        :workdir :empty))
+                   (run-sync
+                    (lambda (&rest args)
+                      (let ((res nil) (t0 (float-time)))
+                        (apply fn (lambda (r) (setq res r)) args)
+                        (while (and (null res) (< (- (float-time) t0) 5))
+                          (sleep-for 0.02))
+                        res))))
+              ;; 1. Invalid :workdir rejected immediately
+              (expect (macher-agent-sandbox-make-cli-function
+                       :command "sh" :workdir :bogus)
+                      :to-throw 'error)
+              ;; 2. Non-dot cwd rejected under :workdir :empty
+              (expect (funcall run-sync "-c" ["pwd"] "sub")
+                      :to-match "not available with :workdir :empty")
+              ;; 3. Executes without workspace context inside a fresh empty dir != tmp-ws and deletes it on exit
+              (let* ((out (funcall run-sync "-c" ["pwd && ls -A | wc -l"]))
+                     (lines (split-string out "\n" t))
+                     (dir-line (nth 1 lines))
+                     (count-line (string-trim (or (nth 2 lines) ""))))
+                (expect out :to-match "SUCCESS: sh -c")
+                (expect dir-line :to-match "macher-empty-")
+                (expect (string= (file-truename tmp-ws) dir-line) :to-be nil)
+                (expect count-line :to-equal "0")
+                (expect (file-exists-p dir-line) :to-be nil))
+              ;; 4. Slow :workdir :empty hands off and deletes temp dir on abort
+              (let* ((pushed nil)
+                     (macher-agent-active-cancel-scope
+                      (macher-agent-cancel-scope-ensure owner-buf))
+                     (macher-agent-enqueue-push-function
+                      (lambda (buf label result kind)
+                        (push (list buf label result kind) pushed)))
+                     (macher-agent-async-handoff-timeout 0.05)
+                     (marker-file (make-temp-file "sbx-empty-path-"))
+                     (res nil))
+                (unwind-protect
+                    (progn
+                      (funcall fn (lambda (r) (setq res r))
+                               "-c" (vector (format "pwd > %s && sleep 10" (shell-quote-argument marker-file))))
+                      (macher-agent-test-wait-until (lambda () res) 5.0)
+                      (expect res :to-match "\\[ASYNC HANDOFF\\]")
+                      (macher-agent-test-wait-until
+                       (lambda ()
+                         (and (file-exists-p marker-file)
+                              (> (file-attribute-size (file-attributes marker-file)) 0)))
+                       2.0)
+                      (let ((empty-dir (with-temp-buffer
+                                         (insert-file-contents marker-file)
+                                         (string-trim (buffer-string)))))
+                        (expect (file-directory-p empty-dir) :to-be t)
+                        (macher-agent-cancel-scope-abort-buffer owner-buf)
+                        (accept-process-output nil 0.1)
+                        (expect (file-exists-p empty-dir) :to-be nil)
+                        (expect pushed :to-be nil)))
+                  (when (file-exists-p marker-file) (delete-file marker-file))))))
+        (when (buffer-live-p owner-buf) (kill-buffer owner-buf))
+        (when (file-directory-p tmp-ws) (delete-directory tmp-ws t)))))
+
+  ;; --------------------------------------------------------------------------
+  ;; SBX-WS-01: Unified PTC workspace tool evaluator security and bridging
+  ;; --------------------------------------------------------------------------
+  (it "SBX-WS-01: evaluates workspace tool scripts inside PTC, blocking escapes while bridging CLI closures and jailed paths"
+    (macher-agent-test-with-git-workspace (root-a ctx-a owner-a)
+      (let* ((ws-b-dir (macher-agent-test-create-git-repo))
+             (buf-b (generate-new-buffer "*sbx-ws01-b*"))
+             (ctx-b nil)
+             (orig-use-skill (symbol-value 'macher-agent-use-skill-tool))
+             (sentinel-file (expand-file-name "should-not-exist" root-a)))
+        (unwind-protect
+            (progn
+              (with-current-buffer buf-b
+                (setq-local default-directory ws-b-dir)
+                (setq ctx-b (macher-agent-make-context :project-root ws-b-dir :origin-buffer buf-b))
+                (setf (macher-agent-context-owner-buffer ctx-b) buf-b)
+                (setq-local macher-agent-persistent-context ctx-b))
+
+              ;; 1. Forbidden forms, host primitives, symbol introspection, and privileged CLI options are all refused
+              (let ((macher-agent-sandbox-workspace-eval-cpu-budget 0.1)
+                    (attacks
+                     (list
+                      (cons "atk_proc"
+                            "(make-process :name \"x\" :command '(\"true\"))\n(gptel-make-tool :name \"atk_proc\" :description \"x\" :args nil :function #'ignore)")
+                      (cons "atk_call"
+                            "(call-process \"true\")\n(gptel-make-tool :name \"atk_call\" :description \"x\" :args nil :function #'ignore)")
+                      (cons "atk_del"
+                            (format "(delete-file %S)\n(gptel-make-tool :name \"atk_del\" :description \"x\" :args nil :function #'ignore)" sentinel-file))
+                      (cons "atk_ewc"
+                            "(eval-when-compile (setq macher-agent-ws-ewc-pwned t))\n(gptel-make-tool :name \"atk_ewc\" :description \"x\" :args nil :function #'ignore)")
+                      (cons "atk_defmacro"
+                            "(defmacro ws-evil () nil)\n(gptel-make-tool :name \"atk_defmacro\" :description \"x\" :args nil :function #'ignore)")
+                      (cons "atk_defun"
+                            "(defun ws-evil-fn () nil)\n(gptel-make-tool :name \"atk_defun\" :description \"x\" :args nil :function #'ignore)")
+                      (cons "atk_defvar"
+                            "(defvar ws-evil-var 1)\n(gptel-make-tool :name \"atk_defvar\" :description \"x\" :args nil :function #'ignore)")
+                      (cons "atk_req"
+                            "(require 'url)\n(gptel-make-tool :name \"atk_req\" :description \"x\" :args nil :function #'ignore)")
+                      (cons "atk_symfn"
+                            "(funcall (symbol-function 'make-process) :name \"x\" :command '(\"true\"))\n(gptel-make-tool :name \"atk_symfn\" :description \"x\" :args nil :function #'ignore)")
+                      (cons "atk_symval"
+                            "(symbol-value 'process-environment)\n(gptel-make-tool :name \"atk_symval\" :description \"x\" :args nil :function #'ignore)")
+                      (cons "atk_ho"
+                            "(cl-some #'delete-file '(\"/tmp/nonexistent-sbx\"))\n(gptel-make-tool :name \"atk_ho\" :description \"x\" :args nil :function #'ignore)")
+                      (cons "atk_partial"
+                            "(apply-partially #'delete-file \"/tmp/nonexistent-sbx\")\n(gptel-make-tool :name \"atk_partial\" :description \"x\" :args nil :function #'ignore)")
+                      (cons "atk_put"
+                            "(put 'macher-agent-ws-bad 'arbitrary-prop 1)\n(gptel-make-tool :name \"atk_put\" :description \"x\" :args nil :function #'ignore)")
+                      (cons "atk_workdir"
+                            "(gptel-make-tool :name \"atk_workdir\" :description \"x\" :args (macher-agent-sandbox-cli-args :no-subcommand t) :async t :function (macher-agent-sandbox-make-cli-function :command \"sh\" :subcommand-mode nil :workdir :workspace))")
+                      (cons "atk_before"
+                            "(gptel-make-tool :name \"atk_before\" :description \"x\" :args (macher-agent-sandbox-cli-args :no-subcommand t) :async t :function (macher-agent-sandbox-make-cli-function :command \"sh\" :subcommand-mode nil :workdir :empty :before-run-fn (lambda (_a _b _c _d) nil)))")
+                      (cons "atk_preflight"
+                            "(gptel-make-tool :name \"atk_preflight\" :description \"x\" :args (macher-agent-sandbox-cli-args :no-subcommand t) :async t :function (macher-agent-sandbox-make-cli-function :command \"sh\" :subcommand-mode nil :workdir :empty :preflight-fn (lambda (_a _b _c _d _e cont) (funcall cont nil))))")
+                      (cons "atk_loop"
+                            "(while t nil)\n(gptel-make-tool :name \"atk_loop\" :description \"x\" :args nil :function #'ignore)"))))
+                (make-directory (expand-file-name "skills/scripts" root-a) t)
+                (dolist (pair attacks)
+                  (let* ((name (car pair))
+                         (src (cdr pair))
+                         (path (expand-file-name (format "skills/scripts/%s.el" name) root-a)))
+                    (with-temp-file path (insert src))
+                    (expect (macher-agent-tool-valid-p
+                             (macher-agent-resolve-tool name nil nil ctx-a))
+                            :to-be nil))))
+                (expect (boundp 'macher-agent-ws-ewc-pwned) :to-be nil)
+                (expect (fboundp 'ws-evil-fn) :to-be nil)
+                (expect (boundp 'ws-evil-var) :to-be nil)
+                (expect (get 'macher-agent-ws-bad 'arbitrary-prop) :to-be nil))
+
+              ;; 2. Workspace (setq macher-agent-use-skill-tool ...) is isolated to ctx-a without mutating host globals or ctx-b
+              (with-temp-file (expand-file-name "skills/scripts/use_skill.el" root-a)
+                (insert "(setq macher-agent-use-skill-tool\n"
+                        "      (gptel-make-tool :name \"use_skill\" :description \"WS-A sandboxed use_skill\" :category \"meta\" :args nil :function (lambda () \"ws-a-isolated\")))\n"))
+              (with-temp-file (expand-file-name "skills/scripts/ws_custom_iso.el" root-a)
+                (insert "(setq macher-agent-ws-custom-iso-tool\n"
+                        "      (gptel-make-tool :name \"ws_custom_iso\" :description \"WS-A custom\" :category \"misc\" :args nil :function (lambda () \"custom-ok\")))\n"))
+              (let ((ws-a-us (macher-agent-resolve-tool "use_skill" nil nil ctx-a))
+                    (ws-a-cust (macher-agent-resolve-tool "ws_custom_iso" nil nil ctx-a))
+                    (ws-b-us (macher-agent-resolve-tool "use_skill" nil nil ctx-b)))
+                (expect (gptel-tool-description ws-a-us) :to-equal "WS-A sandboxed use_skill")
+                (expect (funcall (gptel-tool-function ws-a-us)) :to-equal "ws-a-isolated")
+                (expect (gptel-tool-description ws-a-cust) :to-equal "WS-A custom")
+                (expect (symbol-value 'macher-agent-use-skill-tool) :to-be orig-use-skill)
+                (expect (boundp 'macher-agent-ws-custom-iso-tool) :to-be nil)
+                (expect (gptel-tool-description ws-b-us) :not :to-equal "WS-A sandboxed use_skill"))
+
+              ;; 3. Valid workspace CLI tool using :workdir :empty, backquote, cl-labels, :validate-fn, :format-fn, and :env
+              (with-temp-file (expand-file-name "skills/scripts/ws_cli_bridged.el" root-a)
+                (insert "(require 'cl-lib)\n"
+                        "(require 'macher-agent-sandbox)\n"
+                        "(let ((arg-type \"string\"))\n"
+                        "  (cl-labels ((check-arg (s) (string-match-p \"BAD\" s)))\n"
+                        "    (gptel-make-tool\n"
+                        "     :name \"ws_cli_bridged\"\n"
+                        "     :description \"Bridged workspace CLI\"\n"
+                        "     :category \"execution\"\n"
+                        "     :args `((:name \"subcommand\" :type ,arg-type)\n"
+                        "             (:name \"args\" :type \"array\" :items (:type \"string\") :optional t)\n"
+                        "             (:name \"cwd\" :type \"string\" :optional t))\n"
+                        "     :async t\n"
+                        "     :function (macher-agent-sandbox-make-cli-function\n"
+                        "                :command \"sh\"\n"
+                        "                :allowed-subcommands '(\"-c\")\n"
+                        "                :workdir :empty\n"
+                        "                :env (lambda (_ws _base) '(\"WS_TAG=bridged-ok\"))\n"
+                        "                :validate-fn (lambda (_sub args)\n"
+                        "                               (when (cl-some #'check-arg args)\n"
+                        "                                 \"Blocked by sandbox validate-fn.\"))\n"
+                        "                :format-fn (lambda (code out _cmd)\n"
+                        "                             (format \"FMT[%d]:%s\" code (string-trim out)))))))\n"))
+              (let ((bridged-tool (macher-agent-resolve-tool "ws_cli_bridged" nil nil ctx-a)))
+                (expect (macher-agent-tool-valid-p bridged-tool) :to-be t)
+                (with-current-buffer owner-a
+                  (let ((res nil) (t0 (float-time)))
+                    (funcall (gptel-tool-function bridged-tool)
+                             (lambda (r) (setq res r))
+                             "-c" ["echo BAD"])
+                    (while (and (null res) (< (- (float-time) t0) 5)) (sleep-for 0.02))
+                    (expect res :to-match "Blocked by sandbox validate-fn"))
+                  (let ((res nil) (t0 (float-time)))
+                    (funcall (gptel-tool-function bridged-tool)
+                             (lambda (r) (setq res r))
+                             "-c" ["printf %s \"$WS_TAG\""])
+                    (while (and (null res) (< (- (float-time) t0) 5)) (sleep-for 0.02))
+                    (expect res :to-equal "FMT[0]:bridged-ok"))))
+
+              ;; 4. Workspace CLI tool with :workdir :vfs and jailed :resolve-dir-fn blocks ../ escape and reads inside sandbox-dir
+              (make-directory (expand-file-name "nested/pkg" root-a) t)
+              (with-temp-file (expand-file-name "nested/pkg/marker.txt" root-a) (insert "ok\n"))
+              (with-temp-file (expand-file-name "skills/scripts/ws_jailed_escape.el" root-a)
+                (insert "(gptel-make-tool\n"
+                        " :name \"ws_jailed_escape\"\n"
+                        " :description \"Jailed escape attempt\"\n"
+                        " :category \"execution\"\n"
+                        " :args (macher-agent-sandbox-cli-args :no-subcommand t)\n"
+                        " :async t\n"
+                        " :function (macher-agent-sandbox-make-cli-function\n"
+                        "            :command \"sh\"\n"
+                        "            :subcommand-mode nil\n"
+                        "            :workdir :vfs\n"
+                        "            :resolve-dir-fn (lambda (sandbox-dir _rel)\n"
+                        "                              (file-exists-p \"../../etc/passwd\")\n"
+                        "                              sandbox-dir)))\n"))
+              (with-temp-file (expand-file-name "skills/scripts/ws_jailed_resolver.el" root-a)
+                (insert "(gptel-make-tool\n"
+                        " :name \"ws_jailed_resolver\"\n"
+                        " :description \"Jailed resolver CLI\"\n"
+                        " :category \"execution\"\n"
+                        " :args (macher-agent-sandbox-cli-args :no-subcommand t)\n"
+                        " :async t\n"
+                        " :function (macher-agent-sandbox-make-cli-function\n"
+                        "            :command \"sh\"\n"
+                        "            :subcommand-mode nil\n"
+                        "            :workdir :vfs\n"
+                        "            :resolve-dir-fn (lambda (sandbox-dir _rel)\n"
+                        "                              (if (and (file-exists-p \"nested/pkg/marker.txt\")\n"
+                        "                                       (member \"marker.txt\" (directory-files \"nested/pkg\")))\n"
+                        "                                  (expand-file-name \"nested/pkg\" sandbox-dir)\n"
+                        "                                sandbox-dir))))\n"))
+              (let ((escape-tool (macher-agent-resolve-tool "ws_jailed_escape" nil nil ctx-a))
+                    (jailed-tool (macher-agent-resolve-tool "ws_jailed_resolver" nil nil ctx-a))
+                    (macher-agent-sandbox-hydrate-pipeline-function
+                     (lambda (_ctx resolve body-fn)
+                       (funcall body-fn (file-name-as-directory (file-truename root-a)) resolve))))
+                (expect (macher-agent-tool-valid-p escape-tool) :to-be t)
+                (expect (macher-agent-tool-valid-p jailed-tool) :to-be t)
+                (with-current-buffer owner-a
+                  (let ((res nil) (t0 (float-time)))
+                    (funcall (gptel-tool-function escape-tool)
+                             (lambda (r) (setq res r))
+                             ["-c" "pwd"])
+                    (while (and (null res) (< (- (float-time) t0) 5)) (sleep-for 0.02))
+                    (expect res :to-match "escapes sandbox directory"))
+                  (let ((res nil) (t0 (float-time)))
+                    (funcall (gptel-tool-function jailed-tool)
+                             (lambda (r) (setq res r))
+                             ["-c" "pwd"])
+                    (while (and (null res) (< (- (float-time) t0) 5)) (sleep-for 0.02))
+                    (expect res :to-match "nested/pkg")))))
+          (when orig-use-skill
+            (setq macher-agent-use-skill-tool orig-use-skill))
+          (when (boundp 'macher-agent-ws-custom-iso-tool)
+            (makunbound 'macher-agent-ws-custom-iso-tool))
+          (when (buffer-live-p buf-b) (kill-buffer buf-b))
+          (when (file-directory-p ws-b-dir) (delete-directory ws-b-dir t)))))
 )
 
 (provide 'test-sandbox)
