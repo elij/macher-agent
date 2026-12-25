@@ -18,7 +18,7 @@
        :function (macher-agent-sandbox-make-cli-function
                   :command "rustc"
                   :subcommand-mode nil
-                  :vfs nil
+                  :workdir :empty
                   :timeout 15
                   :validate-fn (lambda (_sub arg-list)
                                  (cond

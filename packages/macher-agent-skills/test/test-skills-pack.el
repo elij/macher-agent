@@ -65,5 +65,86 @@
               (expect out :not :to-match "tools: :append")
               (expect out :to-match "- sklp-fn-preset .*tools: <dynamic>")
               (expect out :not :to-match "tools: :function")))
-        (macher-agent-skills-uninstall)))))
+        (macher-agent-skills-uninstall))))
+
+  (it "SKLP-03: git.el runs read-only commands in :workspace, rejects mutating args, and blocks dirty tracked VFS via async preflight"
+    (require 'macher-agent-sandbox)
+    (require 'macher-agent-vfs)
+    (macher-agent-test-reset-env)
+    (macher-agent-sandbox-install)
+    (macher-agent-vfs-install)
+    (macher-agent-skills-install)
+    (macher-agent-test-with-git-workspace
+        (_root ctx owner-buf
+               '(("README.md" . "# Repo\nInitial line.\n")))
+      (unwind-protect
+          (with-current-buffer owner-buf
+            (macher-agent-initialize-skills ctx)
+            (let* ((git-tool (macher-agent-resolve-tool "git" nil nil ctx))
+                   (run-git
+                    (lambda (&rest args)
+                      (let ((res nil) (t0 (float-time)))
+                        (apply (gptel-tool-function git-tool)
+                               (lambda (r) (setq res r))
+                               args)
+                        (while (and (null res) (< (- (float-time) t0) 5))
+                          (accept-process-output nil 0.02)
+                          (sleep-for 0.02))
+                        res))))
+              (expect (macher-agent-tool-valid-p git-tool) :to-be t)
+
+              ;; 1. Read-only status and log succeed directly in workspace root
+              (let ((st (funcall run-git "status" ["--short"]))
+                    (lg (funcall run-git "log" ["-n" "1" "--oneline"])))
+                (expect st :to-match "SUCCESS: git status")
+                (expect lg :to-match "SUCCESS: git log")
+                (expect lg :to-match "Initial commit"))
+
+              ;; 2. Disallowed subcommands and mutating/dangerous flags rejected
+              (expect (funcall run-git "push" nil) :to-match "not permitted")
+              (expect (funcall run-git "commit" ["-m" "bad"]) :to-match "not permitted")
+              (expect (funcall run-git "branch" ["-D" "main"]) :to-match "Mutating 'git branch'")
+              (expect (funcall run-git "config" ["--add" "user.name" "x"]) :to-match "Mutating 'git config'")
+              (expect (funcall run-git "diff" ["--output=/tmp/out"]) :to-match "Disallowed git flag")
+
+              ;; 3. Untracked VFS file does NOT block git status, while dirty tracked README.md triggers preflight refusal
+              (macher-agent-vfs-update-context-file ctx "untracked_draft.txt" "hello\n")
+              (expect (funcall run-git "status" ["--short"]) :to-match "SUCCESS: git status")
+
+              (macher-agent-vfs-update-context-file ctx "README.md" "# Repo\nModified in VFS.\n")
+              (let ((refused (funcall run-git "status" ["--short"])))
+                (expect refused :to-match "Refusing to run 'git status'")
+                (expect refused :to-match "README\\.md"))))
+        (macher-agent-skills-uninstall)
+        (macher-agent-vfs-uninstall)
+        (macher-agent-sandbox-uninstall))))
+
+  (it "SKLP-04: rustc.el validates allow-listed read-only flags and enforces :workdir :empty"
+    (require 'macher-agent-sandbox)
+    (macher-agent-test-reset-env)
+    (macher-agent-sandbox-install)
+    (macher-agent-skills-install)
+    (macher-agent-test-with-git-workspace (_root ctx owner-buf)
+      (unwind-protect
+          (with-current-buffer owner-buf
+            (macher-agent-initialize-skills ctx)
+            (let* ((rustc-tool (macher-agent-resolve-tool "rustc" nil nil ctx))
+                   (run-rustc
+                    (lambda (&rest args)
+                      (let ((res nil) (t0 (float-time)))
+                        (apply (gptel-tool-function rustc-tool)
+                               (lambda (r) (setq res r))
+                               args)
+                        (while (and (null res) (< (- (float-time) t0) 5))
+                          (accept-process-output nil 0.02)
+                          (sleep-for 0.02))
+                        res))))
+              (expect (macher-agent-tool-valid-p rustc-tool) :to-be t)
+              ;; Rejects non-read-only args
+              (expect (funcall run-rustc ["src/main.rs"]) :to-match "Only read-only rustc queries")
+              ;; Rejects subdirectory cwd under :workdir :empty
+              (expect (funcall run-rustc ["--version"] "sub")
+                      :to-match "not available with :workdir :empty")))
+        (macher-agent-skills-uninstall)
+        (macher-agent-sandbox-uninstall)))))
 ;;; test-skills-pack.el ends here

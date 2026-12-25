@@ -341,5 +341,19 @@ Supports both `:async t' and synchronous `gptel-tool' structs."
   (setq-local gptel--known-presets
               (copy-alist (default-value 'gptel--known-presets))))
 
+(defun macher-agent-test-mock-ws-evaluator (forms _tool-name &optional _workspace-override-p)
+  "Minimal core test stub for `macher-agent-evaluate-tool-forms-function'.
+Evaluates pure `(gptel-make-tool ...)' or `(setq _ (gptel-make-tool ...))'
+fixture forms without mutating host variables."
+  (let ((tool nil))
+    (dolist (f forms tool)
+      (let ((expr (if (and (consp f) (eq (car f) 'setq) (= (length f) 3))
+                      (nth 2 f)
+                    f)))
+        (when (and (consp expr) (eq (car expr) 'gptel-make-tool))
+          (let ((val (eval expr t)))
+            (when (macher-agent-tool-valid-p val)
+              (setq tool val))))))))
+
 (provide 'macher-agent-test-helpers)
 ;;; macher-agent-test-helpers.el ends here

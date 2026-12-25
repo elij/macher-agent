@@ -819,7 +819,8 @@
           ;; --------------------------------------------------------------------------
           (it "A2A-20: keeps macher-agent-active-fsm intact across TYPE/TOOL/TRET callbacks until DONE/ERRS/ABRT"
               (macher-agent-test-with-git-workspace (root parent-ctx parent-buf)
-                                                    (let* ((saved-global-skills macher-agent-global-skills-alist)
+                                                    (let* ((macher-agent-evaluate-tool-forms-function #'macher-agent-test-mock-ws-evaluator)
+                                                           (saved-global-skills macher-agent-global-skills-alist)
                                                            (orig-known-presets (copy-alist (default-value 'gptel--known-presets)))
                                                            (orig-known-tools (copy-tree (default-value 'gptel--known-tools)))
                                                            (orig-directives (copy-alist (default-value 'gptel-directives)))

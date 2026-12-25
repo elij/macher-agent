@@ -407,7 +407,7 @@
           (expect macher-agent-history-chars-function :to-be #'macher-agent-default-history-chars)
           (expect macher-agent-conversation-source-buffer-function :to-be #'identity)
           (expect macher-agent-horizon-bounds-function :to-be nil)
-          (expect macher-agent-evaluate-tool-forms-function :to-be #'macher-agent-evaluate-trusted-tool-ast)
+          (expect macher-agent-evaluate-tool-forms-function :to-be nil)
           (expect macher-agent-search-backend-function :to-be #'macher-agent-search-glob)
           (expect macher-agent-workspace-read-file-function :to-be nil)
           (expect macher-agent-workspace-list-files-function :to-be nil)
