@@ -1,8 +1,8 @@
 ;;; macher-agent-wire.el --- Lossless shadow wire buffer for Macher Agent -*- lexical-binding: t; -*-
 
 ;; Author: Elijah Charles
-;; Version: 0.8.3.68
-;; Package-Requires: ((emacs "30.1") (gptel "0.9.9.6") (macher-agent "0.8.3.70"))
+;; Version: 0.8.3.69
+;; Package-Requires: ((emacs "30.1") (gptel "0.9.9.6") (macher-agent "0.8.3.73"))
 ;; Keywords: convenience, gptel, llm
 ;; URL: https://github.com/elij/macher-agent
 ;; SPDX-License-Identifier: GPL-3.0-or-later
@@ -2048,7 +2048,7 @@ ORIG-BUF, return the pinned bounds without clearing or mutating them."
                               (ignore-errors
                                 (plist-get (macher-agent-extract-fsm-info fsm) :model))))))
                        (effective-max (or max-chars
-                                          (macher-agent-get-context-window-chars orig-buf active-model)))
+                                          (macher-agent-get-horizon-chars orig-buf active-model)))
                        (wire-backend (buffer-local-value 'macher-agent-wire-backend orig-buf))
                        (bundles (macher-agent-wire-build-turn-bundles
                                  wbuf orig-buf nil wire-backend))
@@ -2131,7 +2131,7 @@ wire spans."
              (limit (or (car-safe pbounds)
                         (with-current-buffer buf
                           (macher-agent-prompt-start-pos (or end-pos (point-max))))))
-             (max-chars (macher-agent-get-context-window-chars
+             (max-chars (macher-agent-get-horizon-chars
                          buf (and (macher-agent-plist-p info)
                                   (plist-get info :model))))
              (hist (macher-agent-wire--reconcile-history
@@ -4157,7 +4157,7 @@ ORIG-BUF."
                     (plist-get payload :backend)
                     (with-current-buffer orig-buf
                       (bound-and-true-p gptel--num-messages-to-send))
-                    (macher-agent-get-context-window-chars
+                    (macher-agent-get-horizon-chars
                      orig-buf (plist-get payload :model)))))
               (if is-push-turn
                   (progn

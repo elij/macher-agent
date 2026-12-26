@@ -1170,6 +1170,24 @@
              '("ptc29_ping") (list noop-tool))
             (expect err :to-be nil)
             (expect res :to-equal '(nil 10 nil "pong")))))))
+
+  ;; --------------------------------------------------------------------------
+  ;; PTC-30: ptc_execution truncates oversized string returns via global cap
+  ;; --------------------------------------------------------------------------
+  (it "PTC-30: truncates oversized ptc_execution outputs to macher-agent-max-tool-output-chars"
+    (macher-agent-test-with-git-workspace (_root ctx owner-buf)
+      (with-current-buffer owner-buf
+        (let* ((macher-agent-max-tool-output-chars 400)
+               (ptc-tool (macher-agent-resolve-tool "ptc_execution" nil nil ctx))
+               (fn (gptel-tool-function ptc-tool))
+               (got nil))
+          (funcall fn (lambda (out) (setq got out))
+                   "(concat \"HEAD_MARK_\" (make-string 2000 ?x) \"_TAIL_MARK\")")
+          (expect (stringp got) :to-be t)
+          (expect got :to-match "HEAD_MARK_")
+          (expect got :to-match "_TAIL_MARK")
+          (expect got :to-match "\\[truncated ")
+          (expect (length got) :to-be-less-than 500)))))
 )
 
 (provide 'test-ptc)
