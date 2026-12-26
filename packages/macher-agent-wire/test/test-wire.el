@@ -4125,6 +4125,204 @@ Returns a plist with `:step-snapshot', `:turn1-contents', and `:fsm'."
                             :to-be nil)))))
           (set-default 'gptel--known-presets orig-presets)
           (set-default 'gptel--known-tools orig-tools)))))
+
+  ;; --------------------------------------------------------------------------
+  ;; WIR-31: Deeper 0.70 open-turn compaction ratio & oversized failed-step pruning
+  ;; --------------------------------------------------------------------------
+  (it "WIR-31: reclaims 70% on open-turn epochs and drops oversized non-latest failed steps without busting earlier KV prefix"
+    (let* ((gptel--known-backends nil)
+           (gemini (gptel-make-gemini "WireGeminiFailPrune"
+                     :models '(gemini-3.1-pro-preview)))
+           (anthropic (gptel-make-anthropic "WireAnthFailPrune"
+                        :models '(claude-3-7-sonnet-20250219)))
+           (openai (gptel-make-openai "WireOpenAIFailPrune"
+                     :models '(gpt-4o)))
+           (responses (gptel-make-openai-responses "WireRespFailPrune"
+                        :models '(gpt-5))))
+      ;; 1. Default 0.70 open-turn compaction ratio reclaims ~70% (leaving <= 30%),
+      ;;    while nil falls back cleanly to macher-agent-context-compaction-ratio
+      (with-temp-buffer
+        (let* ((orig-buf (current-buffer))
+               (payload (make-string 1800 ?a))
+               (mk-ok (lambda (idx)
+                        (list
+                         (list :role "model"
+                               :parts (vector (list :functionCall
+                                                    (list :name "sh" :args (list :step idx))
+                                                    :id (format "ok_%d" idx)
+                                                    :thoughtSignature (format "Sig_%d" idx))))
+                         (list :role "user"
+                               :parts (vector (list :functionResponse
+                                                    (list :name "sh"
+                                                          :response (list :content payload))))))))
+               (entries (apply #'append
+                               (list (list :role "user" :parts (vector (list :text "Deep audit"))))
+                               (mapcar mk-ok '(1 2 3 4 5 6))))
+               (info (list :buffer orig-buf
+                           :backend gemini
+                           :model 'gemini-3.1-pro-preview
+                           :data (list :contents (vconcat entries))
+                           :macher-agent-wire-prefix-len 0
+                           :macher-agent-wire-user-len 1
+                           :macher-agent-wire-open-evicted-steps 0
+                           :macher-agent-wire-open-alert-len 0)))
+          (expect macher-agent-wire-open-turn-compaction-ratio :to-equal 0.70)
+          (expect macher-agent-wire-failed-step-max-chars :to-equal 4000)
+          ;; Horizon = 4000 * 3 = 12000 chars; 6 steps * ~2000 = ~12200 > 12000
+          ;; At 0.70 ratio -> target = 3600 chars -> keeps only 1 step (evicts 5)
+          (setq-local macher-agent-horizon-max-tokens 4000)
+          (let* ((upd70 (macher-agent-wire--prune-open-turn-data orig-buf info))
+                 (c70 (plist-get (plist-get upd70 :data) :contents)))
+            (expect (plist-get upd70 :macher-agent-wire-open-evicted-steps) :to-equal 5)
+            (expect (macher-agent-wire-estimate-chars (append c70 nil))
+                    :to-be-less-than 3601))
+          ;; Setting open-turn ratio to nil falls back to macher-agent-context-compaction-ratio (0.40 -> target 7200 -> evicts 3)
+          (setq-local macher-agent-wire-open-turn-compaction-ratio nil)
+          (setq-local macher-agent-context-compaction-ratio 0.40)
+          (let* ((upd40 (macher-agent-wire--prune-open-turn-data orig-buf info)))
+            (expect (plist-get upd40 :macher-agent-wire-open-evicted-steps) :to-equal 3))))
+
+      ;; 2. Oversized non-latest failed Gemini step is dropped surgically BEFORE front eviction,
+      ;;    preserving byte-identical KV prefix before it and keeping latest failed step + small failed step
+      (with-temp-buffer
+        (let* ((orig-buf (current-buffer))
+               (big-script (make-string 5000 ?s))
+               (user-entry (list :role "user" :parts (vector (list :text "Run script"))))
+               (ok1-m (list :role "model"
+                            :parts (vector (list :functionCall (list :name "ptc_execution" :args (list :script "(ok 1)"))
+                                                 :id "c1" :thoughtSignature "Sig_OK1"))))
+               (ok1-u (list :role "user"
+                            :parts (vector (list :functionResponse (list :name "ptc_execution"
+                                                                         :response (list :content (make-string 2500 ?k)))))))
+               (small-err-m (list :role "model"
+                                  :parts (vector (list :functionCall (list :name "ptc_execution" :args (list :script "(bad)"))
+                                                       :id "c2" :thoughtSignature "Sig_SMALL"))))
+               (small-err-u (list :role "user"
+                                  :parts (vector (list :functionResponse (list :name "ptc_execution"
+                                                                               :response (list :content "ERROR: short error"))))))
+               (big-err-m (list :role "model"
+                                :parts (vector (list :functionCall (list :name "ptc_execution" :args (list :script big-script))
+                                                     :id "c3" :thoughtSignature "Sig_BIGERR"))))
+               (big-err-u (list :role "user"
+                                :parts (vector (list :functionResponse (list :name "ptc_execution"
+                                                                             :response (list :content "ERROR: Invalid escape char syntax"))))))
+               (latest-err-m (list :role "model"
+                                   :parts (vector (list :functionCall (list :name "ptc_execution" :args (list :script big-script))
+                                                        :id "c4" :thoughtSignature "Sig_LATEST"))))
+               (latest-err-u (list :role "user"
+                                   :parts (vector (list :functionResponse (list :name "ptc_execution"
+                                                                                :response (list :content "ERROR: Void function: write-region"))))))
+               (all-vec (vector user-entry ok1-m ok1-u small-err-m small-err-u
+                                big-err-m big-err-u latest-err-m latest-err-u))
+               (info (list :buffer orig-buf
+                           :backend gemini
+                           :model 'gemini-3.1-pro-preview
+                           :data (list :contents all-vec)
+                           :macher-agent-wire-prefix-len 0
+                           :macher-agent-wire-user-len 1
+                           :macher-agent-wire-open-evicted-steps 0
+                           :macher-agent-wire-open-alert-len 0)))
+          ;; Total is ~13.3K; budget = 10,500 chars. Dropping big-err (~5.2K) restores ~8.1K <= 10,500
+          ;; without needing front eviction!
+          (setq-local macher-agent-horizon-max-tokens 3500) ; 10,500 chars
+          (let* ((upd (macher-agent-wire--prune-open-turn-data orig-buf info))
+                 (new-c (plist-get (plist-get upd :data) :contents)))
+            (expect upd :not :to-be nil)
+            ;; No front alert was injected (open-evicted-steps stays 0), preserving prefix [0..4] byte-identically!
+            (expect (plist-get upd :macher-agent-wire-open-evicted-steps) :to-equal 0)
+            (expect (plist-get upd :macher-agent-wire-open-alert-len) :to-equal 0)
+            ;; [user, ok1-m, ok1-u, small-err-m, small-err-u, latest-err-m, latest-err-u] = 7 entries
+            (expect (length new-c) :to-equal 7)
+            (expect (seq-subseq new-c 0 5) :to-equal (seq-subseq all-vec 0 5))
+            ;; Latest failed step (c4) and its thoughtSignature stayed 100% intact
+            (expect (aref new-c 5) :to-equal latest-err-m)
+            (expect (aref new-c 6) :to-equal latest-err-u)
+            (expect (macher-agent-wire-estimate-chars (append new-c nil))
+                    :to-be-less-than 10501))
+          ;; Disabling failed-step pruning (nil) falls through to standard front eviction
+          (setq-local macher-agent-wire-failed-step-max-chars nil)
+          (let ((upd-no-fail (macher-agent-wire--prune-open-turn-data orig-buf info)))
+            (expect (plist-get upd-no-fail :macher-agent-wire-open-evicted-steps)
+                    :to-be-greater-than 0))))
+
+      ;; 3. Mixed parallel batch (1 success + 1 error) is NEVER dropped as a failed step;
+      ;;    Anthropic :is_error t, OpenAI Chat ERROR:, and OpenAI Responses {"error":...} ARE dropped
+      (with-temp-buffer
+        (let ((orig-buf (current-buffer))
+              (big-arg (make-string 4500 ?q)))
+          (setq-local macher-agent-horizon-max-tokens 1500) ; 4,500 chars
+          ;; 3a. Mixed parallel Gemini batch (one ok, one error) must NOT be classified as failed
+          (let ((mixed-grp
+                 (list :entries
+                       (list (list :role "model"
+                                   :parts (vector (list :functionCall (list :name "a" :args (list :x big-arg)) :id "m1")
+                                                  (list :functionCall (list :name "b" :args nil) :id "m2")))
+                             (list :role "user"
+                                   :parts (vector (list :functionResponse (list :name "a" :response (list :content "ERROR: failed")))
+                                                  (list :functionResponse (list :name "b" :response (list :content "SUCCESS: ok"))))))
+                       :chars 5000)))
+            (expect (macher-agent-wire--failed-tool-step-group-p mixed-grp) :to-be nil))
+
+          ;; 3b. Anthropic :is_error t failed step dropped while preserving earlier ok step
+          (let* ((anth-vec
+                  (vector
+                   (list :role "user" :content (vector (list :type "text" :text "Anth")))
+                   (list :role "assistant" :content (vector (list :type "tool_use" :id "a1" :name "sh" :input '(:cmd "ok"))))
+                   (list :role "user" :content (vector (list :type "tool_result" :tool_use_id "a1" :content "done")))
+                   (list :role "assistant" :content (vector (list :type "tool_use" :id "a2" :name "sh" :input (list :cmd big-arg))))
+                   (list :role "user" :content (vector (list :type "tool_result" :tool_use_id "a2" :is_error t :content "boom")))
+                   (list :role "assistant" :content (vector (list :type "tool_use" :id "a3" :name "sh" :input '(:cmd "ok2"))))
+                   (list :role "user" :content (vector (list :type "tool_result" :tool_use_id "a3" :content "fixed")))))
+                 (upd (macher-agent-wire--prune-open-turn-data
+                       orig-buf (list :buffer orig-buf :backend anthropic :model 'claude-3-7-sonnet-20250219
+                                      :data (list :messages anth-vec)
+                                      :macher-agent-wire-prefix-len 0 :macher-agent-wire-user-len 1
+                                      :macher-agent-wire-open-evicted-steps 0 :macher-agent-wire-open-alert-len 0)))
+                 (res (plist-get (plist-get upd :data) :messages)))
+            (expect (plist-get upd :macher-agent-wire-open-evicted-steps) :to-equal 0)
+            (expect (length res) :to-equal 5)
+            (expect (seq-subseq res 0 3) :to-equal (seq-subseq anth-vec 0 3))
+            (expect (plist-get (aref (plist-get (aref res 4) :content) 0) :tool_use_id) :to-equal "a3"))
+
+          ;; 3c. OpenAI Chat ERROR: failed step dropped cleanly with system preserved
+          (let* ((oai-vec
+                  (vector
+                   (list :role "system" :content "Sys")
+                   (list :role "user" :content "OAI")
+                   (list :role "assistant" :tool_calls (vector (list :id "o1" :type "function" :function (list :name "sh" :arguments big-arg))))
+                   (list :role "tool" :tool_call_id "o1" :content "ERROR: syntax error")
+                   (list :role "assistant" :tool_calls (vector (list :id "o2" :type "function" :function (list :name "sh" :arguments "{}"))))
+                   (list :role "tool" :tool_call_id "o2" :content "ok")))
+                 (upd (macher-agent-wire--prune-open-turn-data
+                       orig-buf (list :buffer orig-buf :backend openai :model 'gpt-4o
+                                      :data (list :messages oai-vec)
+                                      :macher-agent-wire-prefix-len 0 :macher-agent-wire-user-len 1
+                                      :macher-agent-wire-open-evicted-steps 0 :macher-agent-wire-open-alert-len 0)))
+                 (res (plist-get (plist-get upd :data) :messages)))
+            (expect (plist-get upd :macher-agent-wire-open-evicted-steps) :to-equal 0)
+            (expect (length res) :to-equal 4)
+            (expect (mapcar (lambda (m) (plist-get m :role)) (append res nil))
+                    :to-equal '("system" "user" "assistant" "tool"))
+            (expect (plist-get (aref res 3) :tool_call_id) :to-equal "o2"))
+
+          ;; 3d. OpenAI Responses JSON {"error": ...} failed step dropped cleanly
+          (let* ((resp-vec
+                  (vector
+                   (list :role "user" :content "Resp")
+                   (list :type "function_call" :call_id "r1" :name "sh" :arguments big-arg)
+                   (list :type "function_call_output" :call_id "r1" :output "{\"error\": \"bad syntax\"}")
+                   (list :type "function_call" :call_id "r2" :name "sh" :arguments "{}")
+                   (list :type "function_call_output" :call_id "r2" :output "ok")))
+                 (upd (macher-agent-wire--prune-open-turn-data
+                       orig-buf (list :buffer orig-buf :backend responses :model 'gpt-5
+                                      :data (list :input resp-vec)
+                                      :macher-agent-wire-prefix-len 0 :macher-agent-wire-user-len 1
+                                      :macher-agent-wire-open-evicted-steps 0 :macher-agent-wire-open-alert-len 0)))
+                 (res (plist-get (plist-get upd :data) :input)))
+            (expect (plist-get upd :macher-agent-wire-open-evicted-steps) :to-equal 0)
+            (expect (length res) :to-equal 3)
+            (expect (plist-get (aref res 1) :call_id) :to-equal "r2")
+            (expect (plist-get (aref res 2) :call_id) :to-equal "r2"))))))
 )
 
 (provide 'test-wire)
