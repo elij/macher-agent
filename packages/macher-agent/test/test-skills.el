@@ -4345,7 +4345,102 @@ When ONLY-STAGED is non-nil, only return staged entries."
                     (setq macher-agent-tools-registry orig-tools-reg)
                     (set-default 'gptel--known-tools orig-known-tools)
                     (when (boundp pwn-sym) (makunbound pwn-sym))
-                    (when (file-directory-p user-dir) (delete-directory user-dir t)))))))
+                    (when (file-directory-p user-dir) (delete-directory user-dir t))))))
+
+          ;; --------------------------------------------------------------------------
+          ;; SKL-57: Trusted workspaces, trusted-content, VFS-staged guard, nested user dir
+          ;; --------------------------------------------------------------------------
+          (it "SKL-57: trusts clean on-disk scripts in trusted-workspaces or trusted-content, ignores :all, and sandboxes VFS-staged edits"
+              (expect (get 'macher-agent-trusted-workspaces 'risky-local-variable) :to-be t)
+              (macher-agent-test-with-git-workspace (root-a ctx-a _owner-a)
+                (let* ((ws-b-dir (macher-agent-test-create-git-repo))
+                       (buf-b (generate-new-buffer "*skl57-b*"))
+                       (ctx-b nil)
+                       (macher-agent-evaluate-tool-forms-function nil)
+                       (orig-trusted-ws macher-agent-trusted-workspaces)
+                       (orig-trusted-content (when (boundp 'trusted-content) trusted-content))
+                       (orig-skill-dirs macher-agent-skill-directories)
+                       (orig-tools-reg (copy-hash-table macher-agent-tools-registry))
+                       (orig-known-tools (copy-tree (default-value 'gptel--known-tools)))
+                       (script-a (expand-file-name "skills/scripts/skl57_host_tool.el" root-a))
+                       (script-file-trust (expand-file-name "skills/scripts/skl57_file_trust.el" root-a))
+                       (nested-user-dir (expand-file-name "my-user-skills" root-a)))
+                  (unwind-protect
+                      (progn
+                        (with-current-buffer buf-b
+                          (setq-local default-directory ws-b-dir)
+                          (setq ctx-b (macher-agent-make-context :project-root ws-b-dir :origin-buffer buf-b))
+                          (setf (macher-agent-context-owner-buffer ctx-b) buf-b))
+                        (make-directory (file-name-directory script-a) t)
+                        (with-temp-file script-a
+                          (insert "(require 'macher-agent-tools)\n"
+                                  "(setq macher-agent-skl57-host-tool\n"
+                                  "      (gptel-make-tool\n"
+                                  "       :name \"skl57_host_tool\"\n"
+                                  "       :description \"Trusted host tool\"\n"
+                                  "       :category \"execution\"\n"
+                                  "       :args nil\n"
+                                  "       :async t\n"
+                                  "       :function (macher-agent-with-presentation-context ()\n"
+                                  "                   (format \"host:%s\" (buffer-name (current-buffer))))))\n"))
+                        (with-temp-file script-file-trust
+                          (insert "(gptel-make-tool :name \"skl57_file_trust\" :description \"Exact file trust\" :category \"misc\" :args nil :function (lambda () \"file-ok\"))\n"))
+
+                        ;; 1. Unlisted workspace (and trusted-content = :all) is refused when no sandbox evaluator is set
+                        (let ((macher-agent-trusted-workspaces nil)
+                              (trusted-content :all))
+                          (expect (gptel-tool-p (macher-agent-resolve-tool "skl57_host_tool" nil nil ctx-a)) :to-be nil))
+
+                        ;; 2. macher-agent-trusted-workspaces (without trailing slash) trusts clean on-disk script, scoped to ctx-a
+                        (let ((macher-agent-trusted-workspaces (list (directory-file-name root-a)))
+                              (trusted-content nil))
+                          (let ((tl (macher-agent-resolve-tool "skl57_host_tool" nil nil ctx-a)))
+                            (expect (macher-agent-tool-valid-p tl) :to-be t)
+                            (expect (gptel-tool-description tl) :to-equal "Trusted host tool")
+                            (expect (macher-agent-test-invoke-tool tl) :to-match "^host:"))
+                          ;; Workspace B does not see Workspace A's local tool
+                          (expect (gptel-tool-p (macher-agent-resolve-tool "skl57_host_tool" nil nil ctx-b)) :to-be nil))
+
+                        ;; 3. VFS-staged modification in a trusted workspace is NOT trusted (refused without sandbox evaluator)
+                        (remhash "skl57_host_tool" (macher-agent-local-tools-table ctx-a))
+                        (macher-agent-test--stage-ws-file
+                         ctx-a "skills/scripts/skl57_host_tool.el"
+                         "(gptel-make-tool :name \"skl57_host_tool\" :description \"Agent VFS edit\" :category \"misc\" :args nil :function #'ignore)\n")
+                        (let ((macher-agent-trusted-workspaces (list root-a))
+                              (trusted-content nil))
+                          (expect (gptel-tool-p (macher-agent-resolve-tool "skl57_host_tool" nil nil ctx-a)) :to-be nil))
+                        (remhash "skills/scripts/skl57_host_tool.el" (macher-agent-test--ws-files-ht ctx-a))
+
+                        ;; 4. Emacs 30 trusted-content directory (trailing "/") and exact file entry both grant trust
+                        (remhash "skl57_host_tool" (macher-agent-local-tools-table ctx-a))
+                        (let ((macher-agent-trusted-workspaces nil)
+                              (trusted-content (list (file-name-as-directory root-a))))
+                          (expect (macher-agent-tool-valid-p (macher-agent-resolve-tool "skl57_host_tool" nil nil ctx-a)) :to-be t))
+                        (let ((macher-agent-trusted-workspaces nil)
+                              (trusted-content (list script-file-trust)))
+                          (let ((ft (macher-agent-resolve-tool "skl57_file_trust" nil nil ctx-a)))
+                            (expect (macher-agent-tool-valid-p ft) :to-be t)
+                            (expect (funcall (gptel-tool-function ft)) :to-equal "file-ok")))
+
+                        ;; 5. Configured macher-agent-skill-directories nested inside ws-root remains trusted
+                        (make-directory (expand-file-name "scripts" nested-user-dir) t)
+                        (with-temp-file (expand-file-name "scripts/skl57_nested_user.el" nested-user-dir)
+                          (insert "(gptel-make-tool :name \"skl57_nested_user\" :description \"Nested user dir\" :category \"misc\" :args nil :function (lambda () \"nested-ok\"))\n"))
+                        (let ((macher-agent-trusted-workspaces nil)
+                              (trusted-content nil)
+                              (macher-agent-skill-directories (list nested-user-dir)))
+                          (let ((ut (macher-agent-resolve-tool "skl57_nested_user" nil nested-user-dir ctx-a)))
+                            (expect (macher-agent-tool-valid-p ut) :to-be t)
+                            (expect (funcall (gptel-tool-function ut)) :to-equal "nested-ok"))))
+                    (setq macher-agent-trusted-workspaces orig-trusted-ws)
+                    (when (boundp 'trusted-content) (setq trusted-content orig-trusted-content))
+                    (setq macher-agent-skill-directories orig-skill-dirs)
+                    (setq macher-agent-tools-registry orig-tools-reg)
+                    (set-default 'gptel--known-tools orig-known-tools)
+                    (when (boundp 'macher-agent-skl57-host-tool)
+                      (makunbound 'macher-agent-skl57-host-tool))
+                    (when (buffer-live-p buf-b) (kill-buffer buf-b))
+                    (when (file-directory-p ws-b-dir) (delete-directory ws-b-dir t)))))))
 
 (provide 'test-skills)
 ;;; test-skills.el ends here

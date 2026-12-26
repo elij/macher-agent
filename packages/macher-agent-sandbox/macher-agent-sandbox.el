@@ -1,8 +1,8 @@
 ;;; macher-agent-sandbox.el --- Sandboxed PTC evaluator for Macher Agent -*- lexical-binding: t; -*-
 
 ;; Author: Elijah Charles
-;; Version: 0.8.3.75
-;; Package-Requires: ((emacs "30.1") (gptel "0.9.9.6") (macher-agent "0.8.3.73"))
+;; Version: 0.8.3.76
+;; Package-Requires: ((emacs "30.1") (gptel "0.9.9.6") (macher-agent "0.8.3.74"))
 ;; Keywords: convenience, gptel, llm
 ;; URL: https://github.com/elij/macher-agent
 ;; SPDX-License-Identifier: GPL-3.0-or-later
@@ -190,6 +190,7 @@ Emacs session.")
            cl-block cl-return cl-return-from cl-destructuring-bind
            cl-pushnew cl-incf cl-decf
            with-temp-buffer save-excursion save-match-data
+           macher-agent-with-presentation-context
            \` \, \,@)
   "Standard side-effect-free macros permitted in workspace tool scripts.")
 
@@ -247,7 +248,7 @@ Emacs session.")
               ((eq op 'quote) nil)
               ((eq op '\`)
                (walk-bq (cadr form)))
-              ((eq op 'lambda)
+              ((memq op '(lambda macher-agent-with-presentation-context))
                (walk-list (cddr form)))
               ((memq op '(let let* when-let when-let* if-let if-let* and-let*))
                (when (listp (cadr form))
@@ -312,6 +313,7 @@ Emacs session.")
   "Per-execution plist tracking sandbox-owned temporary scratch buffers.")
 
 (defvar macher-agent-sandbox--macroexpand-env)
+(defvar macher-agent-sandbox--workspace-macroexpand-env)
 
 (defun macher-agent-sandbox--eval-forms-sync (forms primitives globals functions &optional cpu-budget)
   "Evaluate expanded FORMS synchronously in the PTC sandbox interpreter.
@@ -546,6 +548,43 @@ Uses GLOBALS, FUNCTIONS, and isolated PTC-TABLE for scoped `put'/`get'."
                                        prims globals functions)))))
                  (apply #'macher-agent-sandbox-run-cli command host-resolve clean)))
              prims)
+    (puthash 'macher-agent-sandbox--make-ws-presentation-fn
+             (lambda (guest-fn)
+               (let ((bridged (macher-agent-sandbox--bridge-sandbox-value
+                               guest-fn prims globals functions)))
+                 (macher-agent-sandbox--tag-host-fn
+                  (lambda (callback &rest call-args)
+                    (let* ((fsm (macher-agent-get-active-fsm))
+                           (ctx (or (when fsm (macher-agent-gptel-context-from-fsm fsm))
+                                    (bound-and-true-p macher-agent-persistent-context)))
+                           (target-buf (when fsm
+                                         (or (ignore-errors (plist-get (gptel-fsm-info fsm) :buffer))
+                                             (when (fboundp 'gptel-fsm-buffer)
+                                               (ignore-errors (gptel-fsm-buffer fsm))))))
+                           (invoke
+                            (lambda ()
+                              (let* ((raw-res (apply bridged callback ctx call-args))
+                                     (res (if (stringp raw-res)
+                                              (macher-agent-truncate-string raw-res)
+                                            raw-res)))
+                                (when (and res (functionp callback))
+                                  (funcall callback res))
+                                res))))
+                      (condition-case err
+                          (if (and target-buf (buffer-live-p target-buf))
+                              (with-current-buffer target-buf
+                                (funcall invoke))
+                            (funcall invoke))
+                        (error
+                         (let ((err-msg (format "ERROR: %s" (error-message-string err))))
+                           (if (and target-buf (buffer-live-p target-buf))
+                               (with-current-buffer target-buf
+                                 (when (functionp callback)
+                                   (funcall callback err-msg)))
+                             (when (functionp callback)
+                               (funcall callback err-msg)))
+                           err-msg))))))))
+             prims)
     (when (fboundp 'macher-agent-make-server-tool-args)
       (puthash 'macher-agent-make-server-tool-args
                #'macher-agent-make-server-tool-args prims))
@@ -580,7 +619,7 @@ mutating host Emacs variables or symbol plists."
           (macher-agent-sandbox--check-workspace-tool-forms forms)
           (let* ((expanded
                   (mapcar (lambda (f)
-                            (macroexpand-all f macher-agent-sandbox--macroexpand-env))
+                            (macroexpand-all f macher-agent-sandbox--workspace-macroexpand-env))
                           forms))
                  (ws-globals (make-hash-table :test 'eq))
                  (ws-functions (make-hash-table :test 'eq))
@@ -833,6 +872,15 @@ sharing CONTEXT."
     (save-match-data . ,(lambda (&rest body)
                           `(macher-agent-sandbox--save-match-data ,@body))))
   "Macroexpansion environment intercepting temp-buffer macros for the sandbox.")
+
+(defconst macher-agent-sandbox--workspace-macroexpand-env
+  (cons (cons 'macher-agent-with-presentation-context
+              (lambda (args &rest body)
+                `(macher-agent-sandbox--make-ws-presentation-fn
+                  (lambda (callback context ,@args)
+                    ,@body))))
+        macher-agent-sandbox--macroexpand-env)
+  "Macroexpansion environment for sandboxed workspace tool scripts.")
 
 (defun macher-agent-sandbox--populate-pure-primitives (&optional primitives)
   "Populate PRIMITIVES table with pure host and isolated temp-buffer operations."

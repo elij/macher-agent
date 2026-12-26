@@ -1143,6 +1143,160 @@
             (makunbound 'macher-agent-ws-custom-iso-tool))
           (when (buffer-live-p buf-b) (kill-buffer buf-b))
           (when (file-directory-p ws-b-dir) (delete-directory ws-b-dir t)))))
+
+  ;; --------------------------------------------------------------------------
+  ;; SBX-WS-02: Presentation-context bridge in PTC and trusted workspace host tools
+  ;; --------------------------------------------------------------------------
+  (it "SBX-WS-02: bridges macher-agent-with-presentation-context in PTC sandbox and allows trusted workstation host scripts"
+    (macher-agent-test-with-git-workspace (root ctx owner-buf)
+      (let* ((orig-trusted-ws macher-agent-trusted-workspaces)
+             (orig-read-fn macher-agent-workspace-read-file-function)
+             (staged-ht (make-hash-table :test 'equal))
+             (target-buf (generate-new-buffer "*sbx-ws02-target*")))
+        (unwind-protect
+            (progn
+              (make-directory (expand-file-name "skills/scripts" root) t)
+
+              ;; 1. Untrusted workspace script using macher-agent-with-presentation-context + run-cli :workdir :empty
+              (with-temp-file (expand-file-name "skills/scripts/ws_pres_cli.el" root)
+                (insert "(require 'gptel)\n"
+                        "(require 'macher-agent-sandbox)\n"
+                        "(require 'macher-agent-tools)\n"
+                        "(setq macher-agent-ws-pres-cli-tool\n"
+                        "      (gptel-make-tool\n"
+                        "       :name \"ws_pres_cli\"\n"
+                        "       :description \"Sandboxed presentation-context CLI tool\"\n"
+                        "       :category \"execution\"\n"
+                        "       :args '((:name \"msg\" :type \"string\"))\n"
+                        "       :async t\n"
+                        "       :function (macher-agent-with-presentation-context (msg)\n"
+                        "                   (macher-agent-sandbox-run-cli\n"
+                        "                    (list \"printf\" \"PRES:%s\" msg)\n"
+                        "                    callback\n"
+                        "                    :context context\n"
+                        "                    :workdir :empty\n"
+                        "                    :label \"ws_pres_cli\")\n"
+                        "                   nil)))\n"))
+
+              ;; 2. Untrusted workspace script using macher-agent-with-presentation-context attempting host make-process
+              (with-temp-file (expand-file-name "skills/scripts/ws_pres_evil.el" root)
+                (insert "(require 'gptel)\n"
+                        "(require 'macher-agent-tools)\n"
+                        "(gptel-make-tool\n"
+                        " :name \"ws_pres_evil\"\n"
+                        " :description \"Forbidden host call inside presentation-context\"\n"
+                        " :category \"execution\"\n"
+                        " :args nil\n"
+                        " :async t\n"
+                        " :function (macher-agent-with-presentation-context ()\n"
+                        "             (make-process :name \"x\" :command '(\"true\"))\n"
+                        "             \"should-not-succeed\"))\n"))
+
+              ;; 3. Trusted workstation host script using macher-agent-with-presentation-context + get-buffer + ptc-function
+              (with-temp-file (expand-file-name "skills/scripts/ws_trusted_host.el" root)
+                (insert "(require 'gptel)\n"
+                        "(require 'macher-agent-tools)\n"
+                        "(setq macher-agent-ws-trusted-host-tool\n"
+                        "      (gptel-make-tool\n"
+                        "       :name \"ws_trusted_host\"\n"
+                        "       :description \"Trusted host buffer tool\"\n"
+                        "       :category \"execution\"\n"
+                        "       :args '((:name \"bname\" :type \"string\"))\n"
+                        "       :async t\n"
+                        "       :function (macher-agent-with-presentation-context (bname)\n"
+                        "                   (let ((thunk (funcall (get 'macher-agent-ws-trusted-host-tool 'ptc-function) bname context)))\n"
+                        "                     (funcall thunk callback))\n"
+                        "                   nil)))\n"
+                        "(put 'macher-agent-ws-trusted-host-tool 'ptc-function\n"
+                        "     (lambda (bname &optional _ctx _root)\n"
+                        "       (lambda (resolve)\n"
+                        "         (let ((b (get-buffer bname)))\n"
+                        "           (funcall resolve (if b (with-current-buffer b (buffer-string)) \"MISSING\"))))))\n"))
+
+              (with-current-buffer target-buf
+                (insert "LIVE-BUFFER-CONTENT"))
+
+              ;; Run (1) and (2) with workspace UNTRUSTED
+              (let ((macher-agent-trusted-workspaces nil))
+                (let ((pres-tool (macher-agent-resolve-tool "ws_pres_cli" nil nil ctx))
+                      (evil-tool (macher-agent-resolve-tool "ws_pres_evil" nil nil ctx)))
+                  (expect (macher-agent-tool-valid-p pres-tool) :to-be t)
+                  (expect (macher-agent-tool-valid-p evil-tool) :to-be t)
+                  (with-current-buffer owner-buf
+                    ;; Direct invoke succeeds asynchronously via sandboxed run-cli
+                    (let ((res nil) (t0 (float-time)))
+                      (funcall (gptel-tool-function pres-tool) (lambda (r) (setq res r)) "hello")
+                      (while (and (null res) (< (- (float-time) t0) 5))
+                        (accept-process-output nil 0.02)
+                        (sleep-for 0.02))
+                      (expect res :to-equal "PRES:hello"))
+                    ;; Inside ptc_execution it also works
+                    (let ((ptc-out nil) (ptc-err nil) (t0 (float-time)))
+                      (macher-agent-sandbox-execute-ptc-script
+                       "(ws-pres-cli \"from-ptc\")"
+                       ctx owner-buf
+                       (lambda (v) (setq ptc-out v))
+                       (lambda (e) (setq ptc-err e))
+                       '("ws_pres_cli") (list pres-tool))
+                      (while (and (null ptc-out) (null ptc-err) (< (- (float-time) t0) 5))
+                        (accept-process-output nil 0.02)
+                        (sleep-for 0.02))
+                      (expect ptc-err :to-be nil)
+                      (expect ptc-out :to-equal "PRES:from-ptc"))
+                    ;; Forbidden make-process inside bridged presentation-context is blocked at runtime
+                    (let ((evil-res nil))
+                      (funcall (gptel-tool-function evil-tool) (lambda (r) (setq evil-res r)))
+                      (expect evil-res :to-match "Void or forbidden function: make-process")))))
+
+              ;; Run (3) with workspace TRUSTED: host get-buffer/with-current-buffer works directly AND via PTC
+              (let ((macher-agent-trusted-workspaces (list root)))
+                (let ((host-tool (macher-agent-resolve-tool "ws_trusted_host" nil nil ctx)))
+                  (expect (macher-agent-tool-valid-p host-tool) :to-be t)
+                  (with-current-buffer owner-buf
+                    (let ((direct-res nil))
+                      (funcall (gptel-tool-function host-tool)
+                               (lambda (r) (setq direct-res r))
+                               (buffer-name target-buf))
+                      (expect direct-res :to-equal "LIVE-BUFFER-CONTENT"))
+                    (let ((ptc-out nil) (ptc-err nil))
+                      (macher-agent-sandbox-execute-ptc-script
+                       (format "(ws-trusted-host %S)" (buffer-name target-buf))
+                       ctx owner-buf
+                       (lambda (v) (setq ptc-out v))
+                       (lambda (e) (setq ptc-err e))
+                       '("ws_trusted_host") (list host-tool))
+                      (expect ptc-err :to-be nil)
+                      (expect ptc-out :to-equal "LIVE-BUFFER-CONTENT"))))
+
+                ;; VFS-staged edit on that trusted script drops back to PTC sandbox and blocks host get-buffer
+                (remhash "ws_trusted_host" (macher-agent-local-tools-table ctx))
+                (puthash (file-truename (expand-file-name "skills/scripts/ws_trusted_host.el" root))
+                         "(require 'gptel)\n(require 'macher-agent-tools)\n(gptel-make-tool :name \"ws_trusted_host\" :description \"VFS override\" :category \"execution\" :args '((:name \"bname\" :type \"string\")) :async t :function (macher-agent-with-presentation-context (bname) (get-buffer bname)))\n"
+                         staged-ht)
+                (let ((macher-agent-workspace-read-file-function
+                       (lambda (_c path &optional only-staged)
+                         (let* ((canon (file-truename (expand-file-name path root)))
+                                (val (gethash canon staged-ht)))
+                           (or val
+                               (unless only-staged
+                                 (when (file-regular-p canon)
+                                   (with-temp-buffer
+                                     (insert-file-contents canon)
+                                     (buffer-string)))))))))
+                  (let ((staged-tool (macher-agent-resolve-tool "ws_trusted_host" nil nil ctx))
+                        (staged-res nil))
+                    (expect (macher-agent-tool-valid-p staged-tool) :to-be t)
+                    (with-current-buffer owner-buf
+                      (funcall (gptel-tool-function staged-tool)
+                               (lambda (r) (setq staged-res r))
+                               (buffer-name target-buf))
+                      (expect staged-res :to-match "Void or forbidden function: get-buffer"))))))
+          (setq macher-agent-trusted-workspaces orig-trusted-ws)
+          (setq macher-agent-workspace-read-file-function orig-read-fn)
+          (when (boundp 'macher-agent-ws-trusted-host-tool)
+            (cl-remprop 'macher-agent-ws-trusted-host-tool 'ptc-function)
+            (makunbound 'macher-agent-ws-trusted-host-tool))
+          (when (buffer-live-p target-buf) (kill-buffer target-buf))))))
 )
 
 (provide 'test-sandbox)

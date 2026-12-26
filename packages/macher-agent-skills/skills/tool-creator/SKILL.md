@@ -40,23 +40,32 @@ Keep the filename base, `:name`, and tool symbol aligned:
 
 When you write or edit any path matching `*/scripts/*.el`, `macher-agent-vfs` fires `macher-agent-context-mutated-hook`, and `macher-agent-mutation-dispatcher` invalidates the skills cache and reloads the script straight from the VFS in workspace-isolated mode (`workspace-override-p = t`).
 
-## Execution and sandbox constraints
+## Execution, sandbox constraints, and trust boundaries
 
-Workspace-local tool scripts execute inside the PTC sandbox interpreter (`macher-agent-sandbox-evaluate-tool-forms`) with a strict allowlist of pure Emacs Lisp primitives, standard side-effect-free macros (`when`, `unless`, `dolist`, `push`, `when-let*`, `ignore-errors`, `pcase`, `cl-labels`, `with-temp-buffer`, etc.), and scoped capability constructors:
+By default, workspace-local tool scripts execute inside the PTC sandbox interpreter (`macher-agent-sandbox-evaluate-tool-forms`) with a strict allowlist of pure Emacs Lisp primitives, standard side-effect-free macros (`when`, `unless`, `dolist`, `push`, `when-let*`, `ignore-errors`, `pcase`, `cl-labels`, `with-temp-buffer`, etc.), the bridged `macher-agent-with-presentation-context` macro, and scoped capability constructors:
 - `gptel-make-tool`
-- `macher-agent-sandbox-make-cli-function`, `macher-agent-sandbox-cli-args`, `macher-agent-sandbox-run-cli` (only `:workdir :vfs` or `:workdir :empty` permitted; `:workdir :workspace`, `:before-run-fn`, and `:preflight-fn` are rejected)
+- `macher-agent-with-presentation-context` (binds `callback` and `context`, routes errors to `callback`, and truncates string returns while keeping body execution inside the PTC sandbox)
+- `macher-agent-sandbox-make-cli-function`, `macher-agent-sandbox-cli-args`, `macher-agent-sandbox-run-cli` (only `:workdir :vfs` or `:workdir :empty` permitted; `:workdir :workspace`, `:before-run-fn`, `:preflight-fn`, and `:on-push` are rejected)
 - `macher-agent-make-server-tool-function`, `macher-agent-make-server-tool-args`
 - Scoped `put` / `get` (for `'ptc-function` / `'command-fn` only, stored privately per tool)
-- Allow-listed no-op `require` (only `'cl-lib`, `'subr-x`, `'seq`, `'gptel`, `'macher-agent-core`, `'macher-agent-tools`, `'macher-agent-sandbox`, `'macher-agent-vfs`)
+- Allow-listed no-op `require` (only `'cl-lib`, `'subr-x`, `'seq`, `'gptel`, `'macher-agent-core`, `'macher-agent-tools`, `'macher-agent-sandbox`)
 
-Forbidden at load time and runtime:
-- Top-level definitions and load-time hooks: `defun`, `cl-defun`, `defvar`, `defcustom`, `defconst`, `defmacro`, `cl-defmacro`, `defalias`, `fset`, `eval`, `advice-add`, `setq-default`, `eval-when-compile`, `eval-and-compile`, `load`, `autoload`.
-- Arbitrary host side-effects: `make-process`, `call-process`, `shell-command`, raw file writes/deletes, arbitrary `require`, or Emacs buffer/UI manipulation.
+Forbidden in sandboxed workspace scripts (at load time and runtime):
+- Top-level definitions and load-time hooks (forbidden in **all** tool scripts, including trusted ones, by `macher-agent-secure-ast-p`): `defun`, `cl-defun`, `defvar`, `defcustom`, `defconst`, `defmacro`, `cl-defmacro`, `defalias`, `fset`, `eval`, `advice-add`, `setq-default`, `eval-when-compile`, `eval-and-compile`, `load`, `autoload`.
+- Arbitrary host side-effects (forbidden in sandboxed workspace scripts): `make-process`, `call-process`, `shell-command`, raw file writes/deletes, unapproved `require`, host symbol introspection (`symbol-function`, `symbol-value`, `symbol-plist`), or live Emacs buffer/UI manipulation (`get-buffer`, `with-current-buffer`, `comint-*`, `run-at-time`).
+
+### Host-privileged tools (trusted workspaces vs user skill directories)
+
+If the user explicitly asks for a tool that requires host Emacs capabilities beyond the PTC sandbox — such as live Emacs buffer/`comint` interaction, direct `make-process` calls, loopback IPC, host filesystem state outside the VFS, `:workdir :workspace`, `:before-run-fn`, or `:preflight-fn` — do **not** try to work around the sandbox. Instead:
+1. Keep the script compliant with `macher-agent-secure-ast-p` (no top-level `defun`/`defvar`/`defmacro`/`eval`; use `cl-labels` / `let`-bound lambdas inside `(setq macher-agent-<name>-tool ...)`).
+2. Inform the user that host-privileged workspace scripts only execute as trusted Emacs Lisp when **both** of the following hold:
+   - The workspace directory is explicitly trusted in the user's init file via `macher-agent-trusted-workspaces` (or Emacs 30's `trusted-content`, excluding `:all`) — or the script is installed under a directory in `macher-agent-skill-directories` for global availability.
+   - The script is **clean on disk** (flushed/applied from VFS). Uncommitted VFS-staged edits inside a trusted workspace remain sandboxed in PTC until reviewed and flushed to disk, so newly created or edited host-privileged scripts will not run host operations until the user flushes them.
 
 Rules for valid workspace tool scripts:
 * Define helper functions locally using `cl-labels` or `let`-bound `lambda` expressions, never `defun` or `cl-defun`.
 * Define the tool with `(setq macher-agent-<hyphen-name>-tool (gptel-make-tool ...))`. For CLI tools, pass `(macher-agent-sandbox-make-cli-function ...)` directly as `:function` (no `'ptc-function` boilerplate needed).
-* If attaching a custom `'ptc-function`, use `(put 'macher-agent-<hyphen-name>-tool 'ptc-function (lambda ...))` — it is captured privately in `macher-agent-sandbox-workspace-tool-overrides` without mutating global symbol plists.
+* If attaching a custom `'ptc-function`, use `(put 'macher-agent-<hyphen-name>-tool 'ptc-function (lambda ...))` — in sandboxed workspaces it is captured privately in `macher-agent-sandbox-workspace-tool-overrides` without mutating global symbol plists.
 * Do not use `macher-agent-make-tool` (legacy macro); always use `gptel-make-tool`.
 
 ## Tool implementation templates
@@ -94,13 +103,14 @@ Use `macher-agent-sandbox-make-cli-function` with `:workdir :vfs` (default, runs
 
 ### 2. Custom async CLI or pure-Elisp workspace tool
 
-For custom argument shapes around `macher-agent-sandbox-run-cli`, pass `:workdir :vfs` or `:workdir :empty` directly inside `:function` (context is resolved automatically by `macher-agent-sandbox-run-cli`):
+For custom argument shapes around `macher-agent-sandbox-run-cli` (or custom pure-Elisp tools), wrap `:function` with `macher-agent-with-presentation-context` (which binds `callback` and `context`, catches errors, and truncates strings) and pass `:workdir :vfs` or `:workdir :empty` — return `nil` when completing `callback` asynchronously:
 
 ```elisp
 ;;; custom_check.el --- Run custom check inside the VFS -*- lexical-binding: t; -*-
 
 (require 'subr-x)
 (require 'gptel)
+(require 'macher-agent-tools)
 (require 'macher-agent-sandbox)
 
 (setq macher-agent-custom-check-tool
@@ -114,7 +124,7 @@ For custom argument shapes around `macher-agent-sandbox-run-cli`, pass `:workdir
                 :optional t
                 :description "Optional workspace-relative target path."))
        :async t
-       :function (lambda (callback &optional target)
+       :function (macher-agent-with-presentation-context (&optional target)
                    (let ((clean-target
                           (if (and (stringp target)
                                    (not (string-empty-p (string-trim target))))
@@ -122,15 +132,17 @@ For custom argument shapes around `macher-agent-sandbox-run-cli`, pass `:workdir
                             ".")))
                      (if (or (file-name-absolute-p clean-target)
                              (string-match-p "\\(^\\|/\\)\\.\\.\\(/\\|$\\)" clean-target))
-                         (funcall callback (format "ERROR: Invalid relative target '%s'." clean-target))
+                         (format "ERROR: Invalid relative target '%s'." clean-target)
                        (macher-agent-sandbox-run-cli
                         (list "my-cli" "check" clean-target)
                         callback
+                        :context context
                         :workdir :vfs
                         :format-fn (lambda (code output)
                                      (if (/= code 0)
                                          (format "ERROR: check failed (exit %d).\n%s" code output)
-                                       (format "SUCCESS: check passed.\n%s" output)))))))))
+                                       (format "SUCCESS: check passed.\n%s" output))))
+                       nil)))))
 ```
 
 Note on argument types: JSON arrays arrive as Lisp vectors in `gptel` and PTC, so accept `(or (vectorp x) (listp x))`. JSON booleans false may arrive as `nil` or `:json-false`.
@@ -214,6 +226,6 @@ After every write or edit to a tool file, run this verification script via `ptc_
           :is-async is-async)))
 ```
 
-If `:read-err` is non-nil, `:bad-ast-forms` is non-nil, `:has-gptel-make-tool` is `nil`, `:name-matches` is `nil`, `:has-description` is `nil`, or `:has-function` is `nil`, fix the file and re-run the verification script until all checks pass.
+If `:read-err` is non-nil, `:bad-ast-forms` is non-nil, `:has-gptel-make-tool` is `nil`, `:name-matches` is `nil`, `:has-description` is `nil`, or `:has-function` is `nil`, fix the file and re-run the verification script until all checks pass. (For an explicitly requested host-privileged tool destined for a trusted workspace on disk or a user `macher-agent-skill-directories` folder, `make-process` / `call-process` are expected in the flushed file, whereas top-level `defun`/`defvar`/`defmacro`/`eval` remain strictly forbidden everywhere.)
 
 Remember that only pure/side-effect-free primitives and your declared `ptc-primitives` are available inside `ptc_execution` (for instance `plist-member`, `assoc`, and `string-trim` are not in the PTC primitive table, so stick to `plist-get`, `memq`, `member`, `string-match-p`, `string-prefix-p`, `string-empty-p`, `read-from-string`, and `cl-labels`/lambdas).

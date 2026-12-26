@@ -29,10 +29,29 @@
 (defvar gptel-max-tokens)
 (defvar gptel--request-params)
 (defvar gptel-tools)
+(defvar trusted-content)
 
 (defcustom macher-agent-skill-directories nil
   "Specify user-defined directories to scan for skill definition files."
   :type '(repeat string)
+  :group 'macher-agent)
+
+(defcustom macher-agent-trusted-workspaces nil
+  "List of workspace directory prefixes whose on-disk tool scripts are trusted.
+Each entry is a directory path (abbreviated or absolute, for example
+`\"~/my-workstation/\"').  On-disk tool scripts under a matching
+directory — or under a matching directory or file entry in Emacs's
+`trusted-content' (excluding `:all') — evaluate as trusted Emacs Lisp
+while remaining scoped to that workspace's local tool registry.
+
+Uncommitted VFS-staged edits to scripts inside a trusted workspace are
+never treated as trusted and continue to run inside the sandboxed
+evaluator until flushed to disk.
+
+Marked risky so a repository's `.dir-locals.el' cannot silently grant
+host execution trust."
+  :type '(repeat directory)
+  :risky t
   :group 'macher-agent)
 
 (defvar macher-agent-plugin-skill-directories nil
@@ -723,12 +742,68 @@ are refused.")
                        (buffer-local-value 'macher-agent-active-fsm buf))
               (funcall macher-agent-mid-turn-recompile-function buf context))))))))
 
+(defun macher-agent--path-in-dir-p (path dir)
+  "Return non-nil when PATH resides inside directory DIR."
+  (when (and (stringp path) (not (string-empty-p path))
+             (stringp dir) (not (string-empty-p dir)))
+    (let* ((exp-path (expand-file-name path))
+           (canon-path (if (file-exists-p exp-path)
+                           (file-truename exp-path)
+                         exp-path))
+           (exp-dir (expand-file-name dir))
+           (canon-dir (file-name-as-directory
+                       (if (file-exists-p exp-dir)
+                           (file-truename exp-dir)
+                         exp-dir))))
+      (string-prefix-p canon-dir canon-path))))
+
+(defun macher-agent--path-in-configured-ext-dir-p (path)
+  "Return non-nil when PATH lies under a configured user, plugin, or bundled dir."
+  (when (and (stringp path) (not (string-empty-p path)))
+    (let ((dirs (delq nil
+                      (append
+                       (when (boundp 'macher-agent-skill-directories)
+                         macher-agent-skill-directories)
+                       (when (boundp 'macher-agent-plugin-skill-directories)
+                         macher-agent-plugin-skill-directories)
+                       (when-let* ((bdir (macher-agent-resolve-bundled-skills-dir)))
+                         (list bdir))))))
+      (cl-some (lambda (dir) (macher-agent--path-in-dir-p path dir)) dirs))))
+
+(defun macher-agent--path-trusted-p (abs-path)
+  "Return non-nil when on-disk ABS-PATH is explicitly trusted by the user.
+Matches directory prefixes in `macher-agent-trusted-workspaces' and
+directory or file entries in Emacs's `trusted-content' (excluding `:all')."
+  (when (and (stringp abs-path) (not (string-empty-p abs-path)))
+    (let* ((exp-path (expand-file-name abs-path))
+           (canon-path (if (file-exists-p exp-path)
+                           (file-truename exp-path)
+                         exp-path)))
+      (or (and (boundp 'macher-agent-trusted-workspaces)
+               (listp macher-agent-trusted-workspaces)
+               (cl-some (lambda (dir) (macher-agent--path-in-dir-p canon-path dir))
+                        macher-agent-trusted-workspaces))
+          (and (boundp 'trusted-content)
+               (listp trusted-content)
+               (cl-some
+                (lambda (entry)
+                  (when (and (stringp entry) (not (string-empty-p entry)))
+                    (if (string-suffix-p "/" entry)
+                        (macher-agent--path-in-dir-p canon-path entry)
+                      (let* ((exp-entry (expand-file-name entry))
+                             (canon-entry (if (file-exists-p exp-entry)
+                                              (file-truename exp-entry)
+                                            exp-entry)))
+                        (string= canon-entry canon-path)))))
+                trusted-content))))))
+
 (defun macher-agent--locate-tool-source (tool-name context dir-context script-paths _workspace &optional workspace-only-p)
-  "Locate source content for TOOL-NAME across SCRIPT-PATHS.
-Searches workspace storage and disk using CONTEXT and DIR-CONTEXT.
+  "Locate source metadata plist for TOOL-NAME across SCRIPT-PATHS.
+Searches workspace storage and disk using CONTEXT and DIR-CONTEXT,
+returning `(:content STR :path ABS-PATH :vfs-staged BOOL)' or nil.
 When WORKSPACE-ONLY-P is non-nil, restrict the lookup to paths inside
-the workspace root of CONTEXT; when nil, exclude all paths inside the
-workspace root."
+the workspace root of CONTEXT; when nil, exclude workspace paths unless
+they reside under a configured skill directory."
   (let ((ws-root (macher-agent--context-workspace-root context)))
     (or (when script-paths
           (catch 'found
@@ -736,20 +811,29 @@ workspace root."
               (when (and cand
                          (or workspace-only-p
                              (not (and ws-root
-                                       (macher-agent--path-in-workspace-p cand ws-root)))))
-                (let ((content (if (macher-agent-valid-context-p context)
-                                   (macher-agent--read-workspace-or-disk context cand)
-                                 (macher-agent--read-first-existing-file (list cand)))))
+                                       (macher-agent--path-in-workspace-p cand ws-root)))
+                             (macher-agent--path-in-configured-ext-dir-p cand)))
+                (let* ((staged (and (macher-agent-valid-context-p context)
+                                    (functionp macher-agent-workspace-read-file-function)
+                                    (funcall macher-agent-workspace-read-file-function
+                                             context cand t)))
+                       (content (or staged
+                                    (if (macher-agent-valid-context-p context)
+                                        (macher-agent--read-workspace-or-disk context cand)
+                                      (macher-agent--read-first-existing-file (list cand))))))
                   (when content
-                    (throw 'found content)))))
+                    (throw 'found (list :content content
+                                        :path (expand-file-name cand)
+                                        :vfs-staged (not (null staged))))))))
             nil))
         (when (and (macher-agent-valid-context-p context)
                    dir-context
                    (if workspace-only-p
                        (and ws-root
                             (macher-agent--path-in-workspace-p dir-context ws-root))
-                     (not (and ws-root
-                               (macher-agent--path-in-workspace-p dir-context ws-root)))))
+                     (or (not (and ws-root
+                                   (macher-agent--path-in-workspace-p dir-context ws-root)))
+                         (macher-agent--path-in-configured-ext-dir-p dir-context))))
           (let* ((script-path (expand-file-name (format "scripts/%s.el" tool-name) dir-context))
                  (workspace-root (macher-agent-context-workspace-root context))
                  (rel-to-workspace (when workspace-root
@@ -759,50 +843,73 @@ workspace root."
                  (visiting-buf-name (when visiting-buf (buffer-name visiting-buf)))
                  (candidates (delq nil
                                    (list script-path rel-to-workspace
-                                         rel-to-dir visiting-buf-name))))
-            (macher-agent--resolve-skill-workspace-content candidates context))))))
+                                         rel-to-dir visiting-buf-name)))
+                 (staged (when (functionp macher-agent-workspace-read-file-function)
+                           (cl-loop for cand in candidates
+                                    thereis (funcall macher-agent-workspace-read-file-function
+                                                     context cand t))))
+                 (content (or staged
+                              (macher-agent--resolve-skill-workspace-content
+                               candidates context))))
+            (when content
+              (list :content content
+                    :path script-path
+                    :vfs-staged (not (null staged)))))))))
 
 (defun macher-agent--load-tool-from-source (canonical-name context dir-context script-paths workspace &optional workspace-override-p)
   "Load tool structure from source for CANONICAL-NAME.
 Resolves source in CONTEXT, DIR-CONTEXT, SCRIPT-PATHS, and WORKSPACE.
-When WORKSPACE-OVERRIDE-P is non-nil, requires
-`macher-agent-evaluate-tool-forms-function' to evaluate the script inside
-the sandboxed interpreter; bundled and user-configured scripts evaluate
-as trusted Emacs Lisp."
+When WORKSPACE-OVERRIDE-P is non-nil, clean on-disk scripts inside a
+user-trusted workspace (`macher-agent-trusted-workspaces' or Emacs's
+`trusted-content') evaluate as trusted Emacs Lisp; all other workspace
+scripts (including uncommitted VFS-staged edits) require
+`macher-agent-evaluate-tool-forms-function' to run inside the sandboxed
+interpreter."
   (when canonical-name
-    (when-let* ((content (macher-agent--locate-tool-source
-                          canonical-name context dir-context script-paths workspace
-                          workspace-override-p)))
-      (if workspace-override-p
-          (if (not (functionp macher-agent-evaluate-tool-forms-function))
-              (progn
-                (message "Macher-Agent SECURITY WARNING: Refused workspace tool '%s' because no sandboxed evaluator is installed."
-                         canonical-name)
-                nil)
-            (when-let* ((forms (condition-case err
-                                   (macher-agent--parse-safe-forms content)
-                                 (error
-                                  (message "Macher-Agent: Failed to parse workspace tool %s - %s"
-                                           canonical-name err)
-                                  nil))))
-              (let* ((gptel--known-tools (and (boundp 'gptel--known-tools)
-                                              (copy-tree gptel--known-tools)))
-                     (tool (funcall macher-agent-evaluate-tool-forms-function
-                                    forms canonical-name t)))
-                (when (macher-agent-tool-valid-p tool)
-                  (puthash tool t macher-agent--workspace-tool-markers))
-                tool)))
-        (when-let* ((forms (macher-agent--parse-and-validate-tool-ast content canonical-name)))
-          (let* ((ws-root (macher-agent--context-workspace-root context))
-                 (bdir (macher-agent-resolve-bundled-skills-dir))
-                 (isolate-gptel (or ws-root
-                                    (and dir-context
-                                         (not (and bdir (macher-agent--path-in-workspace-p dir-context bdir))))))
-                 (gptel--known-tools (if isolate-gptel
-                                         (and (boundp 'gptel--known-tools)
-                                              (copy-tree gptel--known-tools))
-                                       (bound-and-true-p gptel--known-tools))))
-            (macher-agent-evaluate-trusted-tool-ast forms canonical-name nil)))))))
+    (when-let* ((source (macher-agent--locate-tool-source
+                         canonical-name context dir-context script-paths workspace
+                         workspace-override-p))
+                (content (plist-get source :content)))
+      (let* ((matched-path (plist-get source :path))
+             (vfs-staged (plist-get source :vfs-staged))
+             (trusted-ws-p (and workspace-override-p
+                                (not vfs-staged)
+                                (stringp matched-path)
+                                (file-regular-p matched-path)
+                                (macher-agent--path-trusted-p matched-path))))
+        (if (and workspace-override-p (not trusted-ws-p))
+            (if (not (functionp macher-agent-evaluate-tool-forms-function))
+                (progn
+                  (message "Macher-Agent SECURITY WARNING: Refused workspace tool '%s' because no sandboxed evaluator is installed."
+                           canonical-name)
+                  nil)
+              (when-let* ((forms (condition-case err
+                                     (macher-agent--parse-safe-forms content)
+                                   (error
+                                    (message "Macher-Agent: Failed to parse workspace tool %s - %s"
+                                             canonical-name err)
+                                    nil))))
+                (let* ((gptel--known-tools (and (boundp 'gptel--known-tools)
+                                                (copy-tree gptel--known-tools)))
+                       (tool (funcall macher-agent-evaluate-tool-forms-function
+                                      forms canonical-name t)))
+                  (when (macher-agent-tool-valid-p tool)
+                    (puthash tool t macher-agent--workspace-tool-markers))
+                  tool)))
+          (when-let* ((forms (macher-agent--parse-and-validate-tool-ast content canonical-name)))
+            (let* ((ws-root (macher-agent--context-workspace-root context))
+                   (bdir (macher-agent-resolve-bundled-skills-dir))
+                   (isolate-gptel (or ws-root
+                                      (and dir-context
+                                           (not (and bdir (macher-agent--path-in-workspace-p dir-context bdir))))))
+                   (gptel--known-tools (if isolate-gptel
+                                           (and (boundp 'gptel--known-tools)
+                                                (copy-tree gptel--known-tools))
+                                         (bound-and-true-p gptel--known-tools)))
+                   (tool (macher-agent-evaluate-trusted-tool-ast forms canonical-name nil)))
+              (when (and workspace-override-p (macher-agent-tool-valid-p tool))
+                (puthash tool t macher-agent--workspace-tool-markers))
+              tool)))))))
 
 (defun macher-agent--resolve-fallback-tool (tool-sym canonical-name)
   "Resolve TOOL-SYM or CANONICAL-NAME from loaded variables or gptel tables."
@@ -839,7 +946,8 @@ Caches resolved tools in the workspace-local registry."
          (variants (macher-agent--tool-name-variants tool-name))
          (canonical-name (car variants))
          (dir-is-ws-p (and ws-root dir-context
-                           (macher-agent--path-in-workspace-p dir-context ws-root)))
+                           (macher-agent--path-in-workspace-p dir-context ws-root)
+                           (not (macher-agent--path-in-configured-ext-dir-p dir-context))))
          (workspace (when valid-ctx (macher-agent-context-workspace context)))
          (ws-cached
           (and canonical-name
