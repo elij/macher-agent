@@ -303,11 +303,11 @@ prefix until the next epoch."
   :type 'number
   :group 'macher-agent)
 
-(defcustom macher-agent-horizon-max-tokens 150000
+(defcustom macher-agent-horizon-max-tokens 100000
   "Upper token cap for the event horizon, or nil to follow model window.
 Buffer-local overrides allow individual always-on agents or presets to
 bound retained history well below 1M-token context windows so cold-wake
-cache misses remain predictable."
+cache misses and long tool loops remain predictable."
   :type '(choice (const :tag "Model context window" nil) integer)
   :group 'macher-agent)
 
@@ -326,7 +326,7 @@ thoughtSignature payloads average fewer than 4 characters per token."
   :type 'integer
   :group 'macher-agent)
 
-(defcustom macher-agent-max-tool-output-chars 12000
+(defcustom macher-agent-max-tool-output-chars 8000
   "Maximum character length for tool output before middle truncation."
   :type 'integer
   :group 'macher-agent)
@@ -354,7 +354,7 @@ When nil or non-positive, no timeout timer is armed."
 
 (defun macher-agent-truncate-string (output &optional max-chars)
   "Truncate OUTPUT when it exceeds MAX-CHARS, preserving head and tail halves."
-  (let* ((limit (or max-chars macher-agent-max-tool-output-chars 12000))
+  (let* ((limit (or max-chars macher-agent-max-tool-output-chars 8000))
          (total (length output)))
     (if (or (<= limit 0) (<= total limit))
         output

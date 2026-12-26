@@ -1,8 +1,8 @@
 ;;; macher-agent-wire.el --- Lossless shadow wire buffer for Macher Agent -*- lexical-binding: t; -*-
 
 ;; Author: Elijah Charles
-;; Version: 0.8.3.69
-;; Package-Requires: ((emacs "30.1") (gptel "0.9.9.6") (macher-agent "0.8.3.73"))
+;; Version: 0.8.3.70
+;; Package-Requires: ((emacs "30.1") (gptel "0.9.9.6") (macher-agent "0.8.3.75"))
 ;; Keywords: convenience, gptel, llm
 ;; URL: https://github.com/elij/macher-agent
 ;; SPDX-License-Identifier: GPL-3.0-or-later
@@ -97,6 +97,17 @@ them across turns independently of user-buffer display settings such as
 `gptel-include-reasoning' and `gptel-include-tool-results'.  When nil,
 the shadow wire buffer is disabled and `gptel' parses the visible chat
 buffer directly."
+  :type 'boolean
+  :group 'macher-agent-wire)
+
+(defcustom macher-agent-wire-open-turn-horizon-enabled t
+  "When non-nil, prune older in-flight tool steps when an open turn overflows.
+Applies quantised epoch eviction inside `macher-agent-wire--handle-wait'
+whenever a single open tool-call loop grows past
+`macher-agent-get-horizon-chars', reclaiming down to the fraction left by
+`macher-agent-context-compaction-ratio' while preserving the active user
+prompt, the latest tool step, provider tool-call/result pairing, and KV
+prefix caching between epochs."
   :type 'boolean
   :group 'macher-agent-wire)
 
@@ -2206,6 +2217,231 @@ wire spans."
   (when fsm
     (macher-agent-wire--apply-prefix-to-fsm fsm)))
 
+(defun macher-agent-wire--replace-data-prompts (data new-prompts)
+  "Replace non-system prompts in encoded request DATA with NEW-PROMPTS.
+Preserves leading `system' or `developer' entries in `:messages' and
+keeps the original `:contents', `:input', or `:messages' key and
+vector or list container type."
+  (let* ((key (cond
+               ((plist-member data :contents) :contents)
+               ((plist-member data :input) :input)
+               ((plist-member data :messages) :messages)))
+         (orig (and key (plist-get data key))))
+    (when (and key (or (vectorp orig) (listp orig)))
+      (let* ((was-vec (vectorp orig))
+             (sys-msgs (cl-remove-if-not
+                        (lambda (msg)
+                          (and (listp msg)
+                               (member (plist-get msg :role) '("system" "developer"))))
+                        (append orig nil)))
+             (combined (append sys-msgs new-prompts)))
+        (plist-put (copy-sequence data) key
+                   (if was-vec (vconcat combined) combined))))))
+
+(defun macher-agent-wire--tool-result-entry-p (entry)
+  "Return non-nil when wire ENTRY is a provider tool-result message."
+  (when (listp entry)
+    (let ((role (plist-get entry :role))
+          (etype (plist-get entry :type))
+          (parts (plist-get entry :parts))
+          (content (plist-get entry :content)))
+      (or
+       (equal role "tool")
+       (equal etype "function_call_output")
+       (and (equal role "user")
+            (or (vectorp parts) (consp parts))
+            (cl-some (lambda (p) (and (listp p) (plist-member p :functionResponse)))
+                     (append parts nil)))
+       (and (equal role "user")
+            (or (vectorp content) (consp content))
+            (cl-some (lambda (b)
+                       (and (listp b)
+                            (member (plist-get b :type) '("tool_result" tool_result))))
+                     (append content nil)))))))
+
+(defun macher-agent-wire--tool-call-entry-p (entry)
+  "Return non-nil when wire ENTRY is a provider model or tool-call message."
+  (when (and (listp entry) (not (macher-agent-wire--tool-result-entry-p entry)))
+    (let ((role (plist-get entry :role))
+          (etype (plist-get entry :type)))
+      (or (member role '("model" "assistant"))
+          (member etype '("reasoning" "message" "function_call"))))))
+
+(defun macher-agent-wire--group-open-tool-steps (entries)
+  "Group in-flight tool ENTRIES into `(GROUPS . REMAINDER)'.
+Each group is a plist `(:entries LIST :chars INT)' pairing one model
+tool-call step with all immediately following tool-result entries across
+Gemini, Anthropic, OpenAI Chat, and OpenAI Responses formats.  Any
+unrecognised or incomplete trailing items are preserved in REMAINDER."
+  (let* ((vec (vconcat entries))
+         (len (length vec))
+         (i 0)
+         (groups nil)
+         (stopped nil))
+    (while (and (< i len) (not stopped))
+      (if (not (macher-agent-wire--tool-call-entry-p (aref vec i)))
+          (setq stopped t)
+        (let ((start-i i)
+              (calls nil)
+              (results nil))
+          (while (and (< i len)
+                      (macher-agent-wire--tool-call-entry-p (aref vec i)))
+            (push (aref vec i) calls)
+            (setq i (1+ i)))
+          (while (and (< i len)
+                      (macher-agent-wire--tool-result-entry-p (aref vec i)))
+            (push (aref vec i) results)
+            (setq i (1+ i)))
+          (if (and calls results)
+              (let ((step-entries (append (nreverse calls) (nreverse results))))
+                (push (list :entries step-entries
+                            :chars (macher-agent-wire-estimate-chars step-entries))
+                      groups))
+            (setq i start-i)
+            (setq stopped t)))))
+    (cons (nreverse groups)
+          (when (< i len)
+            (cl-loop for j from i below len collect (aref vec j))))))
+
+(defun macher-agent-wire--format-open-turn-alert-entries (backend data evicted-steps)
+  "Build synthetic alert entries for EVICTED-STEPS using BACKEND and DATA.
+Returns an assistant/model alert followed by a short user continuation
+prompt placed right after the active user prompt so strict role
+alternation holds across Gemini, Anthropic, and OpenAI backends."
+  (let* ((step-word (if (= evicted-steps 1) "step" "steps"))
+         (asst-msg (format "[... SYSTEM ALERT: macher-agent evicted %d earlier in-flight tool %s in this turn to stay within the event horizon ...]"
+                           evicted-steps step-word))
+         (user-msg "Continue the current task using the remaining tool results below.")
+         (pair (when (and backend (fboundp 'gptel--parse-list))
+                 (macher-agent-wire--make-synthetic-turn-entries
+                  backend user-msg asst-msg))))
+    (if (and pair (consp (car pair)) (consp (cdr pair)))
+        (append (cdr pair) (car pair))
+      (if (plist-member data :contents)
+          (list (list :role "model" :parts (vector (list :text asst-msg)))
+                (list :role "user" :parts (vector (list :text user-msg))))
+        (list (list :role "assistant" :content asst-msg)
+              (list :role "user" :content user-msg))))))
+
+(defun macher-agent-wire--deduplicate-open-tool-groups (groups)
+  "Deduplicate repeated tool results in open-turn GROUPS.
+Returns `(UPDATED-GROUPS . CHANGED-P)' with older duplicate results
+replaced by a compact omission marker while keeping the latest call."
+  (if (or (null groups)
+          (null macher-agent-max-duplicate-tools)
+          (<= macher-agent-max-duplicate-tools 0))
+      (cons groups nil)
+    (let ((seen-tools (make-hash-table :test 'equal))
+          (copied (mapcar (lambda (g)
+                            (list :entries (macher-agent-wire-deep-copy-data
+                                            (plist-get g :entries))
+                                  :chars (plist-get g :chars)))
+                          groups))
+          (any-dirty nil))
+      (dolist (g (reverse copied))
+        (let ((sites (macher-agent-wire--collect-dedup-sites (plist-get g :entries)))
+              (dirty nil))
+          (dolist (site sites)
+            (let* ((sig (car site))
+                   (mutator (cdr site))
+                   (cnt (gethash sig seen-tools 0)))
+              (if (>= cnt macher-agent-max-duplicate-tools)
+                  (progn
+                    (funcall mutator)
+                    (setq dirty t)
+                    (setq any-dirty t))
+                (puthash sig (1+ cnt) seen-tools))))
+          (when dirty
+            (plist-put g :chars
+                       (macher-agent-wire-estimate-chars (plist-get g :entries))))))
+      (cons copied any-dirty))))
+
+(defun macher-agent-wire--prune-open-turn-data (orig-buf info)
+  "Quantise and prune in-flight open-turn tool steps in FSM INFO for ORIG-BUF.
+Returns an updated INFO plist when pruning occurred, or nil when `:data'
+is within `macher-agent-get-horizon-chars' or has no prunable steps."
+  (when (and macher-agent-wire-open-turn-horizon-enabled
+             (bufferp orig-buf)
+             (buffer-live-p orig-buf)
+             (macher-agent-plist-p info))
+    (let* ((data (plist-get info :data))
+           (backend (plist-get info :backend))
+           (model (plist-get info :model))
+           (max-chars (macher-agent-get-horizon-chars orig-buf model)))
+      (when (and (listp data) (keywordp (car data))
+                 (integerp max-chars) (> max-chars 0))
+        (let* ((all-prompts (macher-agent-existing-prompts-from-data data))
+               (total-len (length all-prompts))
+               (prefix-len (min total-len (or (plist-get info :macher-agent-wire-prefix-len) 0)))
+               (user-len (min (- total-len prefix-len)
+                              (or (plist-get info :macher-agent-wire-user-len) 0)))
+               (tools-start (+ prefix-len user-len))
+               (prev-alert-len (min (- total-len tools-start)
+                                    (or (plist-get info :macher-agent-wire-open-alert-len) 0)))
+               (prev-evicted (or (plist-get info :macher-agent-wire-open-evicted-steps) 0)))
+          (when (< (+ tools-start prev-alert-len) total-len)
+            (let ((total-chars (macher-agent-wire-estimate-chars all-prompts)))
+              (when (> total-chars max-chars)
+                (let* ((head-entries (seq-subseq all-prompts 0 tools-start))
+                       (prev-alert-entries (seq-subseq all-prompts tools-start
+                                                       (+ tools-start prev-alert-len)))
+                       (step-slice (nthcdr (+ tools-start prev-alert-len) all-prompts))
+                       (grouped (macher-agent-wire--group-open-tool-steps step-slice))
+                       (groups (car grouped))
+                       (remainder (cdr grouped)))
+                  (when groups
+                    (let* ((dedup-res (macher-agent-wire--deduplicate-open-tool-groups groups))
+                           (retained (car dedup-res))
+                           (dedup-changed (cdr dedup-res))
+                           (head-chars (macher-agent-wire-estimate-chars head-entries))
+                           (prev-alert-chars (macher-agent-wire-estimate-chars prev-alert-entries))
+                           (rem-tail-chars (macher-agent-wire-estimate-chars remainder))
+                           (steps-chars (cl-loop for g in retained sum (plist-get g :chars)))
+                           (rem-after-dedup (+ head-chars prev-alert-chars steps-chars rem-tail-chars))
+                           (dropped-count 0))
+                      (when (and (> rem-after-dedup max-chars)
+                                 (> (length retained) 1))
+                        (let* ((ratio (max 0.0 (min 0.99 (float (or macher-agent-context-compaction-ratio 0.40)))))
+                               (target-chars (floor (* max-chars (- 1.0 ratio))))
+                               (alert-est (if (> prev-alert-len 0) prev-alert-chars 260))
+                               (rem (+ head-chars alert-est steps-chars rem-tail-chars)))
+                          (while (and (> rem target-chars)
+                                      (> (length retained) 1))
+                            (let ((dropped (pop retained)))
+                              (setq rem (- rem (plist-get dropped :chars)))
+                              (setq dropped-count (1+ dropped-count))))))
+                      (cond
+                       ((> dropped-count 0)
+                        (let* ((total-evicted (+ prev-evicted dropped-count))
+                               (alert-entries (macher-agent-wire--format-open-turn-alert-entries
+                                               backend data total-evicted))
+                               (new-prompts (append head-entries
+                                                    alert-entries
+                                                    (cl-loop for g in retained
+                                                             append (plist-get g :entries))
+                                                    remainder))
+                               (new-data (macher-agent-wire--replace-data-prompts data new-prompts)))
+                          (when new-data
+                            (let ((upd (copy-sequence info)))
+                              (setq upd (plist-put upd :data new-data))
+                              (setq upd (plist-put upd :macher-agent-wire-open-evicted-steps total-evicted))
+                              (setq upd (plist-put upd :macher-agent-wire-open-alert-len (length alert-entries)))
+                              (setq upd (plist-put upd :macher-agent-wire-wait-len (length new-prompts)))
+                              upd))))
+                       (dedup-changed
+                        (let* ((new-prompts (append head-entries
+                                                    prev-alert-entries
+                                                    (cl-loop for g in retained
+                                                             append (plist-get g :entries))
+                                                    remainder))
+                               (new-data (macher-agent-wire--replace-data-prompts data new-prompts)))
+                          (when new-data
+                            (let ((upd (copy-sequence info)))
+                              (setq upd (plist-put upd :data new-data))
+                              (setq upd (plist-put upd :macher-agent-wire-wait-len (length new-prompts)))
+                              upd))))
+                       (t nil)))))))))))))
+
 (defun macher-agent-wire--handle-wait (fsm)
   "Prepare shadow wire state and callback wrapping on FSM entry to `WAIT'."
   (macher-agent-wire--apply-prefix-to-fsm fsm)
@@ -2219,6 +2455,8 @@ wire spans."
             (progn
               (macher-agent-wire--close-open-visible-reasoning fsm target-buf)
               (let* ((new-info (copy-sequence (gptel-fsm-info fsm)))
+                     (pruned-info (macher-agent-wire--prune-open-turn-data target-buf new-info))
+                     (_ (when pruned-info (setq new-info pruned-info)))
                      (data (plist-get new-info :data))
                      (wait-len (length (macher-agent-existing-prompts-from-data data)))
                      (tm (plist-get new-info :tracking-marker))
@@ -2302,6 +2540,8 @@ wire spans."
             (setq new-info (plist-put new-info :macher-agent-wire-prefix-len prefix-len))
             (setq new-info (plist-put new-info :macher-agent-wire-user-len user-len))
             (setq new-info (plist-put new-info :macher-agent-wire-wait-len total-now))
+            (setq new-info (plist-put new-info :macher-agent-wire-open-evicted-steps 0))
+            (setq new-info (plist-put new-info :macher-agent-wire-open-alert-len 0))
             (setq new-info (plist-put new-info :macher-agent-prompt-markers (cons pbeg-m pend-m)))
             (setq new-info (plist-put new-info :macher-agent-orig-tools-end nil))
             (setq new-info (plist-put new-info :macher-agent-wire-shadow-turn-start shadow-start))

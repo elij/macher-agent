@@ -318,9 +318,10 @@
             (unset-model (make-symbol "ctx06-unset")))
         (put big-model :context-window 1048)
         (put small-model :context-window 0.022)
-        ;; 1. Default 150K cap * 3 chars/token = 450,000 chars for 1M-token model
+        ;; 1. Default 100K cap * 3 chars/token = 300,000 chars for 1M-token model
         (expect (macher-agent-get-horizon-chars (current-buffer) big-model)
-                :to-equal 450000)
+                :to-equal 300000)
+        (expect macher-agent-max-tool-output-chars :to-equal 8000)
         ;; 2. Buffer-local override lowers horizon per always-on agent
         (setq-local macher-agent-horizon-max-tokens 80000)
         (expect (macher-agent-get-horizon-chars (current-buffer) big-model)
