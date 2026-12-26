@@ -71,6 +71,7 @@
   known-presets
   base-prompt
   directives
+  ephemeral-suffixes
   compiled-prompt
   redirect-prompt
   context
@@ -722,6 +723,46 @@ Converts `macher-agent-get-context-window-tokens' via
       (* tokens macher-agent-chars-per-token)
     macher-agent-default-snip-chars))
 
+(defun macher-agent-get-horizon-chars (&optional buf model-override)
+  "Return effective event-horizon character budget for MODEL-OVERRIDE or BUF.
+Applies `macher-agent-horizon-max-tokens',
+`macher-agent-horizon-window-fraction', and
+`macher-agent-horizon-chars-per-token' for real model windows of at
+least 1000 tokens while preserving exact small-window budgets for
+synthetic test models."
+  (let* ((target-buf (or (and (bufferp buf) (buffer-live-p buf) buf)
+                         (current-buffer)))
+         (tokens (macher-agent-get-context-window-tokens target-buf model-override))
+         (cap-tokens (if (buffer-live-p target-buf)
+                         (buffer-local-value 'macher-agent-horizon-max-tokens target-buf)
+                       macher-agent-horizon-max-tokens))
+         (frac (if (buffer-live-p target-buf)
+                   (buffer-local-value 'macher-agent-horizon-window-fraction target-buf)
+                 macher-agent-horizon-window-fraction))
+         (cpt (if (buffer-live-p target-buf)
+                  (buffer-local-value 'macher-agent-horizon-chars-per-token target-buf)
+                macher-agent-horizon-chars-per-token))
+         (eff-cpt (if (and (integerp cpt) (> cpt 0)) cpt macher-agent-chars-per-token))
+         (eff-frac (if (and (numberp frac) (> frac 0.0))
+                       (max 0.1 (min 1.0 (float frac)))
+                     0.65)))
+    (cond
+     ((and (integerp tokens) (>= tokens 1000))
+      (let* ((safe-tokens (max 1 (floor (* tokens eff-frac))))
+             (bounded-tokens (if (and (integerp cap-tokens) (> cap-tokens 0))
+                                 (min safe-tokens cap-tokens)
+                               safe-tokens)))
+        (* bounded-tokens eff-cpt)))
+     ((integerp tokens)
+      (let ((bounded-tokens (if (and (integerp cap-tokens) (> cap-tokens 0))
+                                (min tokens cap-tokens)
+                              tokens)))
+        (* bounded-tokens macher-agent-chars-per-token)))
+     ((and (integerp cap-tokens) (> cap-tokens 0))
+      (* cap-tokens eff-cpt))
+     (t
+      macher-agent-default-snip-chars))))
+
 ;;; Prompt Transformation and Inline Skill Extraction
 
 (defun macher-agent--last-prompt-prefix-pos (limit &optional orig-buf)
@@ -1262,7 +1303,7 @@ Returns the effective `macher-agent-presets' list for ORIG-BUF in CONTEXT."
   (cl-check-type state macher-agent-transmission-state)
   (let* ((target-buf (or (macher-agent-transmission-state-target-buffer state)
                          (current-buffer)))
-         (max-chars (macher-agent-get-context-window-chars
+         (max-chars (macher-agent-get-horizon-chars
                      target-buf (macher-agent-transmission-state-model state)))
          (buf-size (if (and target-buf (buffer-live-p target-buf))
                        (max (with-current-buffer target-buf (buffer-size))
@@ -2195,6 +2236,19 @@ Invokes ASYNC-FN when transformation finishes."
 
       (run-hook-with-args 'macher-agent-prepare-wire-prompt-hook
                           active-fsm temp-buf orig-buf state payload prompt-start-marker)
+      (when-let* ((suffixes (macher-agent-transmission-state-ephemeral-suffixes state)))
+        (when (not (eq temp-buf orig-buf))
+          (let ((non-empty (cl-remove-if
+                            (lambda (s)
+                              (or (not (stringp s))
+                                  (string-empty-p (string-trim s))))
+                            suffixes)))
+            (when non-empty
+              (save-excursion
+                (goto-char (point-max))
+                (unless (or (bobp) (eq (char-before) ?\n))
+                  (insert "\n"))
+                (insert "\n" (string-join non-empty "\n\n")))))))
       (set-marker prompt-start-marker nil)
 
       (unless (eq temp-buf orig-buf)

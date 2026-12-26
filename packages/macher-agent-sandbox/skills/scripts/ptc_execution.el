@@ -46,10 +46,13 @@
                                  (unless delivered
                                    (setq delivered t)
                                    (macher-agent-cancel-scope-unregister unit-scope cancel-entry)
-                                   (if (buffer-live-p target-buf)
-                                       (with-current-buffer target-buf
-                                         (funcall callback str-out))
-                                     (funcall callback str-out))))))
+                                   (let ((bounded (if (stringp str-out)
+                                                      (macher-agent-truncate-string str-out)
+                                                    str-out)))
+                                     (if (buffer-live-p target-buf)
+                                         (with-current-buffer target-buf
+                                           (funcall callback bounded))
+                                       (funcall callback bounded)))))))
                          (macher-agent-cancel-scope-register unit-scope cancel-entry)
                          (let ((started-ok nil))
                            (unwind-protect

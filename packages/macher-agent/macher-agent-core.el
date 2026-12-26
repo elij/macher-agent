@@ -294,7 +294,7 @@ Expected plist keys include `:line', `:offset', `:dedup-line',
 (defconst macher-agent-default-snip-chars 2000000
   "Fallback snip character budget when a model lacks `:context-window'.")
 
-(defcustom macher-agent-context-compaction-ratio 0.25
+(defcustom macher-agent-context-compaction-ratio 0.40
   "Fraction of the derived snip character budget reclaimed on an epoch.
 When a conversation exceeds its derived character limit, truncation
 advances the event horizon until remaining history is at or below
@@ -303,8 +303,31 @@ prefix until the next epoch."
   :type 'number
   :group 'macher-agent)
 
-(defcustom macher-agent-max-tool-output-chars 30000
-  "Maximum character length for isolated tool output before middle truncation."
+(defcustom macher-agent-horizon-max-tokens 150000
+  "Upper token cap for the event horizon, or nil to follow model window.
+Buffer-local overrides allow individual always-on agents or presets to
+bound retained history well below 1M-token context windows so cold-wake
+cache misses remain predictable."
+  :type '(choice (const :tag "Model context window" nil) integer)
+  :group 'macher-agent)
+
+(defcustom macher-agent-horizon-window-fraction 0.65
+  "Fraction of a model `:context-window' used for the event horizon.
+Applies to real model windows (>= 1000 tokens) to maintain headroom
+against JSON and code tokenisation density and prevent context-overflow
+errors."
+  :type 'number
+  :group 'macher-agent)
+
+(defcustom macher-agent-horizon-chars-per-token 3
+  "Conservative character-per-token estimate for event-horizon budgets.
+Applied to real model windows (>= 1000 tokens) where code, JSON, and
+thoughtSignature payloads average fewer than 4 characters per token."
+  :type 'integer
+  :group 'macher-agent)
+
+(defcustom macher-agent-max-tool-output-chars 12000
+  "Maximum character length for tool output before middle truncation."
   :type 'integer
   :group 'macher-agent)
 
@@ -331,7 +354,7 @@ When nil or non-positive, no timeout timer is armed."
 
 (defun macher-agent-truncate-string (output &optional max-chars)
   "Truncate OUTPUT when it exceeds MAX-CHARS, preserving head and tail halves."
-  (let* ((limit (or max-chars macher-agent-max-tool-output-chars 30000))
+  (let* ((limit (or max-chars macher-agent-max-tool-output-chars 12000))
          (total (length output)))
     (if (or (<= limit 0) (<= total limit))
         output

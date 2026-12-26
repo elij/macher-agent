@@ -306,7 +306,51 @@
         (dolist (b (list buf-accept buf-decline buf-batch buf-existing-git buf-worktree buf-proj buf-forced))
           (when (buffer-live-p b) (kill-buffer b)))
         (dolist (d (list dir-accept dir-decline dir-batch dir-existing-git dir-worktree dir-proj dir-forced))
-          (ignore-errors (delete-directory d t)))))))
+          (ignore-errors (delete-directory d t))))))
+
+  ;; --------------------------------------------------------------------------
+  ;; CTX-06: Lowered Event Horizon budget & presentation-context output cap
+  ;; --------------------------------------------------------------------------
+  (it "CTX-06: bounds horizon chars for large models, preserves tiny test models, and caps tool strings"
+    (with-temp-buffer
+      (let ((big-model (make-symbol "ctx06-gemini4"))
+            (small-model (make-symbol "ctx06-small"))
+            (unset-model (make-symbol "ctx06-unset")))
+        (put big-model :context-window 1048)
+        (put small-model :context-window 0.022)
+        ;; 1. Default 150K cap * 3 chars/token = 450,000 chars for 1M-token model
+        (expect (macher-agent-get-horizon-chars (current-buffer) big-model)
+                :to-equal 450000)
+        ;; 2. Buffer-local override lowers horizon per always-on agent
+        (setq-local macher-agent-horizon-max-tokens 80000)
+        (expect (macher-agent-get-horizon-chars (current-buffer) big-model)
+                :to-equal 240000)
+        ;; 3. Uncapped (nil) applies safety fraction 0.65 * 1048000 * 3
+        (setq-local macher-agent-horizon-max-tokens nil)
+        (expect (macher-agent-get-horizon-chars (current-buffer) big-model)
+                :to-equal (* (floor (* 1048000 0.65)) 3))
+        ;; 4. Tiny mock models (< 1000 tokens) keep exact 4 chars/token budget
+        (expect (macher-agent-get-horizon-chars (current-buffer) small-model)
+                :to-equal 88)
+        ;; 5. Unset model respects cap when configured, else default snip chars
+        (setq-local macher-agent-horizon-max-tokens 100000)
+        (expect (macher-agent-get-horizon-chars (current-buffer) unset-model)
+                :to-equal 300000)
+        ;; 6. macher-agent-with-presentation-context truncates oversized strings, preserves plists
+        (let ((macher-agent-max-tool-output-chars 200)
+              (str-tool (macher-agent-with-presentation-context ()
+                          (concat "START_" (make-string 1000 ?q) "_END")))
+              (plist-tool (macher-agent-with-presentation-context ()
+                            '(:type image :data "raw")))
+              (str-got nil)
+              (plist-got nil))
+          (funcall str-tool (lambda (r) (setq str-got r)))
+          (funcall plist-tool (lambda (r) (setq plist-got r)))
+          (expect str-got :to-match "START_")
+          (expect str-got :to-match "_END")
+          (expect str-got :to-match "\\[truncated ")
+          (expect (length str-got) :to-be-less-than 260)
+          (expect plist-got :to-equal '(:type image :data "raw")))))))
 
 (provide 'test-context)
 ;;; test-context.el ends here
