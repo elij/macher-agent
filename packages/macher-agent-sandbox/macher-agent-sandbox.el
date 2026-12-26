@@ -1,8 +1,8 @@
 ;;; macher-agent-sandbox.el --- Sandboxed PTC evaluator for Macher Agent -*- lexical-binding: t; -*-
 
 ;; Author: Elijah Charles
-;; Version: 0.8.3.76
-;; Package-Requires: ((emacs "30.1") (gptel "0.9.9.6") (macher-agent "0.8.3.74"))
+;; Version: 0.8.3.77
+;; Package-Requires: ((emacs "30.1") (gptel "0.9.9.6") (macher-agent "0.8.3.75"))
 ;; Keywords: convenience, gptel, llm
 ;; URL: https://github.com/elij/macher-agent
 ;; SPDX-License-Identifier: GPL-3.0-or-later
@@ -3967,7 +3967,7 @@ execution."
                           120))
          (eff-max-chars (or max-output-chars
                             (bound-and-true-p macher-agent-max-tool-output-chars)
-                            12000)))
+                            8000)))
     (cond
      ((and (not (eq workdir :empty)) (not (macher-agent-valid-context-p ctx)))
       (funcall resolve-fn "ERROR: No valid macher-agent workspace context found."))
@@ -4086,7 +4086,7 @@ truncation, ANSI filtering, and result formatting."
                       command))
              (eff-max-chars (or max-output-chars
                                 (bound-and-true-p macher-agent-max-tool-output-chars)
-                                12000)))
+                                8000)))
         (cond
          ((and (not (eq workdir :empty)) (not (macher-agent-valid-context-p ctx)))
           (funcall callback "ERROR: No valid macher-agent workspace context found."))

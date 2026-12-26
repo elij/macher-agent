@@ -3854,6 +3854,277 @@ Returns a plist with `:step-snapshot', `:turn1-contents', and `:fsm'."
                     (expect (length (macher-agent-wire-build-turn-bundles wbuf orig-buf (point-max) backend))
                             :to-equal 1)))
               (macher-agent-wire-clear-buffer orig-buf)))))))
+
+  ;; --------------------------------------------------------------------------
+  ;; WIR-30: Quantised in-flight open-turn horizon pruning & multi-provider safety
+  ;; --------------------------------------------------------------------------
+  (it "WIR-30: prunes overflowing open-turn tool loops in quantised epochs across Gemini, Anthropic, and OpenAI while preserving KV cache and lossless wbuf"
+    (macher-agent-test-with-git-workspace (_root ctx _owner-buf
+                                                 `(("macher-agent-core.el" . ,(make-string 4200 ?x))))
+      (let* ((gptel--known-backends nil)
+             (orig-presets (copy-alist (default-value 'gptel--known-presets)))
+             (orig-tools (copy-tree (default-value 'gptel--known-tools)))
+             (gemini (gptel-make-gemini "WireGeminiOpenHorizon"
+                       :models '(gemini-3.1-pro-preview)
+                       :stream t))
+             (anthropic (gptel-make-anthropic "WireAnthOpenHorizon"
+                          :models '(claude-3-7-sonnet-20250219)))
+             (openai (gptel-make-openai "WireOpenAIOpenHorizon"
+                       :models '(gpt-4o)))
+             (responses (gptel-make-openai-responses "WireRespOpenHorizon"
+                          :models '(gpt-5))))
+        (unwind-protect
+            (progn
+              ;; 1. End-to-end real Gemini FSM over 9 sequential tool steps under an 18,000-char horizon
+              (let ((chat-buf (generate-new-buffer "*wir30-gemini-open*"))
+                    (step-snaps nil)
+                    (step-evicted nil))
+                (unwind-protect
+                    (with-current-buffer chat-buf
+                      (setq-local default-directory (macher-agent-context-project-root ctx))
+                      (markdown-mode)
+                      (gptel-mode 1)
+                      (macher-agent-mode 1)
+                      (setq-local gptel-backend gemini)
+                      (setq-local gptel-model 'gemini-3.1-pro-preview)
+                      (setq-local gptel-stream t)
+                      (setq-local macher-agent-horizon-max-tokens 6000) ; 6000 * 3 = 18,000 chars
+                      (setq-local macher-agent-context-compaction-ratio 0.40) ; target <= 10,800 chars
+                      (macher-agent-initialize-skills ctx)
+                      (macher-agent-test--install-wire-ro-preset)
+                      (insert "### @wire-ro run long multi-step shell audit\n\n")
+                      ;; Capture each WAIT :contents right as gptel sends it
+                      (let ((orig-handle-wait (symbol-function 'gptel--handle-wait)))
+                        (cl-letf (((symbol-function 'gptel--handle-wait)
+                                   (lambda (fsm)
+                                     (let* ((inf (gptel-fsm-info fsm))
+                                            (c (plist-get (plist-get inf :data) :contents)))
+                                       (push (macher-agent-wire-deep-copy-data c) step-snaps)
+                                       (push (or (plist-get inf :macher-agent-wire-open-evicted-steps) 0)
+                                             step-evicted))
+                                     (funcall orig-handle-wait fsm))))
+                          (let* ((res (macher-agent-test--simulate-gemini-tool-turn
+                                       chat-buf gemini :steps 9 :stream t
+                                       :final-text "Audit complete after open-turn epochs."))
+                                 (t1-contents (plist-get res :turn1-contents))
+                                 (snaps (nreverse step-snaps))
+                                 (evicted-seq (nreverse step-evicted))
+                                 (wbuf (macher-agent-wire-buffer-for chat-buf nil)))
+                            ;; 1 initial WAIT + 9 post-tool WAITs = 10 sends
+                            (expect (length snaps) :to-equal 10)
+                            ;; Multiple quantised epochs must have fired (not every step, and cumulative > 0)
+                            (let ((final-evicted (car (last evicted-seq)))
+                                  (epoch-jumps 0))
+                              (expect final-evicted :to-be-greater-than 3)
+                              (cl-loop for prev in evicted-seq
+                                       for cur in (cdr evicted-seq)
+                                       when (> cur prev) do (cl-incf epoch-jumps))
+                              ;; Expect at least 2 distinct epochs, strictly fewer than 9 steps
+                              (expect epoch-jumps :to-be-greater-than 1)
+                              (expect epoch-jumps :to-be-less-than 6))
+                            ;; Every snapshot stays within horizon and has valid Gemini role alternation,
+                            ;; preserved user prompt at index 0, and at most one eviction alert pair
+                            (dolist (snap snaps)
+                              (expect (macher-agent-wire-estimate-chars (append snap nil))
+                                      :to-be-less-than 18001)
+                              (expect (plist-get (aref (plist-get (aref snap 0) :parts) 0) :text)
+                                      :to-equal "run long multi-step shell audit")
+                              (let ((alert-count 0))
+                                (dotimes (k (length snap))
+                                  (let* ((entry (aref snap k))
+                                         (role (plist-get entry :role))
+                                         (expected-role (if (cl-evenp k) "user" "model")))
+                                    (expect role :to-equal expected-role)
+                                    (when (and (equal role "model")
+                                               (cl-some (lambda (p)
+                                                          (and (stringp (plist-get p :text))
+                                                               (string-match-p "evicted [0-9]+ earlier in-flight"
+                                                                               (plist-get p :text))))
+                                                        (append (plist-get entry :parts) nil)))
+                                      (cl-incf alert-count))))
+                                (expect alert-count :to-be-less-than 2)))
+                            ;; Between epochs (when evicted count did not increase), the prefix of snap_N
+                            ;; must be byte-for-byte identical to snap_{N-1} (KV cache hit invariant!)
+                            (let ((cached-transitions 0))
+                              (dotimes (idx (1- (length snaps)))
+                                (when (and (> idx 0)
+                                           (= (nth idx evicted-seq) (nth (1+ idx) evicted-seq)))
+                                  (let ((prev-s (nth idx snaps))
+                                        (cur-s (nth (1+ idx) snaps)))
+                                    (expect (seq-subseq cur-s 0 (length prev-s))
+                                            :to-equal prev-s)
+                                    (cl-incf cached-transitions))))
+                              (expect cached-transitions :to-be-greater-than 0))
+                            ;; Final snapshot preserves thoughtSignature on every remaining functionCall
+                            (let* ((last-snap (car (last snaps)))
+                                   (fc-count 0)
+                                   (sig-count 0))
+                              (cl-loop for entry across last-snap do
+                                       (cl-loop for p across (plist-get entry :parts) do
+                                                (when (plist-get p :functionCall)
+                                                  (cl-incf fc-count)
+                                                  (when (plist-get p :thoughtSignature)
+                                                    (cl-incf sig-count)))))
+                              (expect fc-count :to-be-greater-than 0)
+                              (expect sig-count :to-equal fc-count))
+                            ;; Lossless shadow buffer text STILL holds all 9 steps (including evicted Step 1!)
+                            (with-current-buffer wbuf
+                              (expect (buffer-string) :to-match "Inspecting Step 1")
+                              (expect (buffer-string) :to-match "Inspecting Step 9"))
+                            ;; Turn 2 replays Turn 1's bounded entries byte-identically with valid alternation
+                            (goto-char (point-max))
+                            (insert "@wire-ro follow up\n\n")
+                            (goto-char (point-max))
+                            (let* ((dry-fsm (gptel-request nil
+                                              :dry-run t
+                                              :stream t
+                                              :transforms gptel-prompt-transform-functions))
+                                   (dry-c (plist-get (plist-get (gptel-fsm-info dry-fsm) :data) :contents)))
+                              (expect (seq-subseq dry-c 0 (length t1-contents)) :to-equal t1-contents)
+                              (expect (length dry-c) :to-equal (1+ (length t1-contents))))))))
+                  (when (buffer-live-p chat-buf) (kill-buffer chat-buf))))
+
+              ;; 2. In-flight deduplication omits older duplicate tool results before dropping steps
+              (with-temp-buffer
+                (let* ((orig-buf (current-buffer))
+                       (macher-agent-max-duplicate-tools 1)
+                       (dup-res (make-string 1200 ?d))
+                       (mk-step (lambda (cid)
+                                  (list
+                                   (list :role "model"
+                                         :parts (vector (list :functionCall
+                                                              (list :name "get_current_datetime"
+                                                                    :args (list :tz "UTC"))
+                                                              :id cid)))
+                                   (list :role "user"
+                                         :parts (vector (list :functionResponse
+                                                              (list :name "get_current_datetime"
+                                                                    :response (list :content dup-res))))))))
+                       (entries (append (list (list :role "user" :parts (vector (list :text "Check time"))))
+                                        (funcall mk-step "c1")
+                                        (funcall mk-step "c2")
+                                        (funcall mk-step "c3")))
+                       (data (list :contents (vconcat entries)))
+                       (info (list :buffer orig-buf
+                                   :backend gemini
+                                   :model 'gemini-3.1-pro-preview
+                                   :data data
+                                   :macher-agent-wire-prefix-len 0
+                                   :macher-agent-wire-user-len 1
+                                   :macher-agent-wire-open-evicted-steps 0
+                                   :macher-agent-wire-open-alert-len 0)))
+                  ;; Set budget below 3*1200 (~4200) but above 1*1200 + 2 stubs (~2000)
+                  (setq-local macher-agent-horizon-max-tokens 1000) ; 3000 chars
+                  (let* ((upd (macher-agent-wire--prune-open-turn-data orig-buf info))
+                         (new-c (plist-get (plist-get upd :data) :contents))
+                         (json-out (gptel--json-encode new-c)))
+                    (expect upd :not :to-be nil)
+                    ;; All 3 steps remain (0 evicted), while older 2 results were deduplicated
+                    (expect (plist-get upd :macher-agent-wire-open-evicted-steps) :to-equal 0)
+                    (expect (length new-c) :to-equal 7)
+                    (expect json-out :to-match "omitted")
+                    (expect json-out :to-match "duplicate")
+                    (expect (plist-get (plist-get (plist-get (aref (plist-get (aref new-c 2) :parts) 0) :functionResponse) :response) :content)
+                            :to-match "duplicate")
+                    (expect (plist-get (plist-get (plist-get (aref (plist-get (aref new-c 6) :parts) 0) :functionResponse) :response) :content)
+                            :to-equal dup-res)
+                    (expect (macher-agent-wire-estimate-chars (append new-c nil))
+                            :to-be-less-than 3001))))
+
+              ;; 3. Multi-provider atomic grouping: Anthropic, OpenAI Chat (with system + parallel tools), OpenAI Responses
+              (with-temp-buffer
+                (let ((orig-buf (current-buffer))
+                      (big (make-string 1600 ?z)))
+                  (setq-local macher-agent-horizon-max-tokens 1000) ; 3000 chars, target 1800
+                  (setq-local macher-agent-context-compaction-ratio 0.40)
+
+                  ;; 3a. Anthropic (:messages with tool_use/tool_result)
+                  (let* ((anth-msgs
+                          (vector
+                           (list :role "user" :content (vector (list :type "text" :text "Audit Anth")))
+                           (list :role "assistant" :content (vector (list :type "tool_use" :id "t1" :name "sh" :input '(:cmd "a"))))
+                           (list :role "user" :content (vector (list :type "tool_result" :tool_use_id "t1" :content big)))
+                           (list :role "assistant" :content (vector (list :type "tool_use" :id "t2" :name "sh" :input '(:cmd "b"))))
+                           (list :role "user" :content (vector (list :type "tool_result" :tool_use_id "t2" :content big)))
+                           (list :role "assistant" :content (vector (list :type "tool_use" :id "t3" :name "sh" :input '(:cmd "c"))))
+                           (list :role "user" :content (vector (list :type "tool_result" :tool_use_id "t3" :content "latest")))))
+                         (upd (macher-agent-wire--prune-open-turn-data
+                               orig-buf (list :buffer orig-buf :backend anthropic :model 'claude-3-7-sonnet-20250219
+                                              :data (list :messages anth-msgs)
+                                              :macher-agent-wire-prefix-len 0 :macher-agent-wire-user-len 1
+                                              :macher-agent-wire-open-evicted-steps 0 :macher-agent-wire-open-alert-len 0)))
+                         (res-m (plist-get (plist-get upd :data) :messages)))
+                    (expect (plist-get upd :macher-agent-wire-open-evicted-steps) :to-equal 2)
+                    ;; [user, alert-asst, alert-user, step3-asst, step3-user] = 5 entries
+                    (expect (length res-m) :to-equal 5)
+                    (expect (mapcar (lambda (m) (plist-get m :role)) (append res-m nil))
+                            :to-equal '("user" "assistant" "user" "assistant" "user"))
+                    (expect (plist-get (aref (plist-get (aref res-m 4) :content) 0) :tool_use_id)
+                            :to-equal "t3"))
+
+                  ;; 3b. OpenAI Chat (:messages preserving leading system + parallel tool messages)
+                  (let* ((oai-msgs
+                          (vector
+                           (list :role "system" :content "System rules")
+                           (list :role "user" :content "Audit OpenAI")
+                           (list :role "assistant" :tool_calls
+                                 (vector (list :id "p1" :type "function" :function (list :name "r" :arguments "{\"a\":1}"))
+                                         (list :id "p2" :type "function" :function (list :name "r" :arguments "{\"a\":2}"))))
+                           (list :role "tool" :tool_call_id "p1" :content big)
+                           (list :role "tool" :tool_call_id "p2" :content big)
+                           (list :role "assistant" :tool_calls
+                                 (vector (list :id "p3" :type "function" :function (list :name "r" :arguments "{\"a\":3}"))))
+                           (list :role "tool" :tool_call_id "p3" :content "final-oai")))
+                         (upd (macher-agent-wire--prune-open-turn-data
+                               orig-buf (list :buffer orig-buf :backend openai :model 'gpt-4o
+                                              :data (list :messages oai-msgs)
+                                              :macher-agent-wire-prefix-len 0 :macher-agent-wire-user-len 1
+                                              :macher-agent-wire-open-evicted-steps 0 :macher-agent-wire-open-alert-len 0)))
+                         (res-m (plist-get (plist-get upd :data) :messages)))
+                    (expect (plist-get upd :macher-agent-wire-open-evicted-steps) :to-equal 1)
+                    ;; [system, user, alert-asst, alert-user, step2-asst, step2-tool] = 6 entries
+                    (expect (length res-m) :to-equal 6)
+                    (expect (mapcar (lambda (m) (plist-get m :role)) (append res-m nil))
+                            :to-equal '("system" "user" "assistant" "user" "assistant" "tool"))
+                    (expect (plist-get (aref res-m 5) :tool_call_id) :to-equal "p3"))
+
+                  ;; 3c. OpenAI Responses (:input with reasoning + function_call + function_call_output)
+                  (let* ((resp-in
+                          (vector
+                           (list :role "user" :content "Audit Responses")
+                           (list :type "reasoning" :summary (vector (list :text "think1")))
+                           (list :type "function_call" :call_id "r1" :name "sh" :arguments "{\"c\":1}")
+                           (list :type "function_call_output" :call_id "r1" :output (concat big big))
+                           (list :type "function_call" :call_id "r2" :name "sh" :arguments "{\"c\":2}")
+                           (list :type "function_call_output" :call_id "r2" :output "final-resp")))
+                         (upd (macher-agent-wire--prune-open-turn-data
+                               orig-buf (list :buffer orig-buf :backend responses :model 'gpt-5
+                                              :data (list :input resp-in)
+                                              :macher-agent-wire-prefix-len 0 :macher-agent-wire-user-len 1
+                                              :macher-agent-wire-open-evicted-steps 0 :macher-agent-wire-open-alert-len 0)))
+                         (res-in (plist-get (plist-get upd :data) :input)))
+                    (expect (plist-get upd :macher-agent-wire-open-evicted-steps) :to-equal 1)
+                    ;; [user, alert-asst, alert-user, fc-r2, fco-r2] = 5 entries
+                    (expect (length res-in) :to-equal 5)
+                    (expect (plist-get (aref res-in 3) :call_id) :to-equal "r2")
+                    (expect (plist-get (aref res-in 4) :call_id) :to-equal "r2"))
+
+                  ;; 4. Opt-out toggle disables open-turn pruning cleanly
+                  (let ((macher-agent-wire-open-turn-horizon-enabled nil))
+                    (expect (macher-agent-wire--prune-open-turn-data
+                             orig-buf (list :buffer orig-buf :backend openai :model 'gpt-4o
+                                            :data (list :messages
+                                                        (vector
+                                                         (list :role "user" :content "u")
+                                                         (list :role "assistant" :tool_calls (vector (list :id "x1" :type "function" :function (list :name "r" :arguments "{}"))))
+                                                         (list :role "tool" :tool_call_id "x1" :content (concat big big))
+                                                         (list :role "assistant" :tool_calls (vector (list :id "x2" :type "function" :function (list :name "r" :arguments "{\"n\":2}"))))
+                                                         (list :role "tool" :tool_call_id "x2" :content "ok")))
+                                            :macher-agent-wire-prefix-len 0 :macher-agent-wire-user-len 1
+                                            :macher-agent-wire-open-evicted-steps 0 :macher-agent-wire-open-alert-len 0))
+                            :to-be nil)))))
+          (set-default 'gptel--known-presets orig-presets)
+          (set-default 'gptel--known-tools orig-tools)))))
 )
 
 (provide 'test-wire)
