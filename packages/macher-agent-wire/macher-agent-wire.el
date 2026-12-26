@@ -1,7 +1,7 @@
 ;;; macher-agent-wire.el --- Lossless shadow wire buffer for Macher Agent -*- lexical-binding: t; -*-
 
 ;; Author: Elijah Charles
-;; Version: 0.8.3.70
+;; Version: 0.8.3.71
 ;; Package-Requires: ((emacs "30.1") (gptel "0.9.9.6") (macher-agent "0.8.3.75"))
 ;; Keywords: convenience, gptel, llm
 ;; URL: https://github.com/elij/macher-agent
@@ -105,10 +105,32 @@ buffer directly."
 Applies quantised epoch eviction inside `macher-agent-wire--handle-wait'
 whenever a single open tool-call loop grows past
 `macher-agent-get-horizon-chars', reclaiming down to the fraction left by
-`macher-agent-context-compaction-ratio' while preserving the active user
-prompt, the latest tool step, provider tool-call/result pairing, and KV
-prefix caching between epochs."
+`macher-agent-wire-open-turn-compaction-ratio' while preserving the
+active user prompt, the latest tool step, provider tool-call/result
+pairing, and KV prefix caching between epochs."
   :type 'boolean
+  :group 'macher-agent-wire)
+
+(defcustom macher-agent-wire-open-turn-compaction-ratio 0.70
+  "Fraction of the horizon budget reclaimed on an open-turn eviction epoch.
+Under providers with steep cached-input discounts, reclaiming a larger
+fraction (default 0.70, retaining roughly 30% of the horizon) minimises
+the uncached re-prefill penalty on epoch transitions and extends the
+cached run before the next epoch.  When nil, falls back to
+`macher-agent-context-compaction-ratio'."
+  :type '(choice (const :tag "Use macher-agent-context-compaction-ratio" nil)
+                 number)
+  :group 'macher-agent-wire)
+
+(defcustom macher-agent-wire-failed-step-max-chars 4000
+  "Minimum character footprint for pruning non-latest failed open-turn steps.
+When an open tool loop exceeds `macher-agent-get-horizon-chars', earlier
+non-latest tool-step groups whose tool results all failed and whose wire
+footprint is at least this many characters are dropped atomically before
+evicting successful steps from the front.  This preserves the KV cache
+prefix prior to the failed step without mutating `thoughtSignature'
+payloads.  Set to nil or 0 to disable failed-step pruning."
+  :type '(choice (const :tag "Disable failed-step pruning" nil) integer)
   :group 'macher-agent-wire)
 
 (defvar-local macher-agent-wire-buffer nil
@@ -2356,6 +2378,87 @@ replaced by a compact omission marker while keeping the latest call."
                        (macher-agent-wire-estimate-chars (plist-get g :entries))))))
       (cons copied any-dirty))))
 
+(defun macher-agent-wire--error-result-text-p (text)
+  "Return non-nil when tool result TEXT indicates a tool execution error."
+  (when (stringp text)
+    (let ((trimmed (string-trim-left text))
+          (case-fold-search t))
+      (or (string-match-p
+           "\\`\"?\\(?:error:\\|tool error:\\|execution failed:\\|syntax error:\\|permission denied:\\)"
+           trimmed)
+          (string-match-p
+           "\\`{[ \t\r\n]*\"error\"[ \t\r\n]*:"
+           trimmed)))))
+
+(defun macher-agent-wire--tool-result-entry-error-p (entry)
+  "Return non-nil when every tool result inside wire ENTRY reports an error."
+  (when (listp entry)
+    (let ((role (plist-get entry :role))
+          (etype (plist-get entry :type))
+          (parts (plist-get entry :parts))
+          (content (plist-get entry :content)))
+      (cond
+       ((equal role "tool")
+        (macher-agent-wire--error-result-text-p content))
+       ((equal etype "function_call_output")
+        (macher-agent-wire--error-result-text-p (plist-get entry :output)))
+       ((and (equal role "user") (or (vectorp parts) (consp parts)))
+        (let ((fr-parts (cl-remove-if-not
+                         (lambda (p) (and (listp p) (plist-member p :functionResponse)))
+                         (append parts nil))))
+          (and fr-parts
+               (cl-every
+                (lambda (p)
+                  (let* ((fr (plist-get p :functionResponse))
+                         (resp (and (listp fr) (plist-get fr :response))))
+                    (and (listp resp)
+                         (or (let ((err-val (plist-get resp :error)))
+                               (and err-val (not (memq err-val '(:json-false :false false)))))
+                             (macher-agent-wire--error-result-text-p
+                              (plist-get resp :content))))))
+                fr-parts))))
+       ((and (equal role "user") (or (vectorp content) (consp content)))
+        (let ((tr-blocks (cl-remove-if-not
+                          (lambda (b)
+                            (and (listp b)
+                                 (member (plist-get b :type) '("tool_result" tool_result))))
+                          (append content nil))))
+          (and tr-blocks
+               (cl-every
+                (lambda (b)
+                  (or (let ((is-err (plist-get b :is_error)))
+                        (and is-err (not (memq is-err '(:json-false :false false)))))
+                      (macher-agent-wire--error-result-text-p (plist-get b :content))))
+                tr-blocks))))
+       (t nil)))))
+
+(defun macher-agent-wire--failed-tool-step-group-p (group)
+  "Return non-nil when every tool-result entry in step GROUP failed."
+  (let ((res-entries (cl-remove-if-not
+                      #'macher-agent-wire--tool-result-entry-p
+                      (plist-get group :entries))))
+    (and res-entries
+         (cl-every #'macher-agent-wire--tool-result-entry-error-p res-entries))))
+
+(defun macher-agent-wire--prune-failed-open-tool-groups (groups threshold)
+  "Drop non-latest failed tool-step GROUPS at or above THRESHOLD chars.
+Returns `(UPDATED-GROUPS . DROPPED-COUNT)'.  Always preserves the final
+tool-step group so the model can inspect and recover from its latest
+error."
+  (if (or (null threshold) (not (integerp threshold)) (<= threshold 0)
+          (<= (length groups) 1))
+      (cons groups 0)
+    (let ((candidates (butlast groups))
+          (latest (last groups))
+          (kept nil)
+          (dropped 0))
+      (dolist (g candidates)
+        (if (and (>= (or (plist-get g :chars) 0) threshold)
+                 (macher-agent-wire--failed-tool-step-group-p g))
+            (setq dropped (1+ dropped))
+          (push g kept)))
+      (cons (append (nreverse kept) latest) dropped))))
+
 (defun macher-agent-wire--prune-open-turn-data (orig-buf info)
   "Quantise and prune in-flight open-turn tool steps in FSM INFO for ORIG-BUF.
 Returns an updated INFO plist when pruning occurred, or nil when `:data'
@@ -2398,10 +2501,27 @@ is within `macher-agent-get-horizon-chars' or has no prunable steps."
                            (rem-tail-chars (macher-agent-wire-estimate-chars remainder))
                            (steps-chars (cl-loop for g in retained sum (plist-get g :chars)))
                            (rem-after-dedup (+ head-chars prev-alert-chars steps-chars rem-tail-chars))
+                           (failed-threshold (buffer-local-value
+                                              'macher-agent-wire-failed-step-max-chars orig-buf))
+                           (failed-dropped 0)
                            (dropped-count 0))
+                      (when (> rem-after-dedup max-chars)
+                        (let ((fail-res (macher-agent-wire--prune-failed-open-tool-groups
+                                         retained failed-threshold)))
+                          (when (> (cdr fail-res) 0)
+                            (setq retained (car fail-res))
+                            (setq failed-dropped (cdr fail-res))
+                            (setq steps-chars (cl-loop for g in retained sum (plist-get g :chars)))
+                            (setq rem-after-dedup (+ head-chars prev-alert-chars steps-chars rem-tail-chars)))))
                       (when (and (> rem-after-dedup max-chars)
                                  (> (length retained) 1))
-                        (let* ((ratio (max 0.0 (min 0.99 (float (or macher-agent-context-compaction-ratio 0.40)))))
+                        (let* ((raw-ratio
+                                (or (buffer-local-value
+                                     'macher-agent-wire-open-turn-compaction-ratio orig-buf)
+                                    (buffer-local-value
+                                     'macher-agent-context-compaction-ratio orig-buf)
+                                    0.70))
+                               (ratio (max 0.0 (min 0.99 (float raw-ratio))))
                                (target-chars (floor (* max-chars (- 1.0 ratio))))
                                (alert-est (if (> prev-alert-len 0) prev-alert-chars 260))
                                (rem (+ head-chars alert-est steps-chars rem-tail-chars)))
@@ -2412,7 +2532,7 @@ is within `macher-agent-get-horizon-chars' or has no prunable steps."
                               (setq dropped-count (1+ dropped-count))))))
                       (cond
                        ((> dropped-count 0)
-                        (let* ((total-evicted (+ prev-evicted dropped-count))
+                        (let* ((total-evicted (+ prev-evicted dropped-count failed-dropped))
                                (alert-entries (macher-agent-wire--format-open-turn-alert-entries
                                                backend data total-evicted))
                                (new-prompts (append head-entries
@@ -2428,7 +2548,7 @@ is within `macher-agent-get-horizon-chars' or has no prunable steps."
                               (setq upd (plist-put upd :macher-agent-wire-open-alert-len (length alert-entries)))
                               (setq upd (plist-put upd :macher-agent-wire-wait-len (length new-prompts)))
                               upd))))
-                       (dedup-changed
+                       ((or dedup-changed (> failed-dropped 0))
                         (let* ((new-prompts (append head-entries
                                                     prev-alert-entries
                                                     (cl-loop for g in retained
