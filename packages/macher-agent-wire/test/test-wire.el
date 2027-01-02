@@ -4323,6 +4323,203 @@ Returns a plist with `:step-snapshot', `:turn1-contents', and `:fsm'."
             (expect (length res) :to-equal 3)
             (expect (plist-get (aref res 1) :call_id) :to-equal "r2")
             (expect (plist-get (aref res 2) :call_id) :to-equal "r2"))))))
+
+  ;; --------------------------------------------------------------------------
+  ;; WIR-32: Prevent head-overflow 1-step amnesia loop in open-turn pruning
+  ;; --------------------------------------------------------------------------
+  (it "WIR-32: reserves active-turn headroom at turn start, trims committed prefix before cannibalising open steps, and guarantees open-turn working memory"
+    (let* ((gptel--known-backends nil)
+           (gemini (gptel-make-gemini "WireGeminiNoAmnesia"
+                     :models '(gemini-3.1-pro-preview))))
+      ;; 1. Mid-turn Phase 1c: when committed prefix + user prompt already exceed max-chars
+      ;;    (the exact production amnesia bug), trim oldest committed prefix turns FIRST
+      ;;    and preserve 100% of active open-turn tool steps
+      (with-temp-buffer
+        (let* ((orig-buf (current-buffer))
+               (mk-prior (lambda (idx sz)
+                           (list
+                            (list :role "user" :parts (vector (list :text (format "Prior turn %d" idx))))
+                            (list :role "model" :parts (vector (list :text (make-string sz (+ ?a idx))))))))
+               (mk-step (lambda (idx sz)
+                          (list
+                           (list :role "model"
+                                 :parts (vector (list :functionCall (list :name "sh" :args (list :step idx))
+                                                      :id (format "s_%d" idx)
+                                                      :thoughtSignature (format "Sig_%d" idx))))
+                           (list :role "user"
+                                 :parts (vector (list :functionResponse (list :name "sh"
+                                                                              :response (list :content (make-string sz ?k)))))))))
+               ;; 3 committed prior turns (~3500ch each = ~10.8K) + 1500ch current user prompt = ~12.3K > 12K horizon!
+               (prefix (apply #'append (mapcar (lambda (i) (funcall mk-prior i 3500)) '(1 2 3))))
+               (cur-user (list (list :role "user" :parts (vector (list :text (make-string 1500 ?u))))))
+               ;; 3 active open-turn tool steps (~600ch each = ~2.1K)
+               (open-steps (apply #'append (mapcar (lambda (i) (funcall mk-step i 400)) '(1 2 3))))
+               (all (append prefix cur-user open-steps))
+               (info (list :buffer orig-buf
+                           :backend gemini
+                           :model 'gemini-3.1-pro-preview
+                           :data (list :contents (vconcat all))
+                           :macher-agent-wire-prefix-len (length prefix)
+                           :macher-agent-wire-user-len 1
+                           :macher-agent-wire-open-evicted-steps 0
+                           :macher-agent-wire-open-alert-len 0)))
+          (setq-local macher-agent-horizon-max-tokens 4000) ; 12,000 chars
+          (let* ((upd (macher-agent-wire--prune-open-turn-data orig-buf info))
+                 (new-c (plist-get (plist-get upd :data) :contents))
+                 (new-plen (plist-get upd :macher-agent-wire-prefix-len)))
+            (expect upd :not :to-be nil)
+            ;; Prefix shrank cleanly, while ZERO active open-turn steps were evicted!
+            (expect new-plen :to-be-less-than (length prefix))
+            (expect (plist-get upd :macher-agent-wire-open-evicted-steps) :to-equal 0)
+            ;; All 3 active open-turn tool steps (6 entries) + current user (1 entry) preserved at tail
+            (expect (length new-c) :to-equal (+ new-plen 1 6))
+            ;; Strict user/model alternation across entire pruned payload
+            (dotimes (k (length new-c))
+              (expect (plist-get (aref new-c k) :role)
+                      :to-equal (if (cl-evenp k) "user" "model")))
+            ;; Total is now well below 12,000 so subsequent steps do NOT prune on every call
+            (expect (macher-agent-wire-estimate-chars (append new-c nil))
+                    :to-be-less-than 12000)
+            (expect (macher-agent-wire--prune-open-turn-data orig-buf upd) :to-be nil))))
+
+      ;; 2. Pathological giant user prompt (> max-chars) with empty prefix:
+      ;;    open turn MUST still receive guaranteed working memory (~35% of max-chars)
+      ;;    instead of evicting down to 1 step on every single tool call!
+      (with-temp-buffer
+        (let* ((orig-buf (current-buffer))
+               (mk-step (lambda (idx sz)
+                          (list
+                           (list :role "model"
+                                 :parts (vector (list :functionCall (list :name "sh" :args (list :step idx))
+                                                      :id (format "g_%d" idx)
+                                                      :thoughtSignature (format "GSig_%d" idx))))
+                           (list :role "user"
+                                 :parts (vector (list :functionResponse (list :name "sh"
+                                                                              :response (list :content (make-string sz ?m)))))))))
+               (giant-user (list (list :role "user" :parts (vector (list :text (make-string 13000 ?g)))))))
+          ;; Horizon = 12,000 chars -> guaranteed open-turn budget = 35% * 12,000 = 4,200 chars
+          (setq-local macher-agent-horizon-max-tokens 4000)
+          ;; With 3 steps (~3,000 chars <= 4,200 open-budget), MUST NOT prune!
+          (let* ((steps3 (apply #'append (mapcar (lambda (i) (funcall mk-step i 800)) '(1 2 3))))
+                 (info3 (list :buffer orig-buf :backend gemini :model 'gemini-3.1-pro-preview
+                              :data (list :contents (vconcat (append giant-user steps3)))
+                              :macher-agent-wire-prefix-len 0 :macher-agent-wire-user-len 1
+                              :macher-agent-wire-open-evicted-steps 0 :macher-agent-wire-open-alert-len 0)))
+            (expect (macher-agent-wire--prune-open-turn-data orig-buf info3) :to-be nil))
+          ;; With 6 steps (~6,000 chars > 4,200 open-budget), fires ONCE cleanly,
+          ;; and the resulting payload does NOT immediately re-fire!
+          (let* ((steps6 (apply #'append (mapcar (lambda (i) (funcall mk-step i 800)) '(1 2 3 4 5 6))))
+                 (info6 (list :buffer orig-buf :backend gemini :model 'gemini-3.1-pro-preview
+                              :data (list :contents (vconcat (append giant-user steps6)))
+                              :macher-agent-wire-prefix-len 0 :macher-agent-wire-user-len 1
+                              :macher-agent-wire-open-evicted-steps 0 :macher-agent-wire-open-alert-len 0))
+                 (upd6 (macher-agent-wire--prune-open-turn-data orig-buf info6)))
+            (expect upd6 :not :to-be nil)
+            (expect (plist-get upd6 :macher-agent-wire-open-evicted-steps) :to-be-greater-than 0)
+            (expect (macher-agent-wire--prune-open-turn-data orig-buf upd6) :to-be nil))))
+
+      ;; 3. Head-aware open-turn target: when head-chars (~5,000) exceeds (1 - 0.70)*12,000 (3,600),
+      ;;    Phase 2 computes target relative to head-chars (5000 + 0.30*7000 = 7100) and retains >1 step!
+      (with-temp-buffer
+        (let* ((orig-buf (current-buffer))
+               (mk-step (lambda (idx)
+                          (list
+                           (list :role "model"
+                                 :parts (vector (list :functionCall (list :name "sh" :args (list :step idx))
+                                                      :id (format "h_%d" idx))))
+                           (list :role "user"
+                                 :parts (vector (list :functionResponse (list :name "sh"
+                                                                              :response (list :content (make-string 700 ?h)))))))))
+               (user-5k (list (list :role "user" :parts (vector (list :text (make-string 5000 ?p))))))
+               (steps9 (apply #'append (mapcar mk-step '(1 2 3 4 5 6 7 8 9))))
+               (info (list :buffer orig-buf :backend gemini :model 'gemini-3.1-pro-preview
+                           :data (list :contents (vconcat (append user-5k steps9)))
+                           :macher-agent-wire-prefix-len 0 :macher-agent-wire-user-len 1
+                           :macher-agent-wire-open-evicted-steps 0 :macher-agent-wire-open-alert-len 0)))
+          (setq-local macher-agent-horizon-max-tokens 4000) ; 12,000 chars
+          (let* ((upd (macher-agent-wire--prune-open-turn-data orig-buf info))
+                 (new-c (plist-get (plist-get upd :data) :contents))
+                 (evicted (plist-get upd :macher-agent-wire-open-evicted-steps)))
+            (expect upd :not :to-be nil)
+            ;; Kept at least 2 recent steps (9 - evicted >= 2), not collapsed to 1!
+            (expect (- 9 evicted) :to-be-greater-than 1)
+            (expect (macher-agent-wire-estimate-chars (append new-c nil))
+                    :to-be-less-than 7500))))
+
+      ;; 4. Turn-start incoming-prompt accounting in on-prepare-prompt: on real horizons (>= 10,000 chars),
+      ;;    committed history (~11,400ch < 12,000) plus a large incoming prompt (1,200ch -> 12,600 > 12,000)
+      ;;    triggers inter-turn horizon advancement BEFORE Turn 4 begins so head never overflows max-chars
+      (macher-agent-test-with-git-workspace (_root ctx _owner-buf nil)
+        (let ((chat-buf (generate-new-buffer "*wir32-reserve*")))
+          (unwind-protect
+              (with-current-buffer chat-buf
+                (setq-local default-directory (macher-agent-context-project-root ctx))
+                (markdown-mode)
+                (gptel-mode 1)
+                (macher-agent-mode 1)
+                (setq-local gptel-backend gemini)
+                (setq-local gptel-model 'gemini-3.1-pro-preview)
+                (setq-local macher-agent-wire-backend gemini)
+                (setq-local macher-agent-horizon-max-tokens 4000) ; 12,000 chars (>= 10,000)
+                (let ((wbuf (macher-agent-wire-buffer-for chat-buf t)))
+                  ;; Commit 3 turns totaling ~11,400 chars (< 12,000 raw, but > 12,000 - 1,200 = 10,800!)
+                  (dotimes (i 3)
+                    (let* ((tid (1+ i))
+                           (u-txt (format "### Turn %d prompt\n" tid))
+                           (r-txt (concat (make-string 3650 (+ ?a i)) "\n"))
+                           (ubeg (point))
+                           (_ (insert u-txt))
+                           (uend (point))
+                           (rbeg (point))
+                           (_ (insert r-txt))
+                           (rend (point))
+                           (ubm (copy-marker ubeg))
+                           (uem (copy-marker uend))
+                           (rbm (copy-marker rbeg))
+                           (rem (copy-marker rend))
+                           (u-ent (list (list :role "user" :parts (vector (list :text u-txt)))))
+                           (f-ent (list (list :role "model" :parts (vector (list :text r-txt))))))
+                      (put-text-property rbeg rend 'gptel 'response)
+                      (with-current-buffer wbuf
+                        (goto-char (point-max))
+                        (let ((sb (point)))
+                          (insert u-txt)
+                          (macher-agent-wire-annotate-shadow-span
+                           wbuf sb (point)
+                           (list 'macher-agent-turn-id tid
+                                 'macher-agent-span-kind 'user-prompt
+                                 'macher-agent-wire-entries u-ent
+                                 'macher-agent-wire-backend-type 'gptel-gemini
+                                 'macher-agent-wire-chars (macher-agent-wire-estimate-chars u-ent)
+                                 'macher-agent-orig-beg ubm 'macher-agent-orig-end uem
+                                 'macher-agent-orig-nonempty t
+                                 'macher-agent-norm-hash (macher-agent-wire-norm-hash chat-buf ubm uem))))
+                        (let ((sb (point)))
+                          (insert r-txt)
+                          (macher-agent-wire-annotate-shadow-span
+                           wbuf sb (point)
+                           (list 'macher-agent-turn-id tid
+                                 'macher-agent-span-kind 'model-final
+                                 'macher-agent-wire-entries f-ent
+                                 'macher-agent-wire-backend-type 'gptel-gemini
+                                 'macher-agent-wire-chars (macher-agent-wire-estimate-chars f-ent)
+                                 'macher-agent-orig-beg rbm 'macher-agent-orig-end rem
+                                 'macher-agent-orig-nonempty t
+                                 'macher-agent-norm-hash (macher-agent-wire-norm-hash chat-buf rbm rem)))))))
+                  (setq-local macher-agent-wire-turn-counter 3)
+                  ;; Now send Turn 4 with a 1,200-char incoming prompt
+                  (goto-char (point-max))
+                  (insert "### " (make-string 1200 ?q) "\n\n")
+                  (goto-char (point-max))
+                  (let* ((dry-fsm (gptel-request nil :dry-run t :stream t
+                                                 :transforms gptel-prompt-transform-functions))
+                         (dry-c (plist-get (plist-get (gptel-fsm-info dry-fsm) :data) :contents))
+                         (dry-chars (macher-agent-wire-estimate-chars (append dry-c nil))))
+                    ;; Inter-turn horizon must have advanced before Turn 4 even began,
+                    ;; keeping Turn 4's starting payload well below 12,000 chars!
+                    (expect macher-agent-wire-horizon-turn-id :not :to-be nil)
+                    (expect dry-chars :to-be-less-than 10000))))
+            (when (buffer-live-p chat-buf) (kill-buffer chat-buf)))))))
 )
 
 (provide 'test-wire)

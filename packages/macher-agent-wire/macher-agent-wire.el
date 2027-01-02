@@ -1,7 +1,7 @@
 ;;; macher-agent-wire.el --- Lossless shadow wire buffer for Macher Agent -*- lexical-binding: t; -*-
 
 ;; Author: Elijah Charles
-;; Version: 0.8.3.71
+;; Version: 0.8.3.72
 ;; Package-Requires: ((emacs "30.1") (gptel "0.9.9.6") (macher-agent "0.8.3.75"))
 ;; Keywords: convenience, gptel, llm
 ;; URL: https://github.com/elij/macher-agent
@@ -114,9 +114,9 @@ pairing, and KV prefix caching between epochs."
 (defcustom macher-agent-wire-open-turn-compaction-ratio 0.70
   "Fraction of the horizon budget reclaimed on an open-turn eviction epoch.
 Under providers with steep cached-input discounts, reclaiming a larger
-fraction (default 0.70, retaining roughly 30% of the horizon) minimises
-the uncached re-prefill penalty on epoch transitions and extends the
-cached run before the next epoch.  When nil, falls back to
+fraction (default 0.70, retaining roughly 30% of the open-turn budget)
+minimises the uncached re-prefill penalty on epoch transitions and
+extends the cached run before the next epoch.  When nil, falls back to
 `macher-agent-context-compaction-ratio'."
   :type '(choice (const :tag "Use macher-agent-context-compaction-ratio" nil)
                  number)
@@ -2459,10 +2459,42 @@ error."
           (push g kept)))
       (cons (append (nreverse kept) latest) dropped))))
 
+(defun macher-agent-wire--plain-user-entry-p (entry)
+  "Return non-nil when wire ENTRY starts a non-tool-result user turn."
+  (and (listp entry)
+       (equal (plist-get entry :role) "user")
+       (not (macher-agent-wire--tool-result-entry-p entry))))
+
+(defun macher-agent-wire--split-prefix-turns (entries)
+  "Split committed prefix wire ENTRIES into chronological turn chunks.
+Each chunk is a plist `(:entries LIST :chars INT)' starting at a
+non-tool-result user message so dropping leading chunks preserves
+provider role alternation and tool-call/result pairing."
+  (let ((chunks nil)
+        (cur nil))
+    (dolist (e entries)
+      (when (and cur (macher-agent-wire--plain-user-entry-p e))
+        (let ((es (nreverse cur)))
+          (push (list :entries es
+                      :chars (macher-agent-wire-estimate-chars es))
+                chunks))
+        (setq cur nil))
+      (push e cur))
+    (when cur
+      (let ((es (nreverse cur)))
+        (push (list :entries es
+                    :chars (macher-agent-wire-estimate-chars es))
+              chunks)))
+    (nreverse chunks)))
+
 (defun macher-agent-wire--prune-open-turn-data (orig-buf info)
   "Quantise and prune in-flight open-turn tool steps in FSM INFO for ORIG-BUF.
 Returns an updated INFO plist when pruning occurred, or nil when `:data'
-is within `macher-agent-get-horizon-chars' or has no prunable steps."
+is within `macher-agent-get-horizon-chars' or has no prunable steps.
+When committed prior-turn prefix entries crowd the active turn, trims
+oldest committed prefix turns first and always guarantees an active-turn
+working budget so open-turn pruning cannot degenerate into per-step
+amnesia."
   (when (and macher-agent-wire-open-turn-horizon-enabled
              (bufferp orig-buf)
              (buffer-live-p orig-buf)
@@ -2485,7 +2517,9 @@ is within `macher-agent-get-horizon-chars' or has no prunable steps."
           (when (< (+ tools-start prev-alert-len) total-len)
             (let ((total-chars (macher-agent-wire-estimate-chars all-prompts)))
               (when (> total-chars max-chars)
-                (let* ((head-entries (seq-subseq all-prompts 0 tools-start))
+                (let* ((prefix-entries (seq-subseq all-prompts 0 prefix-len))
+                       (user-entries (seq-subseq all-prompts prefix-len tools-start))
+                       (head-entries (append prefix-entries user-entries))
                        (prev-alert-entries (seq-subseq all-prompts tools-start
                                                        (+ tools-start prev-alert-len)))
                        (step-slice (nthcdr (+ tools-start prev-alert-len) all-prompts))
@@ -2504,7 +2538,10 @@ is within `macher-agent-get-horizon-chars' or has no prunable steps."
                            (failed-threshold (buffer-local-value
                                               'macher-agent-wire-failed-step-max-chars orig-buf))
                            (failed-dropped 0)
+                           (prefix-trimmed nil)
+                           (new-prefix-len prefix-len)
                            (dropped-count 0))
+                      ;; Phase 1b: drop non-latest oversized failed steps before touching prefix or successful steps
                       (when (> rem-after-dedup max-chars)
                         (let ((fail-res (macher-agent-wire--prune-failed-open-tool-groups
                                          retained failed-threshold)))
@@ -2513,23 +2550,48 @@ is within `macher-agent-get-horizon-chars' or has no prunable steps."
                             (setq failed-dropped (cdr fail-res))
                             (setq steps-chars (cl-loop for g in retained sum (plist-get g :chars)))
                             (setq rem-after-dedup (+ head-chars prev-alert-chars steps-chars rem-tail-chars)))))
+                      ;; Phase 1c: if committed prior-turn prefix crowds out the active turn, trim oldest prefix turns first
                       (when (and (> rem-after-dedup max-chars)
-                                 (> (length retained) 1))
-                        (let* ((raw-ratio
-                                (or (buffer-local-value
-                                     'macher-agent-wire-open-turn-compaction-ratio orig-buf)
-                                    (buffer-local-value
-                                     'macher-agent-context-compaction-ratio orig-buf)
-                                    0.70))
-                               (ratio (max 0.0 (min 0.99 (float raw-ratio))))
-                               (target-chars (floor (* max-chars (- 1.0 ratio))))
-                               (alert-est (if (> prev-alert-len 0) prev-alert-chars 260))
-                               (rem (+ head-chars alert-est steps-chars rem-tail-chars)))
-                          (while (and (> rem target-chars)
-                                      (> (length retained) 1))
-                            (let ((dropped (pop retained)))
-                              (setq rem (- rem (plist-get dropped :chars)))
-                              (setq dropped-count (1+ dropped-count))))))
+                                 (> prefix-len 0)
+                                 (> head-chars (floor (* max-chars 0.50))))
+                        (let* ((prefix-chunks (macher-agent-wire--split-prefix-turns prefix-entries))
+                               (prefix-target (floor (* max-chars 0.50)))
+                               (cur-rem rem-after-dedup)
+                               (trimmed-any nil))
+                          (while (and prefix-chunks
+                                      (> cur-rem prefix-target))
+                            (let ((chunk (pop prefix-chunks)))
+                              (setq cur-rem (- cur-rem (plist-get chunk :chars)))
+                              (setq trimmed-any t)))
+                          (when trimmed-any
+                            (setq prefix-trimmed t)
+                            (setq prefix-entries
+                                  (cl-loop for c in prefix-chunks append (plist-get c :entries)))
+                            (setq new-prefix-len (length prefix-entries))
+                            (setq head-entries (append prefix-entries user-entries))
+                            (setq head-chars (macher-agent-wire-estimate-chars head-entries))
+                            (setq rem-after-dedup (+ head-chars prev-alert-chars steps-chars rem-tail-chars)))))
+                      ;; Phase 2: quantised open-turn step eviction with guaranteed working budget
+                      (let* ((open-budget (max (- max-chars head-chars)
+                                               (floor (* max-chars 0.35))))
+                             (effective-max (+ head-chars open-budget)))
+                        (when (and (> rem-after-dedup effective-max)
+                                   (> (length retained) 1))
+                          (let* ((raw-ratio
+                                  (or (buffer-local-value
+                                       'macher-agent-wire-open-turn-compaction-ratio orig-buf)
+                                      (buffer-local-value
+                                       'macher-agent-context-compaction-ratio orig-buf)
+                                      0.70))
+                                 (ratio (max 0.0 (min 0.99 (float raw-ratio))))
+                                 (target-chars (+ head-chars (floor (* open-budget (- 1.0 ratio)))))
+                                 (alert-est (if (> prev-alert-len 0) prev-alert-chars 260))
+                                 (rem (+ head-chars alert-est steps-chars rem-tail-chars)))
+                            (while (and (> rem target-chars)
+                                        (> (length retained) 1))
+                              (let ((dropped (pop retained)))
+                                (setq rem (- rem (plist-get dropped :chars)))
+                                (setq dropped-count (1+ dropped-count)))))))
                       (cond
                        ((> dropped-count 0)
                         (let* ((total-evicted (+ prev-evicted dropped-count failed-dropped))
@@ -2544,11 +2606,13 @@ is within `macher-agent-get-horizon-chars' or has no prunable steps."
                           (when new-data
                             (let ((upd (copy-sequence info)))
                               (setq upd (plist-put upd :data new-data))
+                              (when prefix-trimmed
+                                (setq upd (plist-put upd :macher-agent-wire-prefix-len new-prefix-len)))
                               (setq upd (plist-put upd :macher-agent-wire-open-evicted-steps total-evicted))
                               (setq upd (plist-put upd :macher-agent-wire-open-alert-len (length alert-entries)))
                               (setq upd (plist-put upd :macher-agent-wire-wait-len (length new-prompts)))
                               upd))))
-                       ((or dedup-changed (> failed-dropped 0))
+                       ((or dedup-changed (> failed-dropped 0) prefix-trimmed)
                         (let* ((new-prompts (append head-entries
                                                     prev-alert-entries
                                                     (cl-loop for g in retained
@@ -2558,6 +2622,8 @@ is within `macher-agent-get-horizon-chars' or has no prunable steps."
                           (when new-data
                             (let ((upd (copy-sequence info)))
                               (setq upd (plist-put upd :data new-data))
+                              (when prefix-trimmed
+                                (setq upd (plist-put upd :macher-agent-wire-prefix-len new-prefix-len)))
                               (setq upd (plist-put upd :macher-agent-wire-wait-len (length new-prompts)))
                               upd))))
                        (t nil)))))))))))))
@@ -4510,15 +4576,22 @@ ORIG-BUF."
                                     clean-prompt-txt))
           (cond
            ((or has-wire-spans has-untracked-pre has-detached is-push-turn)
-            (let ((wire-prefix
-                   (macher-agent-wire--reconcile-history
-                    orig-buf
-                    orig-prompt-beg
-                    (plist-get payload :backend)
-                    (with-current-buffer orig-buf
-                      (bound-and-true-p gptel--num-messages-to-send))
-                    (macher-agent-get-horizon-chars
-                     orig-buf (plist-get payload :model)))))
+            (let* ((horizon-max (macher-agent-get-horizon-chars
+                                 orig-buf (plist-get payload :model)))
+                   (prefix-max
+                    (if (and (integerp horizon-max) (>= horizon-max 10000))
+                        (let ((prompt-chars (length clean-prompt-txt))
+                              (floor-budget (max 1 (floor (* horizon-max 0.25)))))
+                          (max floor-budget (- horizon-max prompt-chars)))
+                      horizon-max))
+                   (wire-prefix
+                    (macher-agent-wire--reconcile-history
+                     orig-buf
+                     orig-prompt-beg
+                     (plist-get payload :backend)
+                     (with-current-buffer orig-buf
+                       (bound-and-true-p gptel--num-messages-to-send))
+                     prefix-max)))
               (if is-push-turn
                   (progn
                     (delete-region (point-min) (point-max))
